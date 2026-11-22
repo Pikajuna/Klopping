@@ -1262,6 +1262,32 @@ input[type="range"].studio-slider::-moz-range-thumb {
   border-color: var(--accent);
 }
 
+.studio-input[data-state="error"] {
+  border-color: var(--danger);
+}
+
+.duration-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.custom-duration-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.custom-duration-input {
+  width: 108px;
+}
+
+.custom-duration-btn {
+  padding: 0 12px;
+}
+
 .btn-primary {
   background: var(--accent);
   border-color: var(--accent);

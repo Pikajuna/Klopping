@@ -1,7 +1,9 @@
+import { useEffect, useState } from "react";
 import { DitherCanvas } from "./DitherCanvas";
 import { SettingsBackdrop } from "./SettingsBackdrop";
 import { PixelFolder } from "./PixelIcons";
 import { HotkeyRecorder } from "./HotkeyRecorder";
+import { formatDurationCompact, parseDurationSecs } from "../lib/tauri";
 import type {
   KloppingConfig,
   QualityPreset,
@@ -36,6 +38,7 @@ const DURATION_OPTIONS = [
   { secs: 60, label: "1m" },
   { secs: 120, label: "2m" },
   { secs: 300, label: "5m" },
+  { secs: 600, label: "10m" },
 ];
 
 function calcAutoMbps(presetType: QualityPreset["type"], fps: number): number {
@@ -56,6 +59,37 @@ export function QualityPresetPanel({
   const mbpsDisplay = config.customBitrateKbps
     ? `${Math.round(config.customBitrateKbps / 1000)} MBPS`
     : `${autoMbps} MBPS AUTO`;
+  const isPresetDuration = DURATION_OPTIONS.some((d) => d.secs === config.replayDurationSecs);
+  const [customDurationText, setCustomDurationText] = useState(
+    isPresetDuration ? "" : formatDurationCompact(config.replayDurationSecs),
+  );
+  const [customDurationError, setCustomDurationError] = useState(false);
+
+  useEffect(() => {
+    const matchesPreset = DURATION_OPTIONS.some((d) => d.secs === config.replayDurationSecs);
+    setCustomDurationText(matchesPreset ? "" : formatDurationCompact(config.replayDurationSecs));
+    setCustomDurationError(false);
+  }, [config.replayDurationSecs]);
+
+  const commitCustomDuration = () => {
+    const trimmed = customDurationText.trim();
+    if (!trimmed) {
+      setCustomDurationError(false);
+      return;
+    }
+    const parsed = parseDurationSecs(trimmed);
+    if (parsed === null) {
+      setCustomDurationError(true);
+      return;
+    }
+    setCustomDurationError(false);
+    setCustomDurationText(
+      DURATION_OPTIONS.some((d) => d.secs === parsed) ? "" : formatDurationCompact(parsed),
+    );
+    if (parsed !== config.replayDurationSecs) {
+      void onUpdateConfig({ ...config, replayDurationSecs: parsed });
+    }
+  };
 
   return (
     <div className="prefs-stage">
@@ -74,7 +108,7 @@ export function QualityPresetPanel({
               {mbpsDisplay}
             </p>
           </div>
-          <span className="tag-chip">{config.replayDurationSecs}S BUF</span>
+          <span className="tag-chip">{formatDurationCompact(config.replayDurationSecs).toUpperCase()} BUF</span>
         </div>
 
         <section className="prefs-section" aria-labelledby="video-settings-heading">
@@ -207,20 +241,54 @@ export function QualityPresetPanel({
           <div className="prefs-list">
             <div className="pref-row">
               <div className="pref-label-group">
-                <span className="pref-label">Buffer Length</span>
+                <label htmlFor="custom-duration-input" className="pref-label">
+                  Buffer Length
+                </label>
+                <span className="pref-hint mono">
+                  Active: {formatDurationCompact(config.replayDurationSecs)} · Custom: 45s, 7m, 2:30 (5s–30m)
+                </span>
               </div>
-              <div className="segmented" role="group" aria-label="Replay buffer length">
-                {DURATION_OPTIONS.map((d) => (
-                  <button
-                    key={d.secs}
-                    type="button"
-                    className="stl-btn seg-btn mono"
-                    aria-pressed={config.replayDurationSecs === d.secs}
-                    onClick={() => onUpdateConfig({ ...config, replayDurationSecs: d.secs })}
-                  >
-                    {d.label}
+              <div className="duration-controls">
+                <div className="segmented" role="group" aria-label="Replay buffer length">
+                  {DURATION_OPTIONS.map((d) => (
+                    <button
+                      key={d.secs}
+                      type="button"
+                      className="stl-btn seg-btn mono"
+                      aria-pressed={config.replayDurationSecs === d.secs}
+                      onClick={() => onUpdateConfig({ ...config, replayDurationSecs: d.secs })}
+                    >
+                      {d.label}
+                    </button>
+                  ))}
+                </div>
+                <form
+                  className="custom-duration-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    commitCustomDuration();
+                  }}
+                >
+                  <input
+                    id="custom-duration-input"
+                    type="text"
+                    inputMode="text"
+                    className="studio-input mono custom-duration-input"
+                    data-state={customDurationError ? "error" : undefined}
+                    aria-invalid={customDurationError || undefined}
+                    aria-label="Custom replay buffer length"
+                    placeholder="Custom…"
+                    value={customDurationText}
+                    onChange={(e) => {
+                      setCustomDurationText(e.target.value);
+                      if (customDurationError) setCustomDurationError(false);
+                    }}
+                    onBlur={commitCustomDuration}
+                  />
+                  <button type="submit" className="stl-btn btn-secondary custom-duration-btn">
+                    Set
                   </button>
-                ))}
+                </form>
               </div>
             </div>
 

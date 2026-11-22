@@ -202,6 +202,9 @@ impl Default for KloppingConfig {
     }
 }
 
+pub const MIN_REPLAY_DURATION_SECS: u32 = 5;
+pub const MAX_REPLAY_DURATION_SECS: u32 = 1800;
+
 impl KloppingConfig {
     /// Postel's Law normalization: forgive noisy/out-of-range user inputs before persisting.
     pub fn normalize(&mut self) {
@@ -211,7 +214,9 @@ impl KloppingConfig {
             91..=132 => 120,
             _ => 144,
         };
-        self.replay_duration_secs = self.replay_duration_secs.clamp(5, 300);
+        self.replay_duration_secs = self
+            .replay_duration_secs
+            .clamp(MIN_REPLAY_DURATION_SECS, MAX_REPLAY_DURATION_SECS);
         if let Some(br) = self.custom_bitrate_kbps {
             self.custom_bitrate_kbps = Some(br.clamp(2_000, 150_000));
         }
@@ -303,7 +308,7 @@ mod tests {
     fn normalizes_out_of_range_config_values() {
         let mut cfg = KloppingConfig {
             fps: 118,
-            replay_duration_secs: 999,
+            replay_duration_secs: 9999,
             clip_hotkey: "   ".to_string(),
             audio_sources: vec![AudioSourceConfig {
                 id: "dev-1".into(),
@@ -318,7 +323,7 @@ mod tests {
         };
         cfg.normalize();
         assert_eq!(cfg.fps, 120);
-        assert_eq!(cfg.replay_duration_secs, 300);
+        assert_eq!(cfg.replay_duration_secs, MAX_REPLAY_DURATION_SECS);
         assert_eq!(cfg.clip_hotkey, "Alt+F10");
         assert_eq!(cfg.audio_sources[0].volume, 2.0);
     }

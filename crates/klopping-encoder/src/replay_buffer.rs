@@ -70,7 +70,7 @@ impl ReplayBuffer {
         Self {
             inner: RwLock::new(InnerBuffer {
                 header: None,
-                target_secs: target_secs.clamp(5, 300),
+                target_secs: target_secs.clamp(5, 1800),
                 video: VecDeque::with_capacity(4096),
                 audio: VecDeque::with_capacity(4096),
                 memory_bytes: 0,
@@ -81,7 +81,7 @@ impl ReplayBuffer {
     pub fn configure(&self, header: StreamHeaderInfo, target_secs: u32) {
         let mut g = self.inner.write();
         g.header = Some(header);
-        g.target_secs = target_secs.clamp(5, 300);
+        g.target_secs = target_secs.clamp(5, 1800);
         g.video.clear();
         g.audio.clear();
         g.memory_bytes = 0;
@@ -89,7 +89,7 @@ impl ReplayBuffer {
 
     pub fn update_target_secs(&self, target_secs: u32) {
         let mut g = self.inner.write();
-        g.target_secs = target_secs.clamp(5, 300);
+        g.target_secs = target_secs.clamp(5, 1800);
         Self::evict_locked(&mut g);
     }
 
@@ -162,7 +162,7 @@ impl ReplayBuffer {
         let g = self.inner.read();
         let header = g.header.clone()?;
         let latest_pts = g.video.back()?.pts_100ns;
-        let secs = requested_secs.unwrap_or(g.target_secs).clamp(5, 300) as i64;
+        let secs = requested_secs.unwrap_or(g.target_secs).clamp(5, 1800) as i64;
         let target_start = latest_pts - secs * HNS_PER_SEC;
 
         // Pick the closest keyframe at or before target_start, or else the first keyframe in buffer

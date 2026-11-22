@@ -1,6 +1,6 @@
 import { buildAsciiMeter } from "./DitherCanvas";
 import { PixelClapper, PixelPlay, PixelStop } from "./PixelIcons";
-import { formatBytes } from "../lib/tauri";
+import { formatBytes, formatDurationCompact } from "../lib/tauri";
 import type { KloppingConfig, PipelineStatus } from "../types/klopping";
 
 interface ReplayDockProps {
@@ -90,7 +90,9 @@ export function ReplayDock({
         <div className="dock-buffer-head mono">
           <span>BUF [{asciiBuffer}]</span>
           <span>
-            {armed ? `${bufferedSecs}s/${targetSecs}s` : `0s/${targetSecs}s`}
+            {armed
+              ? `${formatDurationCompact(bufferedSecs)}/${formatDurationCompact(targetSecs)}`
+              : `0s/${formatDurationCompact(targetSecs)}`}
           </span>
         </div>
         <div
@@ -149,7 +151,7 @@ export function ReplayDock({
               ? "Saving…"
               : saveState === "saved"
                 ? "Saved"
-                : `Save ${config.replayDurationSecs}s`}
+                : `Save ${formatDurationCompact(config.replayDurationSecs)}`}
           </span>
           <kbd className="kbd-cap">{config.clipHotkey}</kbd>
         </button>

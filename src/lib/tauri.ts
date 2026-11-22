@@ -65,3 +65,59 @@ export function formatBytes(bytes: number): string {
 export function normalizeSearch(raw: string): string {
   return raw.trim().replace(/\s+/g, " ").toLowerCase();
 }
+
+export const MIN_REPLAY_SECS = 5;
+export const MAX_REPLAY_SECS = 1800;
+
+/** Compact human-readable clip duration: 30 -> "30s", 600 -> "10m", 90 -> "1m30s" */
+export function formatDurationCompact(totalSecs: number): string {
+  const secs = Math.max(0, Math.round(totalSecs));
+  if (secs < 60) return `${secs}s`;
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  return s === 0 ? `${m}m` : `${m}m${s}s`;
+}
+
+/**
+ * Postel's Law duration parser: accepts "45", "45s", "10m", "1.5m", "2:30", "1m 30s".
+ * Returns clamped integer seconds [5, 1800] or null if unparseable.
+ */
+export function parseDurationSecs(raw: string): number | null {
+  const clean = raw.trim().toLowerCase();
+  if (!clean) return null;
+
+  // mm:ss format (e.g. "2:30", "10:00")
+  const colonMatch = clean.match(/^(\d+)\s*:\s*(\d{1,2})$/);
+  if (colonMatch) {
+    const mins = Number(colonMatch[1]);
+    const secs = Number(colonMatch[2]);
+    if (secs >= 60) return null;
+    return Math.min(MAX_REPLAY_SECS, Math.max(MIN_REPLAY_SECS, Math.round(mins * 60 + secs)));
+  }
+
+  // Combined "Xm Ys" (e.g. "2m 30s", "1min 15sec")
+  const comboMatch = clean.match(/^(\d+(?:\.\d+)?)\s*(?:m|min|mins|minute|minutes)\s*(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds)?$/);
+  if (comboMatch) {
+    const total = Number(comboMatch[1]) * 60 + Number(comboMatch[2]);
+    if (!Number.isFinite(total)) return null;
+    return Math.min(MAX_REPLAY_SECS, Math.max(MIN_REPLAY_SECS, Math.round(total)));
+  }
+
+  // Single unit: minutes ("10m", "1.5 min")
+  const minMatch = clean.match(/^(\d+(?:\.\d+)?)\s*(?:m|min|mins|minute|minutes)$/);
+  if (minMatch) {
+    const total = Number(minMatch[1]) * 60;
+    if (!Number.isFinite(total)) return null;
+    return Math.min(MAX_REPLAY_SECS, Math.max(MIN_REPLAY_SECS, Math.round(total)));
+  }
+
+  // Single unit: seconds or bare number ("45", "45s", "120 sec")
+  const secMatch = clean.match(/^(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds)?$/);
+  if (secMatch) {
+    const total = Number(secMatch[1]);
+    if (!Number.isFinite(total)) return null;
+    return Math.min(MAX_REPLAY_SECS, Math.max(MIN_REPLAY_SECS, Math.round(total)));
+  }
+
+  return null;
+}
