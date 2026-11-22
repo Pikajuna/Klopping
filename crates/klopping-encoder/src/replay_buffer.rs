@@ -15,9 +15,20 @@ pub struct EncodedVideoPacket {
 
 #[derive(Debug, Clone)]
 pub struct EncodedAudioPacket {
+    pub track_index: usize,
     pub pts_100ns: i64,
     pub duration_100ns: i64,
     pub data: Bytes,
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioTrackInfo {
+    pub id: String,
+    pub name: String,
+    pub user_data: Vec<u8>,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub avg_bytes_per_sec: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -28,10 +39,13 @@ pub struct StreamHeaderInfo {
     pub bitrate_bps: u32,
     pub codec: VideoCodec,
     pub video_seq_header: Vec<u8>,
-    pub audio_user_data: Vec<u8>,
-    pub audio_sample_rate: u32,
-    pub audio_channels: u32,
-    pub audio_avg_bytes_per_sec: u32,
+    pub audio_tracks: Vec<AudioTrackInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReplayAudioTrack {
+    pub info: AudioTrackInfo,
+    pub packets: Vec<EncodedAudioPacket>,
 }
 
 #[derive(Debug, Clone)]
@@ -40,7 +54,7 @@ pub struct ReplaySnapshot {
     pub start_pts_100ns: i64,
     pub duration_secs: f64,
     pub video_packets: Vec<EncodedVideoPacket>,
-    pub audio_packets: Vec<EncodedAudioPacket>,
+    pub audio_tracks: Vec<ReplayAudioTrack>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +117,20 @@ impl ReplayBuffer {
                 h.video_seq_header = seq_header.to_vec();
             }
         }
+    }
+
+    /// Ensure an audio track descriptor is registered in the header and return its track index.
+    pub fn ensure_audio_track(&self, info: AudioTrackInfo) -> usize {
+        let mut g = self.inner.write();
+        let Some(h) = g.header.as_mut() else {
+            return 0;
+        };
+        if let Some(idx) = h.audio_tracks.iter().position(|t| t.id == info.id) {
+            return idx;
+        }
+        let idx = h.audio_tracks.len();
+        h.audio_tracks.push(info);
+        idx
     }
 
     pub fn push_video(&self, pkt: EncodedVideoPacket) {
@@ -203,11 +231,26 @@ impl ReplayBuffer {
 
         let video_packets: Vec<EncodedVideoPacket> =
             g.video.iter().skip(start_idx).cloned().collect();
-        let audio_packets: Vec<EncodedAudioPacket> = g
+
+        let track_count = header.audio_tracks.len();
+        let mut buckets: Vec<Vec<EncodedAudioPacket>> = vec![Vec::new(); track_count];
+        for pkt in g
             .audio
             .iter()
             .filter(|a| a.pts_100ns >= start_pts && a.pts_100ns <= latest_pts + 2_000_000)
+        {
+            if let Some(bucket) = buckets.get_mut(pkt.track_index) {
+                bucket.push(pkt.clone());
+            }
+        }
+
+        let audio_tracks: Vec<ReplayAudioTrack> = header
+            .audio_tracks
+            .iter()
             .cloned()
+            .zip(buckets)
+            .filter(|(_, packets)| !packets.is_empty())
+            .map(|(info, packets)| ReplayAudioTrack { info, packets })
             .collect();
 
         let duration_secs = ((latest_pts - start_pts).max(0) as f64) / (HNS_PER_SEC as f64);
@@ -217,7 +260,7 @@ impl ReplayBuffer {
             start_pts_100ns: start_pts,
             duration_secs,
             video_packets,
-            audio_packets,
+            audio_tracks,
         })
     }
 
@@ -243,6 +286,17 @@ impl ReplayBuffer {
 mod tests {
     use super::*;
 
+    fn sample_track(id: &str, name: &str) -> AudioTrackInfo {
+        AudioTrackInfo {
+            id: id.into(),
+            name: name.into(),
+            user_data: vec![0x11, 0x90],
+            sample_rate: 48_000,
+            channels: 2,
+            avg_bytes_per_sec: 24_000,
+        }
+    }
+
     fn sample_header() -> StreamHeaderInfo {
         StreamHeaderInfo {
             width: 2560,
@@ -251,10 +305,7 @@ mod tests {
             bitrate_bps: 28_000_000,
             codec: VideoCodec::H264,
             video_seq_header: vec![0, 0, 0, 1, 0x67],
-            audio_user_data: vec![0x11, 0x90],
-            audio_sample_rate: 48_000,
-            audio_channels: 2,
-            audio_avg_bytes_per_sec: 24_000,
+            audio_tracks: vec![sample_track("sys", "Desktop Audio")],
         }
     }
 
@@ -272,6 +323,7 @@ mod tests {
                 data: Bytes::from_static(&[1, 2, 3, 4]),
             });
             rb.push_audio(EncodedAudioPacket {
+                track_index: 0,
                 pts_100ns: i * 1_000_000,
                 duration_100ns: 1_000_000,
                 data: Bytes::from_static(&[5, 6]),
@@ -281,8 +333,44 @@ mod tests {
         let snap = rb.snapshot(Some(10)).expect("snapshot should exist");
         assert!(snap.video_packets[0].is_keyframe);
         assert!(snap.duration_secs >= 9.8 && snap.duration_secs <= 11.2);
-        assert!(!snap.audio_packets.is_empty());
-        assert!(snap.audio_packets[0].pts_100ns >= snap.start_pts_100ns);
+        assert_eq!(snap.audio_tracks.len(), 1);
+        assert!(!snap.audio_tracks[0].packets.is_empty());
+        assert!(snap.audio_tracks[0].packets[0].pts_100ns >= snap.start_pts_100ns);
+    }
+
+    #[test]
+    fn snapshot_preserves_multiple_independent_audio_tracks() {
+        let rb = ReplayBuffer::new(10);
+        let mut header = sample_header();
+        header.audio_tracks.push(sample_track("mic", "Microphone"));
+        header.audio_tracks.push(sample_track("app", "Discord"));
+        rb.configure(header, 10);
+
+        for i in 0..30i64 {
+            rb.push_video(EncodedVideoPacket {
+                pts_100ns: i * 1_000_000,
+                duration_100ns: 1_000_000,
+                is_keyframe: i % 10 == 0,
+                data: Bytes::from_static(&[1, 2, 3, 4]),
+            });
+            for track_index in 0..3usize {
+                rb.push_audio(EncodedAudioPacket {
+                    track_index,
+                    pts_100ns: i * 1_000_000,
+                    duration_100ns: 1_000_000,
+                    data: Bytes::from(vec![track_index as u8, 0xAA]),
+                });
+            }
+        }
+
+        let snap = rb.snapshot(Some(10)).expect("snapshot should exist");
+        assert_eq!(snap.audio_tracks.len(), 3);
+        assert_eq!(snap.audio_tracks[0].info.name, "Desktop Audio");
+        assert_eq!(snap.audio_tracks[1].info.name, "Microphone");
+        assert_eq!(snap.audio_tracks[2].info.name, "Discord");
+        assert_eq!(snap.audio_tracks[0].packets[0].data[0], 0);
+        assert_eq!(snap.audio_tracks[1].packets[0].data[0], 1);
+        assert_eq!(snap.audio_tracks[2].packets[0].data[0], 2);
     }
 
     #[test]
@@ -299,6 +387,7 @@ mod tests {
                 data: Bytes::from_static(&[1, 2, 3, 4]),
             });
             rb.push_audio(EncodedAudioPacket {
+                track_index: 0,
                 pts_100ns: sec * HNS_PER_SEC,
                 duration_100ns: HNS_PER_SEC,
                 data: Bytes::from_static(&[5, 6]),
@@ -320,6 +409,7 @@ mod tests {
                 data: Bytes::from_static(&[7, 8, 9, 10]),
             });
             rb.push_audio(EncodedAudioPacket {
+                track_index: 0,
                 pts_100ns: sec * HNS_PER_SEC,
                 duration_100ns: HNS_PER_SEC,
                 data: Bytes::from_static(&[11, 12]),

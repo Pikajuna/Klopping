@@ -6,7 +6,9 @@ use klopping_core::clip::{generate_clip_filename, ClipMetadata};
 use klopping_core::config::KloppingConfig;
 use klopping_core::{KloppingError, Result};
 use klopping_encoder::mf_encoder::{AacAudioEncoder, HardwareVideoEncoder};
-use klopping_encoder::replay_buffer::{BufferTelemetry, ReplayBuffer, StreamHeaderInfo};
+use klopping_encoder::replay_buffer::{
+    AudioTrackInfo, BufferTelemetry, ReplayBuffer, StreamHeaderInfo,
+};
 use klopping_encoder::{write_replay_clip, HNS_PER_SEC};
 use klopping_overlay::HudOverlay;
 use parking_lot::Mutex;
@@ -142,7 +144,21 @@ impl KloppingPipeline {
             bitrate_bps,
             config.codec,
         )?;
-        let mut audio_encoder = AacAudioEncoder::new()?;
+        let mut initial_audio_encoders: Vec<(String, usize, AacAudioEncoder)> = Vec::new();
+        let mut initial_audio_tracks: Vec<AudioTrackInfo> = Vec::new();
+        for src in config.audio_sources.iter().filter(|s| s.enabled) {
+            let enc = AacAudioEncoder::new()?;
+            let track_index = initial_audio_tracks.len();
+            initial_audio_tracks.push(AudioTrackInfo {
+                id: src.id.clone(),
+                name: src.name.clone(),
+                user_data: enc.user_data().to_vec(),
+                sample_rate: MIX_SAMPLE_RATE,
+                channels: MIX_CHANNELS as u32,
+                avg_bytes_per_sec: enc.avg_bytes_per_sec(),
+            });
+            initial_audio_encoders.push((src.id.clone(), track_index, enc));
+        }
 
         let backend_name = source.backend_name().to_string();
         let encoder_name = video_encoder.encoder_name().to_string();
@@ -154,10 +170,7 @@ impl KloppingPipeline {
             bitrate_bps,
             codec: config.codec,
             video_seq_header: video_encoder.seq_header().to_vec(),
-            audio_user_data: audio_encoder.user_data().to_vec(),
-            audio_sample_rate: MIX_SAMPLE_RATE,
-            audio_channels: MIX_CHANNELS as u32,
-            audio_avg_bytes_per_sec: audio_encoder.avg_bytes_per_sec(),
+            audio_tracks: initial_audio_tracks,
         };
         self.replay_buffer.configure(header, config.replay_duration_secs);
 
@@ -172,15 +185,6 @@ impl KloppingPipeline {
             st.measured_fps = config.fps as f32;
             st.last_error = None;
         }
-
-        self.overlay.set_armed(
-            true,
-            format!(
-                "LIVE · {} {}fps",
-                config.quality_preset.short_label(),
-                config.fps
-            ),
-        );
 
         let stop = Arc::new(AtomicBool::new(false));
         // Flush any pre-arm queued audio so audio and video start in exact lockstep.
@@ -283,8 +287,10 @@ impl KloppingPipeline {
             })
             .map_err(|e| KloppingError::Capture(format!("Failed spawning video thread: {e}")))?;
 
-        // Audio mixer + AAC encode thread (10ms chunks = 480 frames @ 48kHz),
+        // Multi-track audio capture + per-track AAC encode thread (10ms chunks = 480 frames @ 48kHz),
         // strictly wall-clock locked to `start_epoch` so Alt-Tab stalls never desync audio from video.
+        // Each enabled audio source gets its own independent AAC encoder and output track so editing
+        // software (DaVinci Resolve, Premiere, etc.) imports every enabled source on its own track.
         let a_stop = stop.clone();
         let a_rb = self.replay_buffer.clone();
         let a_mixer = self.audio_mixer.clone();
@@ -292,6 +298,7 @@ impl KloppingPipeline {
         let audio_thread = std::thread::Builder::new()
             .name("klopping-audio-pipeline".into())
             .spawn(move || {
+                let mut encoders = initial_audio_encoders;
                 let mut total_samples: i64 = 0;
                 let chunk_frames = MIX_CHUNK_FRAMES as i64;
                 let sample_rate = MIX_SAMPLE_RATE as i64;
@@ -311,14 +318,37 @@ impl KloppingPipeline {
                     // audio sample timestamps stay permanently aligned with video wall-clock PTS.
                     let mut chunks_this_wake = 0u32;
                     while total_samples + chunk_frames <= target_samples && chunks_this_wake < 50 {
-                        let pcm = a_mixer.mix_chunk_i16();
+                        let track_chunks = a_mixer.pull_track_chunks_i16();
                         let pts_100ns = (total_samples * HNS_PER_SEC) / sample_rate;
                         total_samples += chunk_frames;
                         chunks_this_wake += 1;
 
-                        if let Ok(packets) = audio_encoder.encode_pcm_i16(&pcm, pts_100ns) {
-                            for pkt in packets {
-                                a_rb.push_audio(pkt);
+                        for chunk in track_chunks {
+                            let enc_pos = if let Some(pos) =
+                                encoders.iter().position(|(id, _, _)| id == &chunk.id)
+                            {
+                                pos
+                            } else if let Ok(new_enc) = AacAudioEncoder::new() {
+                                let track_index = a_rb.ensure_audio_track(AudioTrackInfo {
+                                    id: chunk.id.clone(),
+                                    name: chunk.name.clone(),
+                                    user_data: new_enc.user_data().to_vec(),
+                                    sample_rate: MIX_SAMPLE_RATE,
+                                    channels: MIX_CHANNELS as u32,
+                                    avg_bytes_per_sec: new_enc.avg_bytes_per_sec(),
+                                });
+                                encoders.push((chunk.id.clone(), track_index, new_enc));
+                                encoders.len() - 1
+                            } else {
+                                continue;
+                            };
+
+                            let (_, track_index, encoder) = &mut encoders[enc_pos];
+                            if let Ok(packets) = encoder.encode_pcm_i16(&chunk.pcm_i16, pts_100ns) {
+                                for mut pkt in packets {
+                                    pkt.track_index = *track_index;
+                                    a_rb.push_audio(pkt);
+                                }
                             }
                         }
                     }
@@ -343,7 +373,6 @@ impl KloppingPipeline {
             st.running = false;
             st.measured_fps = 0.0;
         }
-        self.overlay.set_armed(false, "PAUSED");
     }
 
     /// Snapshot the GOP-aligned replay buffer, reset it for non-overlapping future clips,

@@ -241,7 +241,7 @@ export function CaptureSourceCard({
             <div className="pref-row">
               <div className="pref-label-group">
                 <span className="pref-label">In-Game HUD</span>
-                <span className="pref-hint">Corner status indicator &amp; save toast</span>
+                <span className="pref-hint">Top-right clip saved notification</span>
               </div>
               <button
                 type="button"

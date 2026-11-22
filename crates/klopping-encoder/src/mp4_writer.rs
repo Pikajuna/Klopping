@@ -148,8 +148,10 @@ fn write_to_path_rw(snapshot: &ReplaySnapshot, file_path: &Path) -> Result<()> {
             .SetInputMediaType(video_stream_idx, &v_type, None)
             .map_err(|e| map_step("SetInputMediaType(video)", e))?;
 
-        // Audio stream (compressed AAC pass-through if we have audio packets)
-        let audio_stream_idx = if !snapshot.audio_packets.is_empty() {
+        // Audio streams (one independent compressed AAC track per enabled audio source)
+        let mut audio_stream_indices: Vec<u32> = Vec::with_capacity(snapshot.audio_tracks.len());
+        for (track_num, track) in snapshot.audio_tracks.iter().enumerate() {
+            let info = &track.info;
             let a_type: IMFMediaType =
                 MFCreateMediaType().map_err(|e| map_step("CreateAudioType", e))?;
             a_type
@@ -162,13 +164,13 @@ fn write_to_path_rw(snapshot: &ReplaySnapshot, file_path: &Path) -> Result<()> {
                 .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)
                 .map_err(|e| map_step("AudioType.BitsPerSample", e))?;
             a_type
-                .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, h.audio_sample_rate)
+                .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, info.sample_rate)
                 .map_err(|e| map_step("AudioType.SampleRate", e))?;
             a_type
-                .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, h.audio_channels)
+                .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, info.channels)
                 .map_err(|e| map_step("AudioType.Channels", e))?;
             a_type
-                .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, h.audio_avg_bytes_per_sec)
+                .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, info.avg_bytes_per_sec)
                 .map_err(|e| map_step("AudioType.AvgBytes", e))?;
             a_type
                 .SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)
@@ -176,20 +178,18 @@ fn write_to_path_rw(snapshot: &ReplaySnapshot, file_path: &Path) -> Result<()> {
             a_type
                 .SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)
                 .map_err(|e| map_step("AudioType.Profile", e))?;
-            if !h.audio_user_data.is_empty() {
-                let _ = a_type.SetBlob(&MF_MT_USER_DATA, &h.audio_user_data);
+            if !info.user_data.is_empty() {
+                let _ = a_type.SetBlob(&MF_MT_USER_DATA, &info.user_data);
             }
 
             let idx = writer
                 .AddStream(&a_type)
-                .map_err(|e| map_step("AddStream(audio)", e))?;
+                .map_err(|e| map_step(&format!("AddStream(audio #{track_num})"), e))?;
             writer
                 .SetInputMediaType(idx, &a_type, None)
-                .map_err(|e| map_step("SetInputMediaType(audio)", e))?;
-            Some(idx)
-        } else {
-            None
-        };
+                .map_err(|e| map_step(&format!("SetInputMediaType(audio #{track_num})"), e))?;
+            audio_stream_indices.push(idx);
+        }
 
         writer
             .BeginWriting()
@@ -197,55 +197,72 @@ fn write_to_path_rw(snapshot: &ReplaySnapshot, file_path: &Path) -> Result<()> {
 
         let base_pts = snapshot.start_pts_100ns;
         let mut v_idx = 0usize;
-        let mut a_idx = 0usize;
+        let mut a_indices = vec![0usize; snapshot.audio_tracks.len()];
         let mut last_v_pts: i64 = -1;
-        let mut last_a_pts: i64 = -1;
+        let mut last_a_pts = vec![-1i64; snapshot.audio_tracks.len()];
 
-        // Interleave video and audio in timestamp order for optimal MP4 chunk layout
-        while v_idx < snapshot.video_packets.len() || a_idx < snapshot.audio_packets.len() {
-            let write_video = match (
-                snapshot.video_packets.get(v_idx),
-                snapshot.audio_packets.get(a_idx),
-            ) {
-                (Some(v), Some(a)) => v.pts_100ns <= a.pts_100ns,
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-                (None, None) => break,
-            };
+        // Interleave video and all audio tracks in timestamp order for optimal MP4 chunk layout
+        loop {
+            enum NextStream {
+                Video(i64),
+                Audio(usize, i64),
+            }
 
-            if write_video {
-                let pkt = &snapshot.video_packets[v_idx];
-                v_idx += 1;
-                if pkt.data.is_empty() {
-                    continue;
+            let mut next: Option<NextStream> = snapshot
+                .video_packets
+                .get(v_idx)
+                .map(|v| NextStream::Video(v.pts_100ns));
+
+            for (t, track) in snapshot.audio_tracks.iter().enumerate() {
+                if let Some(a) = track.packets.get(a_indices[t]) {
+                    let take = match next {
+                        None => true,
+                        Some(NextStream::Video(pts)) | Some(NextStream::Audio(_, pts)) => {
+                            a.pts_100ns < pts
+                        }
+                    };
+                    if take {
+                        next = Some(NextStream::Audio(t, a.pts_100ns));
+                    }
                 }
-                let mut pts = (pkt.pts_100ns - base_pts).max(0);
-                if pts <= last_v_pts {
-                    pts = last_v_pts + 1;
+            }
+
+            match next {
+                None => break,
+                Some(NextStream::Video(_)) => {
+                    let pkt = &snapshot.video_packets[v_idx];
+                    v_idx += 1;
+                    if pkt.data.is_empty() {
+                        continue;
+                    }
+                    let mut pts = (pkt.pts_100ns - base_pts).max(0);
+                    if pts <= last_v_pts {
+                        pts = last_v_pts + 1;
+                    }
+                    last_v_pts = pts;
+                    let sample =
+                        build_sample(&pkt.data, pts, pkt.duration_100ns.max(1), pkt.is_keyframe)?;
+                    writer
+                        .WriteSample(video_stream_idx, &sample)
+                        .map_err(|e| map_step("WriteSample(video)", e))?;
                 }
-                last_v_pts = pts;
-                let sample = build_sample(&pkt.data, pts, pkt.duration_100ns.max(1), pkt.is_keyframe)?;
-                writer
-                    .WriteSample(video_stream_idx, &sample)
-                    .map_err(|e| map_step("WriteSample(video)", e))?;
-            } else if let Some(stream_id) = audio_stream_idx {
-                let pkt = &snapshot.audio_packets[a_idx];
-                a_idx += 1;
-                if pkt.data.is_empty() {
-                    continue;
+                Some(NextStream::Audio(t, _)) => {
+                    let pkt = &snapshot.audio_tracks[t].packets[a_indices[t]];
+                    a_indices[t] += 1;
+                    if pkt.data.is_empty() {
+                        continue;
+                    }
+                    let mut pts = (pkt.pts_100ns - base_pts).max(0);
+                    if pts <= last_a_pts[t] {
+                        pts = last_a_pts[t] + 1;
+                    }
+                    last_a_pts[t] = pts;
+                    // Every AAC frame is a clean sync point
+                    let sample = build_sample(&pkt.data, pts, pkt.duration_100ns.max(1), true)?;
+                    writer
+                        .WriteSample(audio_stream_indices[t], &sample)
+                        .map_err(|e| map_step(&format!("WriteSample(audio #{t})"), e))?;
                 }
-                let mut pts = (pkt.pts_100ns - base_pts).max(0);
-                if pts <= last_a_pts {
-                    pts = last_a_pts + 1;
-                }
-                last_a_pts = pts;
-                // Every AAC frame is a clean sync point
-                let sample = build_sample(&pkt.data, pts, pkt.duration_100ns.max(1), true)?;
-                writer
-                    .WriteSample(stream_id, &sample)
-                    .map_err(|e| map_step("WriteSample(audio)", e))?;
-            } else {
-                a_idx += 1;
             }
         }
 
@@ -668,8 +685,29 @@ fn map_step(step: &str, e: windows::core::Error) -> KloppingError {
 mod tests {
     use super::*;
     use crate::mf_encoder::AacAudioEncoder;
-    use crate::replay_buffer::{EncodedVideoPacket, StreamHeaderInfo};
+    use crate::replay_buffer::{
+        AudioTrackInfo, EncodedVideoPacket, ReplayAudioTrack, StreamHeaderInfo,
+    };
     use bytes::Bytes;
+
+    fn count_trak_boxes(buf: &[u8], start: usize, end: usize) -> usize {
+        let mut count = 0usize;
+        let mut pos = start;
+        while pos + 8 <= end {
+            let size = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+            let kind = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
+            if size < 8 || pos + size > end {
+                break;
+            }
+            if &kind == b"moov" {
+                count += count_trak_boxes(buf, pos + 8, pos + size);
+            } else if &kind == b"trak" {
+                count += 1;
+            }
+            pos += size;
+        }
+        count
+    }
 
     fn extract_stco_offsets(buf: &[u8], start: usize, end: usize, out: &mut Vec<u32>) {
         let mut pos = start;
@@ -728,6 +766,23 @@ mod tests {
             });
         }
 
+        let track_info = AudioTrackInfo {
+            id: "sys".into(),
+            name: "Desktop Audio".into(),
+            user_data: aac.user_data().to_vec(),
+            sample_rate: 48_000,
+            channels: 2,
+            avg_bytes_per_sec: aac.avg_bytes_per_sec(),
+        };
+        let track_info_2 = AudioTrackInfo {
+            id: "mic".into(),
+            name: "Microphone".into(),
+            user_data: aac.user_data().to_vec(),
+            sample_rate: 48_000,
+            channels: 2,
+            avg_bytes_per_sec: aac.avg_bytes_per_sec(),
+        };
+
         let snapshot = ReplaySnapshot {
             header: StreamHeaderInfo {
                 width: 640,
@@ -736,15 +791,21 @@ mod tests {
                 bitrate_bps: 4_000_000,
                 codec: VideoCodec::H264,
                 video_seq_header: sps_pps,
-                audio_user_data: aac.user_data().to_vec(),
-                audio_sample_rate: 48_000,
-                audio_channels: 2,
-                audio_avg_bytes_per_sec: aac.avg_bytes_per_sec(),
+                audio_tracks: vec![track_info.clone(), track_info_2.clone()],
             },
             start_pts_100ns: 0,
             duration_secs: 1.2,
             video_packets,
-            audio_packets,
+            audio_tracks: vec![
+                ReplayAudioTrack {
+                    info: track_info,
+                    packets: audio_packets.clone(),
+                },
+                ReplayAudioTrack {
+                    info: track_info_2,
+                    packets: audio_packets,
+                },
+            ],
         };
 
         let out_path = std::env::temp_dir().join("klopping_faststart_large_test.mp4");
@@ -768,6 +829,11 @@ mod tests {
 
         let mut offsets = Vec::new();
         extract_stco_offsets(&moov_buf, 0, moov_buf.len(), &mut offsets);
+        assert_eq!(
+            count_trak_boxes(&moov_buf, 0, moov_buf.len()),
+            3,
+            "moov must contain 1 video + 2 independent audio trak boxes"
+        );
         assert!(!offsets.is_empty(), "moov must contain stco chunk offsets");
         for off in offsets {
             let o = off as u64;

@@ -39,7 +39,9 @@ unsafe impl Send for DesktopDuplicationSource {}
 
 impl DesktopDuplicationSource {
     pub fn new(d3d: &D3DContext, monitor_index: u32) -> Result<Self> {
-        Self::new_with_handoff(d3d, monitor_index, true)
+        // Stay on DXGI Desktop Duplication (DuplicateOutput1) instead of handing off to WGC
+        // so Windows never draws the yellow WGC capture border around the display or game.
+        Self::new_with_handoff(d3d, monitor_index, false)
     }
 
     /// Raw monitor duplication without foreground fullscreen-game handoff

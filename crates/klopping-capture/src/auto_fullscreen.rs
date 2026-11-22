@@ -80,14 +80,13 @@ impl AutoFullscreenSource {
 
     fn ensure_desktop_source(&mut self) -> Option<&mut Box<dyn VideoFrameSource>> {
         if self.desktop_source.is_none() {
-            // Prefer WGC monitor capture for desktop fallback because it immediately delivers a fresh
-            // frame even when the desktop is completely static after Alt-Tabbing out of a game.
+            // Prefer DXGI Desktop Duplication so Windows never displays the yellow WGC capture border.
             let src: Option<Box<dyn VideoFrameSource>> =
-                match WgcCaptureSource::for_monitor(&self.d3d, self.desktop_monitor_index) {
-                    Ok(wgc) => Some(Box::new(wgc)),
-                    Err(_) => DesktopDuplicationSource::new_raw(&self.d3d, self.desktop_monitor_index)
+                match DesktopDuplicationSource::new_raw(&self.d3d, self.desktop_monitor_index) {
+                    Ok(dxgi) => Some(Box::new(dxgi)),
+                    Err(_) => WgcCaptureSource::for_monitor(&self.d3d, self.desktop_monitor_index)
                         .ok()
-                        .map(|dxgi| Box::new(dxgi) as Box<dyn VideoFrameSource>),
+                        .map(|wgc| Box::new(wgc) as Box<dyn VideoFrameSource>),
                 };
             if let Some(s) = src {
                 let (w, h) = s.dimensions();
@@ -171,16 +170,18 @@ impl AutoFullscreenSource {
         &self,
         detected: &DetectedFullscreen,
     ) -> Result<Box<dyn VideoFrameSource>> {
-        match WgcCaptureSource::for_window(&self.d3d, detected.hwnd) {
-            Ok(wgc) => Ok(Box::new(wgc)),
-            Err(win_err) => {
+        // Prefer DXGI Desktop Duplication on the game's monitor: anti-cheat safe, HDR tone-mapped,
+        // and avoids the Windows Graphics Capture yellow privacy border on unpackaged Win32 apps.
+        match DesktopDuplicationSource::new_raw(&self.d3d, detected.monitor_index) {
+            Ok(dxgi) => Ok(Box::new(dxgi)),
+            Err(dxgi_err) => {
                 tracing::warn!(
-                    "AutoFullscreen: WGC window capture failed for '{}' ({win_err}); falling back to monitor {}",
-                    detected.process_name,
-                    detected.monitor_index
+                    "AutoFullscreen: DXGI duplication failed for monitor {} ({dxgi_err}); falling back to WGC for '{}'",
+                    detected.monitor_index,
+                    detected.process_name
                 );
-                match DesktopDuplicationSource::new_raw(&self.d3d, detected.monitor_index) {
-                    Ok(dxgi) => Ok(Box::new(dxgi)),
+                match WgcCaptureSource::for_window(&self.d3d, detected.hwnd) {
+                    Ok(wgc) => Ok(Box::new(wgc)),
                     Err(_) => {
                         let wgc_mon =
                             WgcCaptureSource::for_monitor(&self.d3d, detected.monitor_index)?;

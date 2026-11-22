@@ -40,15 +40,22 @@ fn write_mkv_file(snapshot: &ReplaySnapshot, path: &Path) -> Result<()> {
         VideoCodec::Hevc => build_hvcc_from_snapshot(snapshot)?,
     };
 
-    // 2. Build AAC AudioSpecificConfig (2+ bytes). MF_MT_USER_DATA is HEAACWAVEINFO (12-byte header + ASC).
-    let audio_asc: Vec<u8> = if h.audio_user_data.len() >= 14 {
-        h.audio_user_data[12..].to_vec()
-    } else if h.audio_user_data.len() == 2 {
-        h.audio_user_data.clone()
-    } else {
-        // 48 kHz Stereo AAC-LC default AudioSpecificConfig
-        vec![0x11, 0x90]
-    };
+    // 2. Build per-track AAC AudioSpecificConfig (2+ bytes). MF_MT_USER_DATA is HEAACWAVEINFO (12-byte header + ASC).
+    let audio_ascs: Vec<Vec<u8>> = snapshot
+        .audio_tracks
+        .iter()
+        .map(|track| {
+            let ud = &track.info.user_data;
+            if ud.len() >= 14 {
+                ud[12..].to_vec()
+            } else if ud.len() == 2 {
+                ud.clone()
+            } else {
+                // 48 kHz Stereo AAC-LC default AudioSpecificConfig
+                vec![0x11, 0x90]
+            }
+        })
+        .collect();
 
     let base_pts = snapshot.start_pts_100ns;
     let last_v_pts = snapshot
@@ -84,7 +91,6 @@ fn write_mkv_file(snapshot: &ReplaySnapshot, path: &Path) -> Result<()> {
         VideoCodec::Hevc => "V_MPEGH/ISO/HEVC",
     };
 
-    let has_audio = !snapshot.audio_packets.is_empty();
     let tracks_elem = ebml_master(0x1654AE6B, |b| {
         // Track 1: Video
         let v_entry = ebml_master(0xAE, |t| {
@@ -114,18 +120,23 @@ fn write_mkv_file(snapshot: &ReplaySnapshot, path: &Path) -> Result<()> {
         });
         b.extend_from_slice(&v_entry);
 
-        // Track 2: Audio (AAC)
-        if has_audio {
+        // Tracks 2..N+1: One independent named AAC track per enabled audio source
+        for (i, (track, asc)) in snapshot.audio_tracks.iter().zip(audio_ascs.iter()).enumerate() {
+            let track_num = (i + 2) as u64;
             let a_entry = ebml_master(0xAE, |t| {
-                ebml_uint(t, 0xD7, 2); // TrackNumber
-                ebml_uint(t, 0x73C5, 2); // TrackUID
+                ebml_uint(t, 0xD7, track_num); // TrackNumber
+                ebml_uint(t, 0x73C5, track_num); // TrackUID
                 ebml_uint(t, 0x83, 2); // TrackType = Audio
+                ebml_uint(t, 0x88, if i == 0 { 1 } else { 0 }); // FlagDefault
                 ebml_uint(t, 0x9C, 0); // FlagLacing = 0
+                if !track.info.name.is_empty() {
+                    ebml_str(t, 0x536E, &track.info.name); // Name
+                }
                 ebml_str(t, 0x86, "A_AAC"); // CodecID
-                ebml_bin(t, 0x63A2, &audio_asc);
+                ebml_bin(t, 0x63A2, asc);
                 let audio_meta = ebml_master(0xE1, |a| {
-                    ebml_f64(a, 0xB5, h.audio_sample_rate as f64); // SamplingFrequency
-                    ebml_uint(a, 0x9F, h.audio_channels as u64); // Channels
+                    ebml_f64(a, 0xB5, track.info.sample_rate as f64); // SamplingFrequency
+                    ebml_uint(a, 0x9F, track.info.channels as u64); // Channels
                     ebml_uint(a, 0x6264, 16); // BitDepth
                 });
                 t.extend_from_slice(&audio_meta);
@@ -155,64 +166,85 @@ fn write_mkv_file(snapshot: &ReplaySnapshot, path: &Path) -> Result<()> {
     };
 
     let mut v_idx = 0usize;
-    let mut a_idx = 0usize;
+    let mut a_indices = vec![0usize; snapshot.audio_tracks.len()];
 
-    while v_idx < snapshot.video_packets.len() || a_idx < snapshot.audio_packets.len() {
-        let write_video = match (
-            snapshot.video_packets.get(v_idx),
-            snapshot.audio_packets.get(a_idx),
-        ) {
-            (Some(v), Some(a)) => v.pts_100ns <= a.pts_100ns,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => break,
-        };
+    loop {
+        enum NextStream {
+            Video(i64),
+            Audio(usize, i64),
+        }
 
-        if write_video {
-            let pkt = &snapshot.video_packets[v_idx];
-            v_idx += 1;
-            if pkt.data.is_empty() {
-                continue;
-            }
-            let ts_ms = ((pkt.pts_100ns - base_pts).max(0) / 10_000) as u64;
-            let avcc_payload = annexb_to_length_prefixed(&pkt.data, h.codec);
-            if avcc_payload.is_empty() {
-                continue;
-            }
+        let mut next: Option<NextStream> = snapshot
+            .video_packets
+            .get(v_idx)
+            .map(|v| NextStream::Video(v.pts_100ns));
 
-            let need_new_cluster = match cur_cluster_ts {
-                None => true,
-                Some(base) => {
-                    (pkt.is_keyframe && !cur_cluster_body.is_empty())
-                        || ts_ms < base
-                        || (ts_ms - base) > 30_000
+        for (t, track) in snapshot.audio_tracks.iter().enumerate() {
+            if let Some(a) = track.packets.get(a_indices[t]) {
+                let take = match next {
+                    None => true,
+                    Some(NextStream::Video(pts)) | Some(NextStream::Audio(_, pts)) => {
+                        a.pts_100ns < pts
+                    }
+                };
+                if take {
+                    next = Some(NextStream::Audio(t, a.pts_100ns));
                 }
-            };
-            if need_new_cluster {
-                flush_cluster(&mut cur_cluster_ts, &mut cur_cluster_body, &mut clusters);
-                cur_cluster_ts = Some(ts_ms);
             }
-            let cluster_base = cur_cluster_ts.unwrap();
-            let rel_ts = (ts_ms as i64 - cluster_base as i64).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-            write_simple_block(&mut cur_cluster_body, 1, rel_ts, pkt.is_keyframe, &avcc_payload);
-        } else {
-            let pkt = &snapshot.audio_packets[a_idx];
-            a_idx += 1;
-            if pkt.data.is_empty() {
-                continue;
-            }
-            let ts_ms = ((pkt.pts_100ns - base_pts).max(0) / 10_000) as u64;
-            if cur_cluster_ts.is_none() {
-                cur_cluster_ts = Some(ts_ms);
-            } else if let Some(base) = cur_cluster_ts {
-                if ts_ms < base || (ts_ms - base) > 30_000 {
+        }
+
+        match next {
+            None => break,
+            Some(NextStream::Video(_)) => {
+                let pkt = &snapshot.video_packets[v_idx];
+                v_idx += 1;
+                if pkt.data.is_empty() {
+                    continue;
+                }
+                let ts_ms = ((pkt.pts_100ns - base_pts).max(0) / 10_000) as u64;
+                let avcc_payload = annexb_to_length_prefixed(&pkt.data, h.codec);
+                if avcc_payload.is_empty() {
+                    continue;
+                }
+
+                let need_new_cluster = match cur_cluster_ts {
+                    None => true,
+                    Some(base) => {
+                        (pkt.is_keyframe && !cur_cluster_body.is_empty())
+                            || ts_ms < base
+                            || (ts_ms - base) > 30_000
+                    }
+                };
+                if need_new_cluster {
                     flush_cluster(&mut cur_cluster_ts, &mut cur_cluster_body, &mut clusters);
                     cur_cluster_ts = Some(ts_ms);
                 }
+                let cluster_base = cur_cluster_ts.unwrap();
+                let rel_ts = (ts_ms as i64 - cluster_base as i64)
+                    .clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                write_simple_block(&mut cur_cluster_body, 1, rel_ts, pkt.is_keyframe, &avcc_payload);
             }
-            let cluster_base = cur_cluster_ts.unwrap();
-            let rel_ts = (ts_ms as i64 - cluster_base as i64).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-            write_simple_block(&mut cur_cluster_body, 2, rel_ts, true, &pkt.data);
+            Some(NextStream::Audio(t, _)) => {
+                let pkt = &snapshot.audio_tracks[t].packets[a_indices[t]];
+                a_indices[t] += 1;
+                if pkt.data.is_empty() {
+                    continue;
+                }
+                let ts_ms = ((pkt.pts_100ns - base_pts).max(0) / 10_000) as u64;
+                if cur_cluster_ts.is_none() {
+                    cur_cluster_ts = Some(ts_ms);
+                } else if let Some(base) = cur_cluster_ts {
+                    if ts_ms < base || (ts_ms - base) > 30_000 {
+                        flush_cluster(&mut cur_cluster_ts, &mut cur_cluster_body, &mut clusters);
+                        cur_cluster_ts = Some(ts_ms);
+                    }
+                }
+                let cluster_base = cur_cluster_ts.unwrap();
+                let rel_ts = (ts_ms as i64 - cluster_base as i64)
+                    .clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                let mkv_track_num = (t + 2).min(126) as u8;
+                write_simple_block(&mut cur_cluster_body, mkv_track_num, rel_ts, true, &pkt.data);
+            }
         }
     }
     flush_cluster(&mut cur_cluster_ts, &mut cur_cluster_body, &mut clusters);
@@ -598,7 +630,9 @@ fn ebml_bin(dst: &mut Vec<u8>, id: u32, data: &[u8]) {
 mod tests {
     use super::*;
     use crate::mf_encoder::AacAudioEncoder;
-    use crate::replay_buffer::{EncodedVideoPacket, StreamHeaderInfo};
+    use crate::replay_buffer::{
+        AudioTrackInfo, EncodedVideoPacket, ReplayAudioTrack, StreamHeaderInfo,
+    };
     use bytes::Bytes;
 
     #[test]
@@ -620,6 +654,23 @@ mod tests {
             0x84, 0x00, 0x33, 0xFF,
         ]);
 
+        let t1 = AudioTrackInfo {
+            id: "sys".into(),
+            name: "Desktop Audio".into(),
+            user_data: aac.user_data().to_vec(),
+            sample_rate: 48_000,
+            channels: 2,
+            avg_bytes_per_sec: aac.avg_bytes_per_sec(),
+        };
+        let t2 = AudioTrackInfo {
+            id: "mic".into(),
+            name: "Microphone".into(),
+            user_data: aac.user_data().to_vec(),
+            sample_rate: 48_000,
+            channels: 2,
+            avg_bytes_per_sec: aac.avg_bytes_per_sec(),
+        };
+
         let snapshot = ReplaySnapshot {
             header: StreamHeaderInfo {
                 width: 2560,
@@ -628,10 +679,7 @@ mod tests {
                 bitrate_bps: 36_000_000,
                 codec: VideoCodec::H264,
                 video_seq_header: sps_pps,
-                audio_user_data: aac.user_data().to_vec(),
-                audio_sample_rate: 48_000,
-                audio_channels: 2,
-                audio_avg_bytes_per_sec: aac.avg_bytes_per_sec(),
+                audio_tracks: vec![t1.clone(), t2.clone()],
             },
             start_pts_100ns: 0,
             duration_secs: 0.2,
@@ -649,7 +697,16 @@ mod tests {
                     data: idr,
                 },
             ],
-            audio_packets,
+            audio_tracks: vec![
+                ReplayAudioTrack {
+                    info: t1,
+                    packets: audio_packets.clone(),
+                },
+                ReplayAudioTrack {
+                    info: t2,
+                    packets: audio_packets,
+                },
+            ],
         };
 
         let out_path = std::env::temp_dir().join("klopping_2k_test.mkv");
@@ -666,6 +723,14 @@ mod tests {
             "missing H.264 CodecID"
         );
         assert!(bytes.windows(5).any(|w| w == b"A_AAC"), "missing AAC CodecID");
+        assert!(
+            bytes.windows(13).any(|w| w == b"Desktop Audio"),
+            "missing Track 1 name"
+        );
+        assert!(
+            bytes.windows(10).any(|w| w == b"Microphone"),
+            "missing Track 2 name"
+        );
         assert!(
             bytes.windows(4).any(|w| w == [0x1F, 0x43, 0xB6, 0x75]),
             "missing Cluster"

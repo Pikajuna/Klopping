@@ -780,6 +780,7 @@ impl AacAudioEncoder {
                             ));
                             let _ = cb.Unlock();
                             packets.push(EncodedAudioPacket {
+                                track_index: 0,
                                 pts_100ns: p,
                                 duration_100ns: d,
                                 data,

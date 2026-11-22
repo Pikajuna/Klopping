@@ -23,8 +23,16 @@ enum WorkerHandle {
     Process(ProcessLoopbackWorker),
 }
 
+#[derive(Debug, Clone)]
+pub struct AudioTrackChunk {
+    pub id: String,
+    pub name: String,
+    pub pcm_i16: Vec<i16>,
+}
+
 struct MixerChannel {
     id: String,
+    name: String,
     enabled: AtomicBool,
     muted: AtomicBool,
     volume_bits: AtomicU32,
@@ -94,6 +102,7 @@ impl AudioMixer {
                 };
                 guard.push(Arc::new(MixerChannel {
                     id: cfg.id.clone(),
+                    name: cfg.name.clone(),
                     enabled: AtomicBool::new(cfg.enabled),
                     muted: AtomicBool::new(cfg.muted),
                     volume_bits: AtomicU32::new(cfg.clamped_volume().to_bits()),
@@ -133,6 +142,77 @@ impl AudioMixer {
         for ch in channels {
             ch.ring.lock().clear();
         }
+    }
+
+    /// Pull one 10ms chunk (`480` stereo frames = `960` i16 samples) per enabled audio source
+    /// so each enabled source can be encoded as its own independent audio track, while updating
+    /// live VU meters for all configured sources.
+    pub fn pull_track_chunks_i16(&self) -> Vec<AudioTrackChunk> {
+        let sample_count = MIX_CHUNK_FRAMES * 2;
+        // Never allow more than ~150ms of stale buffered audio to accumulate in a channel ring.
+        let max_lag_samples = sample_count * 15;
+        let channels: Vec<Arc<MixerChannel>> = self.channels.lock().clone();
+        let mut tracks = Vec::with_capacity(channels.len());
+
+        for ch in channels {
+            let enabled = ch.enabled.load(Ordering::Relaxed);
+            let muted = ch.muted.load(Ordering::Relaxed);
+            let gain = ch.volume();
+
+            let mut pulled = vec![0.0f32; sample_count];
+            {
+                let mut ring = ch.ring.lock();
+                if ring.len() > max_lag_samples {
+                    let drop_count = ring.len() - max_lag_samples;
+                    ring.drain(..drop_count);
+                }
+                let avail = ring.len().min(sample_count);
+                for slot in pulled.iter_mut().take(avail) {
+                    if let Some(v) = ring.pop_front() {
+                        *slot = v;
+                    }
+                }
+            }
+
+            let mut raw_peak = 0.0f32;
+            let mut pcm_i16 = if enabled {
+                Vec::with_capacity(sample_count)
+            } else {
+                Vec::new()
+            };
+
+            for &sample in &pulled {
+                let scaled = if muted { 0.0 } else { sample * gain };
+                let abs = scaled.abs();
+                if abs > raw_peak {
+                    raw_peak = abs;
+                }
+                if enabled {
+                    pcm_i16.push(soft_limit_to_i16(scaled));
+                }
+            }
+
+            // Smooth meter ballistics (fast attack, silky exponential decay)
+            let prev = ch.peak();
+            let clamped = raw_peak.min(1.0);
+            let smoothed = if clamped > prev {
+                clamped
+            } else {
+                prev * 0.86 + clamped * 0.14
+            };
+            ch.peak_bits.store(smoothed.to_bits(), Ordering::Relaxed);
+            ch.clipping.store(raw_peak > 0.99, Ordering::Relaxed);
+
+            if enabled {
+                tracks.push(AudioTrackChunk {
+                    id: ch.id.clone(),
+                    name: ch.name.clone(),
+                    pcm_i16,
+                });
+            }
+        }
+
+        tracks
     }
 
     /// Mix one 10ms chunk (`480` stereo frames = `960` i16 samples) across all enabled channels.
