@@ -3,16 +3,46 @@
  * guaranteed to parse cleanly in `global-hotkey` / `tauri-plugin-global-shortcut`.
  */
 
-const MODIFIER_CODES = new Set([
-  "ControlLeft",
-  "ControlRight",
-  "AltLeft",
-  "AltRight",
-  "ShiftLeft",
-  "ShiftRight",
-  "MetaLeft",
-  "MetaRight",
-]);
+export const MODIFIER_ORDER = ["Ctrl", "Alt", "Shift", "Super"] as const;
+
+const MODIFIER_CODE_MAP: Record<string, (typeof MODIFIER_ORDER)[number]> = {
+  ControlLeft: "Ctrl",
+  ControlRight: "Ctrl",
+  AltLeft: "Alt",
+  AltRight: "Alt",
+  ShiftLeft: "Shift",
+  ShiftRight: "Shift",
+  MetaLeft: "Super",
+  MetaRight: "Super",
+};
+
+const MODIFIER_CODES = new Set(Object.keys(MODIFIER_CODE_MAP));
+
+export function codeToModifier(code: string): (typeof MODIFIER_ORDER)[number] | null {
+  return MODIFIER_CODE_MAP[code] ?? null;
+}
+
+export function codeToMainKey(code: string): string | null {
+  return CODE_TO_HOTKEY_TOKEN[code] ?? null;
+}
+
+export function formatChord(
+  modifiers: Iterable<string>,
+  mainKey: string | null,
+): { tokens: string[]; hotkey: string } {
+  const modSet = new Set(modifiers);
+  const tokens: string[] = [];
+  for (const mod of MODIFIER_ORDER) {
+    if (modSet.has(mod)) tokens.push(mod);
+  }
+  if (mainKey) {
+    tokens.push(mainKey);
+  }
+  return {
+    tokens,
+    hotkey: tokens.join("+"),
+  };
+}
 
 const CODE_TO_HOTKEY_TOKEN: Record<string, string> = {
   // Letters (A-Z)

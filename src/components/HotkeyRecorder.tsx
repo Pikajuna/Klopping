@@ -2,9 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { PixelReset } from "./PixelIcons";
 import { api } from "../lib/tauri";
 import {
+  codeToMainKey,
+  codeToModifier,
   extractModifiers,
+  formatChord,
   formatKeycapLabel,
-  interpretKeyEvent,
   splitHotkeyTokens,
 } from "../lib/hotkeys";
 
@@ -21,11 +23,21 @@ interface HotkeyRecorderProps {
 
 export function HotkeyRecorder({ id, describedBy, value, onCommit }: HotkeyRecorderProps) {
   const [state, setState] = useState<RecorderState>("idle");
-  const [heldModifiers, setHeldModifiers] = useState<string[]>([]);
+  const [liveTokens, setLiveTokens] = useState<string[]>([]);
+  const [hasMainKey, setHasMainKey] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string>("");
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const resetTimerRef = useRef<number | null>(null);
   const capturingRef = useRef(false);
+  const chordModsRef = useRef<Set<string>>(new Set());
+  const chordMainKeyRef = useRef<string | null>(null);
+
+  const clearChord = useCallback(() => {
+    chordModsRef.current.clear();
+    chordMainKeyRef.current = null;
+    setLiveTokens([]);
+    setHasMainKey(false);
+  }, []);
 
   const clearResetTimer = () => {
     if (resetTimerRef.current !== null) {
@@ -34,23 +46,26 @@ export function HotkeyRecorder({ id, describedBy, value, onCommit }: HotkeyRecor
     }
   };
 
-  const stopRecording = useCallback(async (resumeBackend: boolean) => {
-    if (!capturingRef.current) return;
-    capturingRef.current = false;
-    setHeldModifiers([]);
-    if (resumeBackend) {
-      try {
-        await api.setHotkeyCaptureMode(false);
-      } catch {
-        // Backend re-registration warning is non-fatal on cancel
+  const stopRecording = useCallback(
+    async (resumeBackend: boolean) => {
+      if (!capturingRef.current) return;
+      capturingRef.current = false;
+      clearChord();
+      if (resumeBackend) {
+        try {
+          await api.setHotkeyCaptureMode(false);
+        } catch {
+          // Backend re-registration warning is non-fatal on cancel
+        }
       }
-    }
-  }, []);
+    },
+    [clearChord],
+  );
 
   const startRecording = useCallback(async () => {
     clearResetTimer();
     capturingRef.current = true;
-    setHeldModifiers([]);
+    clearChord();
     setState("recording");
     setStatusMessage("Listening for key combination. Press Escape to cancel.");
     buttonRef.current?.focus();
@@ -59,7 +74,7 @@ export function HotkeyRecorder({ id, describedBy, value, onCommit }: HotkeyRecor
     } catch {
       // Even if pause fails, still listen for key presses
     }
-  }, []);
+  }, [clearChord]);
 
   const cancelRecording = useCallback(() => {
     if (!capturingRef.current) return;
@@ -74,53 +89,78 @@ export function HotkeyRecorder({ id, describedBy, value, onCommit }: HotkeyRecor
     const handleKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
-      if (e.repeat) return;
+      if (e.repeat || !capturingRef.current) return;
 
-      const parsed = interpretKeyEvent(e);
-      if (parsed.kind === "cancel") {
+      const eventMods = extractModifiers(e);
+      const codeMod = codeToModifier(e.code);
+
+      // Bare Escape cancels recording (Jakob's Law)
+      if (
+        e.code === "Escape" &&
+        eventMods.length === 0 &&
+        chordModsRef.current.size === 0 &&
+        chordMainKeyRef.current === null
+      ) {
         cancelRecording();
         return;
       }
 
-      if (parsed.kind === "modifiersOnly") {
-        setHeldModifiers(parsed.modifiers);
-        return;
+      // Accumulate modifiers regardless of press order (Postel's Law: simultaneous Alt+K or K+Alt)
+      for (const mod of eventMods) {
+        chordModsRef.current.add(mod);
       }
-
-      if (parsed.kind === "unsupported") {
-        setState("error");
-        setHeldModifiers([]);
-        setStatusMessage(`Key "${parsed.keyName}" cannot be used as a global hotkey.`);
-        void stopRecording(true);
-        clearResetTimer();
-        resetTimerRef.current = window.setTimeout(() => setState("idle"), 2000);
-        return;
-      }
-
-      // Valid key or modifier+key combination captured!
-      capturingRef.current = false;
-      setHeldModifiers([]);
-      void (async () => {
-        const ok = await onCommit(parsed.hotkey);
-        if (ok) {
-          setState("saved");
-          setStatusMessage(`Save hotkey set to ${parsed.hotkey}.`);
-          clearResetTimer();
-          resetTimerRef.current = window.setTimeout(() => setState("idle"), 1500);
-        } else {
+      if (codeMod) {
+        chordModsRef.current.add(codeMod);
+      } else {
+        const mainKey = codeToMainKey(e.code);
+        if (!mainKey) {
           setState("error");
-          setStatusMessage(`Could not register ${parsed.hotkey}. Kept ${value}.`);
+          setStatusMessage(`Key "${e.key || e.code || "Unknown"}" cannot be used as a global hotkey.`);
+          void stopRecording(true);
           clearResetTimer();
           resetTimerRef.current = window.setTimeout(() => setState("idle"), 2000);
+          return;
         }
-      })();
+        chordMainKeyRef.current = mainKey;
+      }
+
+      const chord = formatChord(chordModsRef.current, chordMainKeyRef.current);
+      setLiveTokens(chord.tokens);
+      setHasMainKey(chordMainKeyRef.current !== null);
     };
 
     const handleKeyUp = (e: KeyboardEvent) => {
       if (!capturingRef.current) return;
       e.preventDefault();
       e.stopPropagation();
-      setHeldModifiers(extractModifiers(e));
+
+      // If a main key was pressed during this chord, commit the full accumulated combination on release.
+      if (chordMainKeyRef.current !== null) {
+        const { hotkey } = formatChord(chordModsRef.current, chordMainKeyRef.current);
+        capturingRef.current = false;
+        clearChord();
+        void (async () => {
+          const ok = await onCommit(hotkey);
+          if (ok) {
+            setState("saved");
+            setStatusMessage(`Save hotkey set to ${hotkey}.`);
+            clearResetTimer();
+            resetTimerRef.current = window.setTimeout(() => setState("idle"), 1500);
+          } else {
+            setState("error");
+            setStatusMessage(`Could not register ${hotkey}. Kept ${value}.`);
+            clearResetTimer();
+            resetTimerRef.current = window.setTimeout(() => setState("idle"), 2000);
+          }
+        })();
+        return;
+      }
+
+      // Only modifiers were held and released without a main key — keep listening and update preview.
+      const remaining = extractModifiers(e);
+      chordModsRef.current = new Set(remaining);
+      setLiveTokens(remaining);
+      setHasMainKey(false);
     };
 
     const handleWindowBlur = () => {
@@ -136,7 +176,7 @@ export function HotkeyRecorder({ id, describedBy, value, onCommit }: HotkeyRecor
       window.removeEventListener("keyup", handleKeyUp, true);
       window.removeEventListener("blur", handleWindowBlur);
     };
-  }, [state, cancelRecording, onCommit, stopRecording, value]);
+  }, [state, cancelRecording, clearChord, onCommit, stopRecording, value]);
 
   // Ensure global hotkey is resumed if component unmounts while recording
   useEffect(() => {
@@ -153,7 +193,7 @@ export function HotkeyRecorder({ id, describedBy, value, onCommit }: HotkeyRecor
     clearResetTimer();
     if (capturingRef.current) {
       capturingRef.current = false;
-      setHeldModifiers([]);
+      clearChord();
     }
     const ok = await onCommit(DEFAULT_HOTKEY);
     if (ok) {
@@ -195,17 +235,26 @@ export function HotkeyRecorder({ id, describedBy, value, onCommit }: HotkeyRecor
         {state === "recording" ? (
           <span className="hotkey-recording-content">
             <span className="hotkey-rec-dot" aria-hidden="true" />
-            {heldModifiers.length > 0 ? (
+            {liveTokens.length > 0 ? (
               <span className="hotkey-caps">
-                {heldModifiers.map((mod) => (
-                  <kbd key={mod} className="hotkey-cap">
-                    {mod}
-                  </kbd>
+                {liveTokens.map((tok, idx) => (
+                  <span key={`${tok}-${idx}`} className="hotkey-token-group">
+                    {idx > 0 && (
+                      <span className="hotkey-plus" aria-hidden="true">
+                        +
+                      </span>
+                    )}
+                    <kbd className="hotkey-cap">{formatKeycapLabel(tok)}</kbd>
+                  </span>
                 ))}
-                <span className="hotkey-plus" aria-hidden="true">
-                  +
-                </span>
-                <span className="hotkey-ellipsis">…</span>
+                {!hasMainKey && (
+                  <>
+                    <span className="hotkey-plus" aria-hidden="true">
+                      +
+                    </span>
+                    <span className="hotkey-ellipsis">…</span>
+                  </>
+                )}
               </span>
             ) : (
               <span className="hotkey-prompt">Press key or combo…</span>
