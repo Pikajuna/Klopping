@@ -366,6 +366,16 @@ fn seed_default_audio_sources(cfg: &mut KloppingConfig) {
     }
 }
 
+fn show_main_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        let status = app.state::<AppState>().pipeline.status();
+        let _ = app.emit("klopping://pipeline-status", status);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt()
@@ -388,6 +398,20 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(state)
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    let app = window.app_handle();
+                    let state = app.state::<AppState>();
+                    if state.hotkey_paused.swap(false, Ordering::SeqCst) {
+                        let current = state.config.read().clip_hotkey.clone();
+                        let _ = register_clip_hotkey(app, &current);
+                    }
+                }
+            }
+        })
         .setup(move |app| {
             // Register Clip Save global hotkey
             if let Err(err) = register_clip_hotkey(app.handle(), &initial_config.clip_hotkey) {
@@ -405,12 +429,10 @@ pub fn run() {
                     .icon(icon)
                     .tooltip("Klopping — Instant Replay")
                     .menu(&menu)
+                    .show_menu_on_left_click(false)
                     .on_menu_event(|app, event| match event.id.as_ref() {
                         "show" => {
-                            if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.show();
-                                let _ = w.set_focus();
-                            }
+                            show_main_window(app);
                         }
                         "clip" => {
                             let h = app.clone();
@@ -418,11 +440,18 @@ pub fn run() {
                                 let st = h.state::<AppState>();
                                 let cfg = st.config.read().clone();
                                 let pl = st.pipeline.clone();
-                                if let Ok(Ok(clip)) =
-                                    tauri::async_runtime::spawn_blocking(move || pl.save_clip(&cfg))
-                                        .await
+                                match tauri::async_runtime::spawn_blocking(move || pl.save_clip(&cfg))
+                                    .await
                                 {
-                                    let _ = h.emit("klopping://clip-saved", clip);
+                                    Ok(Ok(clip)) => {
+                                        let _ = h.emit("klopping://clip-saved", clip);
+                                    }
+                                    Ok(Err(e)) => {
+                                        let _ = h.emit("klopping://error", e.to_string());
+                                    }
+                                    Err(e) => {
+                                        let _ = h.emit("klopping://error", e.to_string());
+                                    }
                                 }
                             });
                         }
@@ -439,17 +468,13 @@ pub fn run() {
                             ..
                         } = event
                         {
-                            let app = tray.app_handle();
-                            if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.show();
-                                let _ = w.set_focus();
-                            }
+                            show_main_window(tray.app_handle());
                         }
                     })
                     .build(app);
             }
 
-            // Telemetry & 25Hz live audio VU meter broadcaster
+            // Telemetry & 25Hz live audio VU meter broadcaster (paused while hidden in tray)
             let handle = app.handle().clone();
             let pl = pipeline.clone();
             tauri::async_runtime::spawn(async move {
@@ -457,6 +482,13 @@ pub fn run() {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
                     tick += 1;
+                    let window_visible = handle
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    if !window_visible {
+                        continue;
+                    }
                     let meters = pl.meter_snapshot();
                     if !meters.is_empty() {
                         let _ = handle.emit("klopping://audio-meters", meters);

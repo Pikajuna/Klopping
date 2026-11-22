@@ -120,8 +120,8 @@ export function TitleBar({
           type="button"
           className="win-btn win-close"
           onClick={close}
-          aria-label="Close window"
-          title="Close"
+          aria-label="Hide to system tray"
+          title="Hide to tray (keeps clipping in background)"
         >
           <PixelClose size={14} />
         </button>
