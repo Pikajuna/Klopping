@@ -676,83 +676,31 @@ body,
   z-index: 0;
   pointer-events: none;
   overflow: hidden;
-  color: var(--text-primary);
   user-select: none;
 }
 
-.settings-backdrop-grid {
-  position: absolute;
-  inset: 0;
-  background-image:
-    radial-gradient(var(--dither-dot) 1px, transparent 1px),
-    linear-gradient(to right, var(--dither-dot) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--dither-dot) 1px, transparent 1px);
-  background-size: 8px 8px, 64px 64px, 64px 64px;
-  opacity: 0.55;
-  -webkit-mask-image: radial-gradient(ellipse 90% 85% at 50% 48%, rgba(0, 0, 0, 0.25) 0%, rgba(0, 0, 0, 0.95) 75%);
-  mask-image: radial-gradient(ellipse 90% 85% at 50% 48%, rgba(0, 0, 0, 0.25) 0%, rgba(0, 0, 0, 0.95) 75%);
+.settings-backdrop-canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.16;
+  /* Softly attenuate behind the central settings column so foreground controls stay calm & legible */
+  -webkit-mask-image: radial-gradient(
+    ellipse 62% 76% at 50% 48%,
+    rgba(0, 0, 0, 0.32) 0%,
+    rgba(0, 0, 0, 0.72) 52%,
+    rgba(0, 0, 0, 1) 100%
+  );
+  mask-image: radial-gradient(
+    ellipse 62% 76% at 50% 48%,
+    rgba(0, 0, 0, 0.32) 0%,
+    rgba(0, 0, 0, 0.72) 52%,
+    rgba(0, 0, 0, 1) 100%
+  );
 }
 
-.settings-backdrop-horizon {
-  position: absolute;
-  inset: auto 0 0 0;
-  height: 76px;
-  background: var(--dither-pattern-checker);
-  border-top: 1px solid var(--border-subtle);
-  opacity: 0.45;
-  -webkit-mask-image: linear-gradient(to top, rgba(0, 0, 0, 0.9), transparent);
-  mask-image: linear-gradient(to top, rgba(0, 0, 0, 0.9), transparent);
-}
-
-.settings-art-flank {
-  position: absolute;
-  top: 28px;
-  bottom: 40px;
-  width: 220px;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 12px;
-  opacity: 0.13;
-}
-
-.settings-art-flank--left {
-  left: max(12px, calc(50% - 640px));
-  align-items: flex-start;
-}
-
-.settings-art-flank--right {
-  right: max(12px, calc(50% - 640px));
-  align-items: flex-end;
-}
-
-.settings-art-svg {
-  width: 210px;
-  height: auto;
-  max-height: calc(100% - 28px);
-  display: block;
-}
-
-.settings-art-code {
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  padding: 2px 6px;
-  border: 1px solid currentColor;
-}
-
-.settings-backdrop-footer {
-  position: absolute;
-  inset: auto 20px 10px 20px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  opacity: 0.22;
+:root[data-theme="light"] .settings-backdrop-canvas {
+  opacity: 0.14;
 }
 
 .prefs-container {
@@ -1634,18 +1582,6 @@ input[type="range"].studio-slider::-moz-range-thumb {
 
 @media (forced-colors: active) {
   .settings-backdrop {
-    display: none;
-  }
-}
-
-@media (max-width: 1040px) {
-  .settings-art-flank {
-    opacity: 0.07;
-  }
-}
-
-@media (max-width: 820px) {
-  .settings-art-flank {
     display: none;
   }
 }
