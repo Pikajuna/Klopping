@@ -1,4 +1,5 @@
 import { FolderOpen } from "lucide-react";
+import { HotkeyRecorder } from "./HotkeyRecorder";
 import type {
   KloppingConfig,
   QualityPreset,
@@ -8,7 +9,7 @@ import type {
 
 interface QualityPresetPanelProps {
   config: KloppingConfig;
-  onUpdateConfig: (next: KloppingConfig) => void;
+  onUpdateConfig: (next: KloppingConfig) => Promise<boolean>;
   onPickFolder: () => void;
   onOpenFolder: () => void;
 }
@@ -205,19 +206,20 @@ export function QualityPresetPanel({
 
             <div className="pref-row">
               <div className="pref-label-group">
-                <label htmlFor="clip-hotkey-input" className="pref-label">
+                <label htmlFor="clip-hotkey-btn" className="pref-label">
                   Save Hotkey
                 </label>
-                <span className="pref-hint mono">Alt+F10, Ctrl+Shift+S, F8</span>
+                <span id="clip-hotkey-hint" className="pref-hint">
+                  Click and press any key or combination (Esc cancels)
+                </span>
               </div>
-              <input
-                id="clip-hotkey-input"
-                type="text"
-                className="studio-input mono"
-                style={{ width: 160 }}
+              <HotkeyRecorder
+                id="clip-hotkey-btn"
+                describedBy="clip-hotkey-hint"
                 value={config.clipHotkey}
-                placeholder="Alt+F10"
-                onChange={(e) => onUpdateConfig({ ...config, clipHotkey: e.target.value })}
+                onCommit={(nextHotkey) =>
+                  onUpdateConfig({ ...config, clipHotkey: nextHotkey })
+                }
               />
             </div>
 

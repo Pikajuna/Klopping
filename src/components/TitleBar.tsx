@@ -27,7 +27,16 @@ export function TitleBar({
   return (
     <header className="titlebar" data-tauri-drag-region>
       <div className="titlebar-brand" data-tauri-drag-region>
-        <span className="brand-dot" aria-hidden="true" />
+        <span className="brand-logo" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 100 100" fill="none" aria-hidden="true">
+            <rect width="100" height="100" fill="#000000" />
+            <g stroke="#FFFFFF" strokeWidth="3.2" strokeLinejoin="miter" strokeLinecap="square">
+              <polygon points="50,26 74,50 50,74 26,50" />
+              <rect x="33.03" y="33.03" width="33.94" height="33.94" />
+              <polygon points="50,42 58,50 50,58 42,50" />
+            </g>
+          </svg>
+        </span>
         <span className="brand-title">Klopping</span>
       </div>
 

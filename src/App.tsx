@@ -139,13 +139,17 @@ export default function App() {
     };
   }, [pushToast]);
 
-  const handleUpdateConfig = async (next: KloppingConfig) => {
+  const handleUpdateConfig = async (next: KloppingConfig): Promise<boolean> => {
+    const prev = config;
     setConfig(next);
     try {
       const saved = await api.updateConfig(next);
       setConfig(saved);
+      return true;
     } catch (err) {
-      pushToast("error", `Failed saving settings: ${String(err)}`);
+      if (prev) setConfig(prev);
+      pushToast("error", String(err));
+      return false;
     }
   };
 
@@ -321,7 +325,7 @@ export default function App() {
         {config && view === "settings" && (
           <QualityPresetPanel
             config={config}
-            onUpdateConfig={(next) => void handleUpdateConfig(next)}
+            onUpdateConfig={handleUpdateConfig}
             onPickFolder={() => void handlePickFolder()}
             onOpenFolder={() => void api.openOutputFolder()}
           />

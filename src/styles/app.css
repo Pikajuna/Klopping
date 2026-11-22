@@ -51,12 +51,29 @@ body,
   gap: 8px;
 }
 
-.brand-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--danger);
+.brand-logo {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #000000;
+  border: 1px solid var(--border-subtle);
   flex-shrink: 0;
+  overflow: hidden;
+}
+
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
 }
 
 .brand-title {
@@ -1009,6 +1026,126 @@ input[type="range"].studio-slider::-moz-range-thumb {
   font-family: var(--font-mono);
   font-size: 10.5px;
   font-weight: 600;
+}
+
+/* ==================== Press-to-Bind Hotkey Recorder ==================== */
+.hotkey-recorder {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hotkey-btn {
+  min-width: 184px;
+  min-height: 44px;
+  padding: 0 12px;
+  justify-content: space-between;
+  background: var(--surface-2);
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.hotkey-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.hotkey-btn[data-state="recording"] {
+  background: var(--surface-1);
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.hotkey-btn[data-state="saved"] {
+  border-color: var(--success-text);
+  color: var(--success-text);
+}
+
+.hotkey-btn[data-state="error"] {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.hotkey-idle-content,
+.hotkey-recording-content {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+}
+
+.hotkey-recording-content {
+  justify-content: flex-start;
+  gap: 8px;
+}
+
+.hotkey-rec-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--danger);
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .hotkey-rec-dot {
+    animation: klop-live-pulse 1.2s var(--stl-ease-in-out) infinite;
+  }
+}
+
+.hotkey-caps {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.hotkey-token-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.hotkey-cap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-1);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  box-shadow: 0 1px 0 var(--border-strong);
+}
+
+.hotkey-plus {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.hotkey-ellipsis,
+.hotkey-prompt {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.hotkey-action-cue {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-secondary);
+}
+
+.hotkey-aux-btn {
+  font-size: 12px;
+  padding: 0 10px;
 }
 
 /* ==================== Dialogs & Toasts ==================== */

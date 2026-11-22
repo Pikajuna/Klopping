@@ -13,6 +13,8 @@ export const api = {
   getConfig: () => invoke<KloppingConfig>("get_config"),
   updateConfig: (newConfig: KloppingConfig) =>
     invoke<KloppingConfig>("update_config", { newConfig }),
+  setHotkeyCaptureMode: (capturing: boolean) =>
+    invoke<void>("set_hotkey_capture_mode", { capturing }),
   listCaptureSources: () => invoke<CaptureSourcesPayload>("list_capture_sources"),
   listAudioSources: () => invoke<DiscoveredAudioSource[]>("list_audio_sources"),
   setAudioSourceGain: (id: string, volume: number) =>

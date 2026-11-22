@@ -9,16 +9,18 @@ use parking_lot::RwLock;
 use pipeline::{KloppingPipeline, PipelineStatus};
 use serde::Serialize;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tracing_subscriber::EnvFilter;
 
 pub struct AppState {
     config: RwLock<KloppingConfig>,
     pipeline: Arc<KloppingPipeline>,
+    hotkey_paused: AtomicBool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -43,6 +45,16 @@ async fn update_config(
     let prev = state.config.read().clone();
 
     let hotkey_changed = prev.clip_hotkey != new_config.clip_hotkey;
+    let was_paused = state.hotkey_paused.swap(false, Ordering::SeqCst);
+
+    if hotkey_changed || was_paused {
+        if let Err(err) = register_clip_hotkey(&app, &new_config.clip_hotkey) {
+            // Roll back to the previous working hotkey so the user is never left without one.
+            let _ = register_clip_hotkey(&app, &prev.clip_hotkey);
+            return Err(err);
+        }
+    }
+
     let video_restart_needed = state.pipeline.is_running()
         && (prev.capture_target != new_config.capture_target
             || prev.quality_preset != new_config.quality_preset
@@ -60,10 +72,6 @@ async fn update_config(
     new_config.save().map_err(|e| e.to_string())?;
     *state.config.write() = new_config.clone();
 
-    if hotkey_changed {
-        let _ = register_clip_hotkey(&app, &new_config.clip_hotkey);
-    }
-
     if video_restart_needed {
         let pl = state.pipeline.clone();
         let cfg_clone = new_config.clone();
@@ -75,6 +83,23 @@ async fn update_config(
     }
 
     Ok(new_config)
+}
+
+#[tauri::command]
+fn set_hotkey_capture_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    capturing: bool,
+) -> Result<(), String> {
+    if capturing {
+        state.hotkey_paused.store(true, Ordering::SeqCst);
+        let _ = app.global_shortcut().unregister_all();
+        Ok(())
+    } else {
+        state.hotkey_paused.store(false, Ordering::SeqCst);
+        let current = state.config.read().clip_hotkey.clone();
+        register_clip_hotkey(&app, &current)
+    }
 }
 
 #[tauri::command]
@@ -274,11 +299,22 @@ fn attach_game_hook(state: State<'_, AppState>, pid: u32) -> Result<String, Stri
 }
 
 fn register_clip_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
+    let trimmed = hotkey.trim();
+    if trimmed.is_empty() {
+        return Err("Hotkey cannot be empty.".into());
+    }
+    // Parse and validate BEFORE unregistering the existing shortcut.
+    let parsed: Shortcut = trimmed
+        .parse()
+        .map_err(|e| format!("Unsupported hotkey '{trimmed}': {e}"))?;
+
     let _ = app.global_shortcut().unregister_all();
     let app_handle = app.clone();
+    let hotkey_label = trimmed.to_string();
     app.global_shortcut()
-        .on_shortcut(hotkey, move |_app, _shortcut, event| {
+        .on_shortcut(parsed, move |_app, _shortcut, event| {
             if event.state == ShortcutState::Pressed {
+                tracing::info!("Global clip hotkey '{}' pressed", hotkey_label);
                 let h = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
                     let state = h.state::<AppState>();
@@ -300,7 +336,12 @@ fn register_clip_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
                 });
             }
         })
-        .map_err(|e| format!("Failed registering hotkey '{hotkey}': {e}"))?;
+        .map_err(|e| {
+            format!(
+                "Could not register '{trimmed}' (it may be reserved by Windows or another app): {e}"
+            )
+        })?;
+    tracing::info!("Registered global clip hotkey '{}'", trimmed);
     Ok(())
 }
 
@@ -339,6 +380,7 @@ pub fn run() {
     let state = AppState {
         config: RwLock::new(initial_config.clone()),
         pipeline: pipeline.clone(),
+        hotkey_paused: AtomicBool::new(false),
     };
 
     tauri::Builder::default()
@@ -347,8 +389,10 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(state)
         .setup(move |app| {
-            // Register default Clip Save global hotkey
-            let _ = register_clip_hotkey(app.handle(), &initial_config.clip_hotkey);
+            // Register Clip Save global hotkey
+            if let Err(err) = register_clip_hotkey(app.handle(), &initial_config.clip_hotkey) {
+                tracing::warn!("Initial clip hotkey registration failed: {err}");
+            }
 
             // System Tray icon & menu
             let show_item = MenuItem::with_id(app, "show", "Open Klopping", true, None::<&str>)?;
@@ -429,6 +473,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             update_config,
+            set_hotkey_capture_mode,
             list_capture_sources,
             list_audio_sources,
             set_audio_source_gain,
