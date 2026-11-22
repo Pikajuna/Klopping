@@ -56,7 +56,7 @@ body,
 /* ==================== Top Studio Header ==================== */
 .titlebar {
   display: grid;
-  grid-template-columns: auto 1fr auto;
+  grid-template-columns: auto minmax(0, auto) minmax(24px, 1fr) auto;
   align-items: center;
   gap: var(--stl-space-4);
   padding: 0 var(--stl-space-2) 0 var(--stl-space-4);
@@ -69,6 +69,19 @@ body,
   display: flex;
   align-items: center;
   gap: 10px;
+  height: 100%;
+  cursor: default;
+}
+
+.brand-logo,
+.brand-title {
+  pointer-events: none;
+}
+
+.titlebar-drag-spacer {
+  height: 100%;
+  width: 100%;
+  min-width: 24px;
 }
 
 .brand-logo {

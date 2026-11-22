@@ -40,7 +40,7 @@ export function TitleBar({
         <span className="brand-title">Klopping</span>
       </div>
 
-      <nav className="top-nav" aria-label="Primary">
+      <nav className="top-nav" aria-label="Primary" data-tauri-drag-region>
         <button
           type="button"
           className="top-nav-btn"
@@ -76,6 +76,8 @@ export function TitleBar({
           <span>Settings</span>
         </button>
       </nav>
+
+      <div className="titlebar-drag-spacer" data-tauri-drag-region aria-hidden="true" />
 
       <div className="window-controls">
         <button
