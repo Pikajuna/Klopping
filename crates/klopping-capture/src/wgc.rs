@@ -7,8 +7,11 @@ use windows::Graphics::Capture::{
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Texture2D, D3D11_BOX, D3D11_TEXTURE2D_DESC,
+};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -18,10 +21,12 @@ use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
 pub struct WgcCaptureSource {
     d3d: D3DContext,
+    winrt_device: IDirect3DDevice,
     _item: GraphicsCaptureItem,
     frame_pool: Direct3D11CaptureFramePool,
     _session: GraphicsCaptureSession,
     staging_bgra: ID3D11Texture2D,
+    pool_size: SizeInt32,
     width: u32,
     height: u32,
     has_initial_frame: bool,
@@ -99,10 +104,12 @@ impl WgcCaptureSource {
 
         Ok(Self {
             d3d: d3d.clone(),
+            winrt_device,
             _item: item,
             frame_pool,
             _session: session,
             staging_bgra,
+            pool_size: size,
             width,
             height,
             has_initial_frame: false,
@@ -128,6 +135,26 @@ impl VideoFrameSource for WgcCaptureSource {
             let w = content_size.Width.max(1) as u32;
             let h = content_size.Height.max(1) as u32;
 
+            // Recreate the WGC frame pool when the window enters/exits fullscreen or changes resolution.
+            if content_size.Width != self.pool_size.Width
+                || content_size.Height != self.pool_size.Height
+            {
+                let target_size = SizeInt32 {
+                    Width: w as i32,
+                    Height: h as i32,
+                };
+                if let Err(e) = self.frame_pool.Recreate(
+                    &self.winrt_device,
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    2,
+                    target_size,
+                ) {
+                    tracing::warn!("WGC frame_pool.Recreate({w}x{h}) failed: {e}");
+                } else {
+                    self.pool_size = target_size;
+                }
+            }
+
             if w != self.width || h != self.height {
                 self.width = w;
                 self.height = h;
@@ -146,8 +173,35 @@ impl VideoFrameSource for WgcCaptureSource {
                     .map_err(|e| KloppingError::Capture(format!("GetInterface texture failed: {e}")))?
             };
 
+            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
             unsafe {
-                self.d3d.context.CopyResource(&self.staging_bgra, &tex);
+                tex.GetDesc(&mut src_desc);
+                if src_desc.Width == self.width && src_desc.Height == self.height {
+                    self.d3d.context.CopyResource(&self.staging_bgra, &tex);
+                } else {
+                    let copy_w = src_desc.Width.min(self.width);
+                    let copy_h = src_desc.Height.min(self.height);
+                    if copy_w > 0 && copy_h > 0 {
+                        let region = D3D11_BOX {
+                            left: 0,
+                            top: 0,
+                            front: 0,
+                            right: copy_w,
+                            bottom: copy_h,
+                            back: 1,
+                        };
+                        self.d3d.context.CopySubresourceRegion(
+                            &self.staging_bgra,
+                            0,
+                            0,
+                            0,
+                            0,
+                            &tex,
+                            0,
+                            Some(&region),
+                        );
+                    }
+                }
             }
             self.has_initial_frame = true;
 

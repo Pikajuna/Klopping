@@ -51,12 +51,18 @@ export function CaptureSourceCard({
     }
   };
 
+  const isAutoFullscreen = config.captureTarget.kind === "autoFullscreen";
+  const pauseOnAltTab =
+    config.captureTarget.kind === "autoFullscreen" ? config.captureTarget.pauseOnAltTab : false;
+
   const activeTargetSummary =
-    config.captureTarget.kind === "monitor"
-      ? `DISPLAY ${config.captureTarget.index + 1} · DXGI DESKTOP`
-      : config.captureTarget.kind === "window"
-        ? `WINDOW · ${config.captureTarget.processName}`
-        : `GAME HOOK · ${config.captureTarget.exeName}`;
+    config.captureTarget.kind === "autoFullscreen"
+      ? `AUTO FULLSCREEN · WGC SAFE${config.captureTarget.pauseOnAltTab ? " · PAUSE ON ALT-TAB" : " · DESKTOP FALLBACK"}`
+      : config.captureTarget.kind === "monitor"
+        ? `DISPLAY ${config.captureTarget.index + 1} · DXGI + AUTO FULLSCREEN`
+        : config.captureTarget.kind === "window"
+          ? `WINDOW · ${config.captureTarget.processName}`
+          : `GAME HOOK · ${config.captureTarget.exeName}`;
 
   return (
     <div className="prefs-stage">
@@ -84,6 +90,39 @@ export function CaptureSourceCard({
             <span>{refreshing ? "Scanning…" : "Refresh"}</span>
           </button>
         </div>
+
+        <section className="prefs-section" aria-labelledby="auto-game-heading">
+          <div className="prefs-section-head">
+            <h2 id="auto-game-heading" className="prefs-section-title">
+              Auto Game Capture [SAFE]
+            </h2>
+          </div>
+
+          <div className="source-grid">
+            <button
+              type="button"
+              className="stl-btn source-item"
+              aria-pressed={isAutoFullscreen}
+              onClick={() =>
+                onSelectTarget({
+                  kind: "autoFullscreen",
+                  pauseOnAltTab,
+                })
+              }
+            >
+              <PixelZap size={16} />
+              <div className="source-item-body">
+                <span className="source-item-title">
+                  Active Fullscreen Game [RECOMMENDED]
+                </span>
+                <span className="source-item-sub mono">
+                  GAME ↔ DESKTOP AUTO-SWITCH · ANTI-CHEAT SAFE
+                </span>
+              </div>
+              {isAutoFullscreen && <PixelCheck size={14} />}
+            </button>
+          </div>
+        </section>
 
         <section className="prefs-section" aria-labelledby="displays-heading">
           <div className="prefs-section-head">
@@ -175,6 +214,30 @@ export function CaptureSourceCard({
           </div>
 
           <div className="prefs-list">
+            {isAutoFullscreen && (
+              <div className="pref-row">
+                <div className="pref-label-group">
+                  <span className="pref-label">Pause on Alt-Tab</span>
+                  <span className="pref-hint">
+                    Hold last game frame instead of capturing desktop/apps while unfocused
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className={`stl-btn ${pauseOnAltTab ? "btn-primary" : "btn-secondary"}`}
+                  aria-pressed={pauseOnAltTab}
+                  onClick={() =>
+                    onSelectTarget({
+                      kind: "autoFullscreen",
+                      pauseOnAltTab: !pauseOnAltTab,
+                    })
+                  }
+                >
+                  {pauseOnAltTab ? "[ON]" : "[OFF]"}
+                </button>
+              </div>
+            )}
+
             <div className="pref-row">
               <div className="pref-label-group">
                 <span className="pref-label">In-Game HUD</span>
@@ -193,7 +256,9 @@ export function CaptureSourceCard({
             <div className="pref-row">
               <div className="pref-label-group">
                 <span className="pref-label">DX11 Exclusive Fullscreen Hook</span>
-                <span className="pref-hint">Non-anti-cheat titles only</span>
+                <span className="pref-hint">
+                  Non-anti-cheat titles only · Auto-blocked if Vanguard/EAC/BattlEye detected
+                </span>
               </div>
               <button
                 type="button"

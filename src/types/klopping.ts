@@ -11,6 +11,7 @@ export type VideoCodec = "h264" | "hevc";
 export type VideoContainer = "mp4" | "mkv" | "mov";
 
 export type CaptureTarget =
+  | { kind: "autoFullscreen"; pauseOnAltTab: boolean }
   | { kind: "monitor"; index: number; name: string }
   | { kind: "window"; hwnd: number; title: string; processName: string }
   | { kind: "gameHook"; pid: number; exeName: string };

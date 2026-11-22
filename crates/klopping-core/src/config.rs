@@ -114,6 +114,10 @@ impl VideoContainer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum CaptureTarget {
+    AutoFullscreen {
+        #[serde(rename = "pauseOnAltTab", default)]
+        pause_on_alt_tab: bool,
+    },
     Monitor {
         index: u32,
         name: String,

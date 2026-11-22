@@ -14,6 +14,8 @@ interface ReplayDockProps {
 
 function targetLabel(config: KloppingConfig): string {
   switch (config.captureTarget.kind) {
+    case "autoFullscreen":
+      return "Auto Fullscreen";
     case "monitor":
       return `Display ${config.captureTarget.index + 1}`;
     case "window":

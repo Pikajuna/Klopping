@@ -9,6 +9,9 @@ use windows::core::{PCWSTR, PCSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{
     MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, VirtualAllocEx, VirtualFreeEx,
@@ -168,8 +171,65 @@ impl VideoFrameSource for HookCaptureReceiver {
     }
 }
 
+/// Known kernel anti-cheat processes that must never be active when injecting a hook DLL.
+const ANTICHEAT_PROCESSES: &[(&str, &str)] = &[
+    ("vgc.exe", "Riot Vanguard"),
+    ("vgtray.exe", "Riot Vanguard"),
+    ("easyanticheat.exe", "Easy Anti-Cheat"),
+    ("easyanticheat_eos.exe", "Easy Anti-Cheat (EOS)"),
+    ("beservice.exe", "BattlEye"),
+    ("bedaisy.exe", "BattlEye"),
+    ("faceitclient.exe", "FACEIT Anti-Cheat"),
+    ("faceitservice.exe", "FACEIT Anti-Cheat"),
+    ("eaanticheat.gameservice.exe", "EA Javelin AntiCheat"),
+    ("eaanticheat.gameservicelauncher.exe", "EA Javelin AntiCheat"),
+    ("xhunter1.exe", "XIGNCODE3"),
+    ("gamemon.des", "nProtect GameGuard"),
+    ("gamemon64.des", "nProtect GameGuard"),
+];
+
+/// Read-only process snapshot check for active kernel anti-cheats.
+/// Never opens any process handles.
+pub fn detect_running_anticheat() -> Option<&'static str> {
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found: Option<&'static str> = None;
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe_lower = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
+                if let Some((_, label)) = ANTICHEAT_PROCESSES
+                    .iter()
+                    .find(|(proc_name, _)| *proc_name == exe_lower)
+                {
+                    found = Some(*label);
+                    break;
+                }
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+        found
+    }
+}
+
 /// Opt-in injector for `klopping_hook.dll` into a user-selected legacy exclusive-fullscreen game.
 pub fn inject_hook_dll(pid: u32, dll_path: &Path) -> Result<()> {
+    if let Some(ac_name) = detect_running_anticheat() {
+        return Err(KloppingError::Capture(format!(
+            "Blocked hook injection for safety: {ac_name} is currently running. Use Auto Fullscreen or Display Capture instead (100% anti-cheat safe)."
+        )));
+    }
     if !dll_path.exists() {
         return Err(KloppingError::Capture(format!(
             "Hook DLL not found at {}",

@@ -1,3 +1,4 @@
+pub mod auto_fullscreen;
 pub mod d3d;
 pub mod desktop_dup;
 pub mod enumerator;
@@ -27,6 +28,10 @@ pub fn create_capture_source(
     hook_mode_enabled: bool,
 ) -> Result<Box<dyn VideoFrameSource>> {
     match target {
+        CaptureTarget::AutoFullscreen { pause_on_alt_tab } => {
+            let auto_src = auto_fullscreen::AutoFullscreenSource::new(d3d, *pause_on_alt_tab)?;
+            Ok(Box::new(auto_src))
+        }
         CaptureTarget::Monitor { index, .. } => {
             match desktop_dup::DesktopDuplicationSource::new(d3d, *index) {
                 Ok(src) => Ok(Box::new(src)),

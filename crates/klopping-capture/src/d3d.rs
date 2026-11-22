@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEX2D_VPOV,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 
 #[derive(Clone)]
@@ -64,12 +64,21 @@ impl D3DContext {
     }
 
     pub fn create_bgra_texture(&self, width: u32, height: u32) -> Result<ID3D11Texture2D> {
+        self.create_texture_with_format(width, height, DXGI_FORMAT_B8G8R8A8_UNORM)
+    }
+
+    pub fn create_texture_with_format(
+        &self,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> Result<ID3D11Texture2D> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -83,7 +92,7 @@ impl D3DContext {
         unsafe {
             self.device
                 .CreateTexture2D(&desc, None, Some(&mut tex))
-                .map_err(|e| KloppingError::Windows(format!("CreateTexture2D BGRA failed: {e}")))?;
+                .map_err(|e| KloppingError::Windows(format!("CreateTexture2D failed: {e}")))?;
         }
         tex.ok_or_else(|| KloppingError::Windows("CreateTexture2D returned None".into()))
     }
