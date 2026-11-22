@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { Play, FolderOpen, Trash2, RefreshCw, Film } from "lucide-react";
+import { Play, FolderOpen, Trash2, RefreshCw, Film, ExternalLink, AlertCircle } from "lucide-react";
 import { api, formatBytes } from "../lib/tauri";
 import type { ClipMetadata } from "../types/klopping";
 
@@ -19,8 +19,24 @@ export function ClipLibraryView({
   onOpenFolder,
 }: ClipLibraryViewProps) {
   const [selectedClip, setSelectedClip] = useState<ClipMetadata | null>(null);
+  const [playbackVersion, setPlaybackVersion] = useState(0);
+  const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<ClipMetadata | null>(null);
   const deleteDialogRef = useRef<HTMLDialogElement>(null);
+
+  const handleWatchClip = async (clip: ClipMetadata) => {
+    setPlaybackError(null);
+    try {
+      const repaired = await api.prepareClipForPlayback(clip.filePath);
+      if (repaired) {
+        onRefresh();
+      }
+      setPlaybackVersion((v) => v + 1);
+    } catch (err) {
+      setPlaybackError(`Could not prepare clip: ${String(err)}`);
+    }
+    setSelectedClip(clip);
+  };
 
   const requestDelete = (clip: ClipMetadata) => {
     setPendingDelete(clip);
@@ -35,11 +51,16 @@ export function ClipLibraryView({
     if (action === "delete" && pendingDelete) {
       if (selectedClip?.id === pendingDelete.id) {
         setSelectedClip(null);
+        setPlaybackError(null);
       }
       onDelete(pendingDelete);
     }
     setPendingDelete(null);
   };
+
+  const videoSrc = selectedClip
+    ? `${api.clipMediaUrl(selectedClip.filePath)}?v=${playbackVersion}`
+    : "";
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
@@ -52,7 +73,15 @@ export function ClipLibraryView({
                 {selectedClip.qualityLabel} · {formatBytes(selectedClip.sizeBytes)}
               </p>
             </div>
-            <div style={{ display: "flex", gap: 8 }}>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="stl-btn btn-secondary"
+                onClick={() => void api.openClipExternal(selectedClip.filePath)}
+              >
+                <ExternalLink size={16} aria-hidden="true" />
+                <span>System Player</span>
+              </button>
               <button
                 type="button"
                 className="stl-btn btn-secondary"
@@ -64,19 +93,59 @@ export function ClipLibraryView({
               <button
                 type="button"
                 className="stl-btn btn-secondary"
-                onClick={() => setSelectedClip(null)}
+                onClick={() => {
+                  setSelectedClip(null);
+                  setPlaybackError(null);
+                }}
               >
                 Close Player
               </button>
             </div>
           </div>
-          <video
-            key={selectedClip.filePath}
-            className="clip-video-player"
-            controls
-            autoPlay
-            src={api.clipMediaUrl(selectedClip.filePath)}
-          />
+
+          {playbackError ? (
+            <div
+              role="alert"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
+                padding: 16,
+                borderRadius: "var(--stl-radius-inner)",
+                border: "1px solid var(--danger)",
+                background: "var(--surface-2)",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <AlertCircle size={18} color="var(--danger)" aria-hidden="true" />
+                <span style={{ fontSize: 13.5 }}>{playbackError}</span>
+              </div>
+              <button
+                type="button"
+                className="stl-btn btn-primary"
+                onClick={() => void api.openClipExternal(selectedClip.filePath)}
+              >
+                <ExternalLink size={15} aria-hidden="true" />
+                <span>Open in System Player</span>
+              </button>
+            </div>
+          ) : (
+            <video
+              key={`${selectedClip.filePath}-${playbackVersion}`}
+              className="clip-video-player"
+              controls
+              autoPlay
+              playsInline
+              preload="auto"
+              src={videoSrc}
+              onError={() =>
+                setPlaybackError(
+                  "The built-in player could not decode this clip (for example, HEVC without Windows HEVC extensions). Open it in your system player instead.",
+                )
+              }
+            />
+          )}
         </section>
       )}
 
@@ -152,7 +221,7 @@ export function ClipLibraryView({
                     type="button"
                     className="stl-btn btn-primary"
                     style={{ flex: 1 }}
-                    onClick={() => setSelectedClip(clip)}
+                    onClick={() => void handleWatchClip(clip)}
                   >
                     <Play size={15} aria-hidden="true" />
                     <span>Watch</span>

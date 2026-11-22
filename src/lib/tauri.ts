@@ -30,6 +30,9 @@ export const api = {
   openOutputFolder: () => invoke<void>("open_output_folder"),
   revealClipInExplorer: (filePath: string) =>
     invoke<void>("reveal_clip_in_explorer", { filePath }),
+  openClipExternal: (filePath: string) => invoke<void>("open_clip_external", { filePath }),
+  prepareClipForPlayback: (filePath: string) =>
+    invoke<boolean>("prepare_clip_for_playback", { filePath }),
   attachGameHook: (pid: number) => invoke<string>("attach_game_hook", { pid }),
 
   async pickOutputDirectory(defaultPath?: string): Promise<string | null> {

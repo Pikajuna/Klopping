@@ -3,6 +3,8 @@ use crate::replay_buffer::ReplaySnapshot;
 use klopping_core::config::VideoCodec;
 use klopping_core::{KloppingError, Result};
 use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows::core::PCWSTR;
@@ -12,12 +14,11 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFSampleExtension_CleanPoint,
     MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_HEVC,
     MFVideoInterlace_Progressive, MF_ACCESSMODE_READWRITE, MF_FILEFLAGS_NONE,
-    MF_MPEG4SINK_MOOV_BEFORE_MDAT, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
-    MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_USER_DATA, MF_OPENMODE_DELETE_IF_EXIST,
-    MF_TRANSCODE_CONTAINERTYPE,
+    MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SUBTYPE, MF_MT_USER_DATA, MF_OPENMODE_DELETE_IF_EXIST, MF_TRANSCODE_CONTAINERTYPE,
 };
 
 fn pack_u64(hi: u32, lo: u32) -> u64 {
@@ -27,9 +28,12 @@ fn pack_u64(hi: u32, lo: u32) -> u64 {
 /// Fast-start MP4 remuxer that writes already-encoded H.264/HEVC + AAC packets from a
 /// `ReplaySnapshot` directly to disk via `IMFSinkWriter` with zero re-encoding.
 ///
-/// Opens an explicit `MF_ACCESSMODE_READWRITE` byte stream on a temporary file so
-/// `MF_MPEG4SINK_MOOV_BEFORE_MDAT` can shift `moov` to the front during `Finalize()`
-/// without hitting `E_ACCESSDENIED (0x80070005)`, then atomically renames to `output_path`.
+/// NOTE: We intentionally do NOT set `MF_MPEG4SINK_MOOV_BEFORE_MDAT` on `IMFSinkWriter`
+/// because Windows 11's Media Foundation MPEG-4 sink has a bug on files > 1 MiB where it
+/// shifts `mdat` forward by an extra 1 MiB block without updating `stco` offsets, producing
+/// a corrupt MP4. Instead, MF writes a clean standard `ftyp + mdat + moov` file and we
+/// relocate `moov` ahead of `mdat` in pure Rust (updating `stco`/`co64` offsets cleanly)
+/// before atomically renaming to `output_path`.
 pub fn write_replay_mp4(snapshot: &ReplaySnapshot, output_path: &Path) -> Result<()> {
     init_media_foundation()?;
 
@@ -37,18 +41,26 @@ pub fn write_replay_mp4(snapshot: &ReplaySnapshot, output_path: &Path) -> Result
         std::fs::create_dir_all(parent)?;
     }
 
-    let tmp_path = output_path.with_extension("mp4.tmp");
-    let res = write_to_path_rw(snapshot, &tmp_path);
+    let raw_tmp = output_path.with_extension("mp4.raw.tmp");
+    let fast_tmp = output_path.with_extension("mp4.fast.tmp");
 
-    if let Err(err) = res {
-        let _ = std::fs::remove_file(&tmp_path);
+    let write_res = write_to_path_rw(snapshot, &raw_tmp);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&raw_tmp);
+        return Err(err);
+    }
+
+    let fast_res = relocate_moov_before_mdat(&raw_tmp, &fast_tmp);
+    let _ = std::fs::remove_file(&raw_tmp);
+    if let Err(err) = fast_res {
+        let _ = std::fs::remove_file(&fast_tmp);
         return Err(err);
     }
 
     if output_path.exists() {
         let _ = std::fs::remove_file(output_path);
     }
-    std::fs::rename(&tmp_path, output_path)?;
+    std::fs::rename(&fast_tmp, output_path)?;
     Ok(())
 }
 
@@ -68,10 +80,9 @@ fn write_to_path_rw(snapshot: &ReplaySnapshot, file_path: &Path) -> Result<()> {
         .map_err(|e| map_step("MFCreateFile(READWRITE)", e))?;
 
         let mut attrs: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut attrs, 2).map_err(|e| map_step("MFCreateAttributes", e))?;
+        MFCreateAttributes(&mut attrs, 1).map_err(|e| map_step("MFCreateAttributes", e))?;
         let attrs = attrs.ok_or_else(|| KloppingError::Encoder("Attrs None".into()))?;
         let _ = attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4);
-        let _ = attrs.SetUINT32(&MF_MPEG4SINK_MOOV_BEFORE_MDAT, 1);
 
         let writer: IMFSinkWriter =
             MFCreateSinkWriterFromURL(PCWSTR::null(), &byte_stream, &attrs)
@@ -208,7 +219,8 @@ fn write_to_path_rw(snapshot: &ReplaySnapshot, file_path: &Path) -> Result<()> {
                     pts = last_a_pts + 1;
                 }
                 last_a_pts = pts;
-                let sample = build_sample(&pkt.data, pts, pkt.duration_100ns.max(1), false)?;
+                // Every AAC frame is a clean sync point
+                let sample = build_sample(&pkt.data, pts, pkt.duration_100ns.max(1), true)?;
                 writer
                     .WriteSample(stream_id, &sample)
                     .map_err(|e| map_step("WriteSample(audio)", e))?;
@@ -225,6 +237,342 @@ fn write_to_path_rw(snapshot: &ReplaySnapshot, file_path: &Path) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Mp4Box {
+    offset: u64,
+    size: u64,
+    kind: [u8; 4],
+}
+
+fn read_top_level_boxes(file: &mut File, file_len: u64) -> Result<Vec<Mp4Box>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut boxes = Vec::new();
+    let mut pos = 0u64;
+    let mut hdr = [0u8; 8];
+
+    while pos + 8 <= file_len {
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut hdr)?;
+        let raw_size = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let size = if raw_size == 1 {
+            if pos + 16 > file_len {
+                return Err(KloppingError::Encoder("Truncated 64-bit MP4 box header".into()));
+            }
+            let mut ext = [0u8; 8];
+            file.read_exact(&mut ext)?;
+            u64::from_be_bytes(ext)
+        } else if raw_size == 0 {
+            file_len - pos
+        } else {
+            raw_size
+        };
+
+        if size < 8 || pos.saturating_add(size) > file_len {
+            return Err(KloppingError::Encoder(format!(
+                "Invalid MP4 box {:?} at offset {} (size {}, file_len {})",
+                String::from_utf8_lossy(&kind),
+                pos,
+                size,
+                file_len
+            )));
+        }
+
+        boxes.push(Mp4Box {
+            offset: pos,
+            size,
+            kind,
+        });
+        pos += size;
+    }
+
+    if pos != file_len {
+        return Err(KloppingError::Encoder(format!(
+            "MP4 trailing bytes after box list ({pos} != {file_len})"
+        )));
+    }
+
+    Ok(boxes)
+}
+
+/// Recursively shift all `stco` (32-bit) and `co64` (64-bit) chunk offsets inside a `moov` box
+/// by `delta` bytes (positive when moving `moov` before `mdat`).
+fn patch_moov_chunk_offsets(buf: &mut [u8], start: usize, end: usize, delta: i64) -> Result<()> {
+    let mut pos = start;
+    while pos + 8 <= end {
+        let raw_size = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+        let kind = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
+        let (hdr_len, size) = if raw_size == 1 {
+            if pos + 16 > end {
+                break;
+            }
+            let ext = u64::from_be_bytes(buf[pos + 8..pos + 16].try_into().unwrap()) as usize;
+            (16usize, ext)
+        } else if raw_size == 0 {
+            (8usize, end - pos)
+        } else {
+            (8usize, raw_size)
+        };
+
+        if size < hdr_len || pos + size > end {
+            break;
+        }
+
+        let payload_start = pos + hdr_len;
+        let box_end = pos + size;
+
+        match &kind {
+            b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => {
+                patch_moov_chunk_offsets(buf, payload_start, box_end, delta)?;
+            }
+            b"stco" => {
+                // FullBox: 4 bytes version/flags + 4 bytes entry_count + entry_count * u32
+                if payload_start + 8 <= box_end {
+                    let count = u32::from_be_bytes(
+                        buf[payload_start + 4..payload_start + 8].try_into().unwrap(),
+                    ) as usize;
+                    let table_start = payload_start + 8;
+                    if table_start + count * 4 <= box_end {
+                        for i in 0..count {
+                            let off = table_start + i * 4;
+                            let val = u32::from_be_bytes(buf[off..off + 4].try_into().unwrap()) as i64;
+                            let updated = val + delta;
+                            if updated < 0 || updated > u32::MAX as i64 {
+                                return Err(KloppingError::Encoder(
+                                    "MP4 stco chunk offset overflow while relocating moov".into(),
+                                ));
+                            }
+                            buf[off..off + 4].copy_from_slice(&(updated as u32).to_be_bytes());
+                        }
+                    }
+                }
+            }
+            b"co64" => {
+                // FullBox: 4 bytes version/flags + 4 bytes entry_count + entry_count * u64
+                if payload_start + 8 <= box_end {
+                    let count = u32::from_be_bytes(
+                        buf[payload_start + 4..payload_start + 8].try_into().unwrap(),
+                    ) as usize;
+                    let table_start = payload_start + 8;
+                    if table_start + count * 8 <= box_end {
+                        for i in 0..count {
+                            let off = table_start + i * 8;
+                            let val = u64::from_be_bytes(buf[off..off + 8].try_into().unwrap());
+                            let updated = if delta >= 0 {
+                                val.checked_add(delta as u64)
+                            } else {
+                                val.checked_sub((-delta) as u64)
+                            }
+                            .ok_or_else(|| {
+                                KloppingError::Encoder(
+                                    "MP4 co64 chunk offset overflow while relocating moov".into(),
+                                )
+                            })?;
+                            buf[off..off + 8].copy_from_slice(&updated.to_be_bytes());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        pos = box_end;
+    }
+    Ok(())
+}
+
+fn copy_range(src: &mut File, dst: &mut File, offset: u64, mut remaining: u64) -> Result<()> {
+    src.seek(SeekFrom::Start(offset))?;
+    let mut chunk = vec![0u8; 256 * 1024];
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(chunk.len());
+        src.read_exact(&mut chunk[..to_read])?;
+        dst.write_all(&chunk[..to_read])?;
+        remaining -= to_read as u64;
+    }
+    Ok(())
+}
+
+/// Pure-Rust `qt-faststart`: moves `moov` ahead of `mdat` while shifting `stco`/`co64` offsets,
+/// producing an immediately streamable & seekable MP4 without Media Foundation's 1 MiB shift bug.
+fn relocate_moov_before_mdat(src_path: &Path, dst_path: &Path) -> Result<()> {
+    let mut src = File::open(src_path)?;
+    let file_len = src.metadata()?.len();
+    let boxes = read_top_level_boxes(&mut src, file_len)?;
+
+    let moov_idx = boxes
+        .iter()
+        .position(|b| &b.kind == b"moov")
+        .ok_or_else(|| KloppingError::Encoder("Generated MP4 is missing moov atom".into()))?;
+    let mdat_idx = boxes
+        .iter()
+        .position(|b| &b.kind == b"mdat")
+        .ok_or_else(|| KloppingError::Encoder("Generated MP4 is missing mdat atom".into()))?;
+
+    if moov_idx < mdat_idx {
+        // Already fast-start and structurally verified
+        drop(src);
+        std::fs::copy(src_path, dst_path)?;
+        return Ok(());
+    }
+
+    let moov_box = boxes[moov_idx];
+    let mut moov_bytes = vec![0u8; moov_box.size as usize];
+    src.seek(SeekFrom::Start(moov_box.offset))?;
+    src.read_exact(&mut moov_bytes)?;
+
+    // Because `moov` is inserted immediately before `mdat`, every box from `mdat` onward
+    // (including `mdat` itself) shifts forward by exactly `moov_box.size` bytes.
+    let moov_len = moov_bytes.len();
+    patch_moov_chunk_offsets(&mut moov_bytes, 0, moov_len, moov_box.size as i64)?;
+
+    let mut dst = File::create(dst_path)?;
+
+    // 1. Copy boxes before `mdat` (typically `ftyp`, optional `uuid`/`free`)
+    for b in &boxes[..mdat_idx] {
+        copy_range(&mut src, &mut dst, b.offset, b.size)?;
+    }
+
+    // 2. Write relocated `moov` right before `mdat`
+    dst.write_all(&moov_bytes)?;
+
+    // 3. Copy remaining boxes from `mdat` onward, skipping the old `moov`
+    for (idx, b) in boxes.iter().enumerate().skip(mdat_idx) {
+        if idx == moov_idx {
+            continue;
+        }
+        copy_range(&mut src, &mut dst, b.offset, b.size)?;
+    }
+
+    dst.flush()?;
+    drop(dst);
+
+    // Sanity-verify the final file has contiguous, valid top-level boxes
+    let mut verify = File::open(dst_path)?;
+    let verify_len = verify.metadata()?.len();
+    let verified = read_top_level_boxes(&mut verify, verify_len)?;
+    let has_moov_first = verified.iter().position(|b| &b.kind == b"moov")
+        < verified.iter().position(|b| &b.kind == b"mdat");
+    if !has_moov_first {
+        return Err(KloppingError::Encoder(
+            "Fast-start verification failed: moov not before mdat".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Detects and repairs clips previously corrupted by Windows Media Foundation's
+/// `MF_MPEG4SINK_MOOV_BEFORE_MDAT` 1 MiB gap bug (`ftyp` + `moov` + 1 MiB unshifted gap + `mdat`).
+/// Returns `Ok(true)` if the clip was repaired, `Ok(false)` if it was already valid or not
+/// matching this specific signature.
+pub fn repair_mf_gap_if_needed(path: &Path) -> Result<bool> {
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+
+    // If the file already has valid contiguous top-level boxes, do nothing.
+    if read_top_level_boxes(&mut file, file_len).is_ok() {
+        return Ok(false);
+    }
+
+    // Walk valid leading boxes (`ftyp`, optional `uuid`/`free`, `moov`) until the first broken boundary
+    file.seek(SeekFrom::Start(0))?;
+    let mut pos = 0u64;
+    let mut saw_ftyp = false;
+    let mut moov_end: Option<u64> = None;
+    let mut hdr = [0u8; 8];
+
+    while pos + 8 <= file_len {
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut hdr)?;
+        let raw_size = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        if raw_size < 8 || pos.saturating_add(raw_size) > file_len {
+            break;
+        }
+        if &kind == b"ftyp" {
+            saw_ftyp = true;
+        } else if &kind == b"moov" {
+            moov_end = Some(pos + raw_size);
+            break;
+        }
+        pos += raw_size;
+    }
+
+    let Some(moov_end_pos) = moov_end else {
+        return Ok(false);
+    };
+    if !saw_ftyp {
+        return Ok(false);
+    }
+
+    // Check for the exact 1 MiB (`0x100000`) Media Foundation shift bug
+    const MF_GAP_BYTES: u64 = 1024 * 1024;
+    let mdat_pos = moov_end_pos + MF_GAP_BYTES;
+    if mdat_pos + 8 > file_len {
+        return Ok(false);
+    }
+
+    file.seek(SeekFrom::Start(mdat_pos))?;
+    file.read_exact(&mut hdr)?;
+    let raw_mdat_size = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+    let mdat_kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
+    if &mdat_kind != b"mdat" {
+        return Ok(false);
+    }
+
+    let mdat_size = if raw_mdat_size == 1 {
+        if mdat_pos + 16 > file_len {
+            return Ok(false);
+        }
+        let mut ext = [0u8; 8];
+        file.read_exact(&mut ext)?;
+        u64::from_be_bytes(ext)
+    } else if raw_mdat_size == 0 {
+        file_len - mdat_pos
+    } else {
+        raw_mdat_size
+    };
+
+    if mdat_pos + mdat_size != file_len {
+        return Ok(false);
+    }
+
+    // Exact match confirmed! Strip the 1 MiB gap atomically into a temp file and verify.
+    let tmp_path = path.with_extension("mp4.repair.tmp");
+    let repair_res = (|| -> Result<()> {
+        let mut dst = File::create(&tmp_path)?;
+        copy_range(&mut file, &mut dst, 0, moov_end_pos)?;
+        copy_range(&mut file, &mut dst, mdat_pos, mdat_size)?;
+        dst.flush()?;
+        drop(dst);
+
+        let mut verify = File::open(&tmp_path)?;
+        let verify_len = verify.metadata()?.len();
+        read_top_level_boxes(&mut verify, verify_len)?;
+        Ok(())
+    })();
+
+    drop(file);
+
+    if let Err(err) = repair_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    // Replace original file atomically on Windows (remove + rename)
+    let backup_path = path.with_extension("mp4.bak");
+    let _ = std::fs::remove_file(&backup_path);
+    std::fs::rename(path, &backup_path)?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::rename(&backup_path, path);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    let _ = std::fs::remove_file(&backup_path);
+    Ok(true)
 }
 
 unsafe fn build_sample(
@@ -269,33 +617,69 @@ mod tests {
     use crate::replay_buffer::{EncodedVideoPacket, StreamHeaderInfo};
     use bytes::Bytes;
 
+    fn extract_stco_offsets(buf: &[u8], start: usize, end: usize, out: &mut Vec<u32>) {
+        let mut pos = start;
+        while pos + 8 <= end {
+            let size = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+            let kind = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
+            if size < 8 || pos + size > end {
+                break;
+            }
+            match &kind {
+                b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl" => {
+                    extract_stco_offsets(buf, pos + 8, pos + size, out);
+                }
+                b"stco" => {
+                    let count = u32::from_be_bytes(buf[pos + 12..pos + 16].try_into().unwrap()) as usize;
+                    for i in 0..count {
+                        let o = pos + 16 + i * 4;
+                        out.push(u32::from_be_bytes(buf[o..o + 4].try_into().unwrap()));
+                    }
+                }
+                _ => {}
+            }
+            pos += size;
+        }
+    }
+
     #[test]
-    fn writes_playable_fast_start_mp4_with_moov_and_mdat() {
+    fn writes_playable_fast_start_mp4_larger_than_1mib_with_valid_atoms_and_offsets() {
         let mut aac = AacAudioEncoder::new().expect("AAC encoder should init on Windows");
         let silence = vec![0i16; 480 * 2];
         let mut audio_packets = Vec::new();
-        for i in 0..10i64 {
+        for i in 0..100i64 {
             let pkts = aac.encode_pcm_i16(&silence, i * 100_000).unwrap();
             audio_packets.extend(pkts);
         }
 
-        // Minimal Annex-B H.264 SPS + PPS + IDR slice bytes
+        // Minimal Annex-B H.264 SPS + PPS + padded IDR payload so total MP4 > 1.5 MiB
+        // (previously triggered Windows MF's 1 MiB MOOV_BEFORE_MDAT corruption bug).
         let sps_pps: Vec<u8> = vec![
             0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x00, 0xA0, 0x47, 0xFE, 0xB8,
             0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
         ];
-        let idr = Bytes::from_static(&[
-            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x1E, 0xD9, 0x00, 0xA0, 0x47, 0xFE, 0xB8,
-            0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88,
-            0x84, 0x00, 0x33, 0xFF,
-        ]);
+        let mut big_idr = Vec::with_capacity(48 * 1024);
+        big_idr.extend_from_slice(&sps_pps);
+        big_idr.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x33]);
+        big_idr.resize(48 * 1024, 0xAA);
+        let idr_bytes = Bytes::from(big_idr);
+
+        let mut video_packets = Vec::new();
+        for i in 0..36i64 {
+            video_packets.push(EncodedVideoPacket {
+                pts_100ns: i * 333_333,
+                duration_100ns: 333_333,
+                is_keyframe: i % 12 == 0,
+                data: idr_bytes.clone(),
+            });
+        }
 
         let snapshot = ReplaySnapshot {
             header: StreamHeaderInfo {
                 width: 640,
                 height: 360,
                 fps: 30,
-                bitrate_bps: 2_000_000,
+                bitrate_bps: 4_000_000,
                 codec: VideoCodec::H264,
                 video_seq_header: sps_pps,
                 audio_user_data: aac.user_data().to_vec(),
@@ -304,36 +688,60 @@ mod tests {
                 audio_avg_bytes_per_sec: aac.avg_bytes_per_sec(),
             },
             start_pts_100ns: 0,
-            duration_secs: 0.1,
-            video_packets: vec![
-                EncodedVideoPacket {
-                    pts_100ns: 0,
-                    duration_100ns: 333_333,
-                    is_keyframe: true,
-                    data: idr.clone(),
-                },
-                EncodedVideoPacket {
-                    pts_100ns: 333_333,
-                    duration_100ns: 333_333,
-                    is_keyframe: false,
-                    data: idr,
-                },
-            ],
+            duration_secs: 1.2,
+            video_packets,
             audio_packets,
         };
 
-        let out_path = std::env::temp_dir().join("klopping_faststart_test.mp4");
+        let out_path = std::env::temp_dir().join("klopping_faststart_large_test.mp4");
         let _ = std::fs::remove_file(&out_path);
-        write_replay_mp4(&snapshot, &out_path).expect("write_replay_mp4 must succeed with moov");
+        write_replay_mp4(&snapshot, &out_path).expect("write_replay_mp4 must succeed");
 
-        let bytes = std::fs::read(&out_path).expect("output mp4 must exist");
-        let has_ftyp = bytes.windows(4).any(|w| w == b"ftyp");
-        let has_moov = bytes.windows(4).any(|w| w == b"moov");
-        let has_mdat = bytes.windows(4).any(|w| w == b"mdat");
+        let mut f = File::open(&out_path).expect("output mp4 must exist");
+        let len = f.metadata().unwrap().len();
+        assert!(len > 1_500_000, "test MP4 must exceed 1 MiB (got {len})");
+
+        let boxes = read_top_level_boxes(&mut f, len).expect("all top-level MP4 boxes must be valid");
+        let moov_idx = boxes.iter().position(|b| &b.kind == b"moov").expect("missing moov");
+        let mdat_idx = boxes.iter().position(|b| &b.kind == b"mdat").expect("missing mdat");
+        assert!(moov_idx < mdat_idx, "moov must precede mdat for fast-start playback");
+
+        let mdat = boxes[mdat_idx];
+        let moov = boxes[moov_idx];
+        let mut moov_buf = vec![0u8; moov.size as usize];
+        f.seek(SeekFrom::Start(moov.offset)).unwrap();
+        f.read_exact(&mut moov_buf).unwrap();
+
+        let mut offsets = Vec::new();
+        extract_stco_offsets(&moov_buf, 0, moov_buf.len(), &mut offsets);
+        assert!(!offsets.is_empty(), "moov must contain stco chunk offsets");
+        for off in offsets {
+            let o = off as u64;
+            assert!(
+                o >= mdat.offset + 8 && o < mdat.offset + mdat.size,
+                "stco offset {o} lies outside mdat [{}..{}]",
+                mdat.offset + 8,
+                mdat.offset + mdat.size
+            );
+        }
+
+        // Also verify repair_mf_gap_if_needed is a safe no-op on a valid file
+        drop(f);
+        assert!(!repair_mf_gap_if_needed(&out_path).unwrap());
+
+        // Synthesize the exact 1 MiB MF gap corruption and confirm repair fixes it
+        let valid_bytes = std::fs::read(&out_path).unwrap();
+        let split_at = mdat.offset as usize;
+        let mut broken = Vec::with_capacity(valid_bytes.len() + 1024 * 1024);
+        broken.extend_from_slice(&valid_bytes[..split_at]);
+        broken.resize(broken.len() + 1024 * 1024, 0x5A);
+        broken.extend_from_slice(&valid_bytes[split_at..]);
+        std::fs::write(&out_path, &broken).unwrap();
+
+        assert!(repair_mf_gap_if_needed(&out_path).unwrap());
+        let repaired_bytes = std::fs::read(&out_path).unwrap();
+        assert_eq!(repaired_bytes, valid_bytes);
+
         let _ = std::fs::remove_file(&out_path);
-
-        assert!(has_ftyp, "MP4 missing ftyp atom");
-        assert!(has_moov, "MP4 missing moov atom (Finalize did not write moov)");
-        assert!(has_mdat, "MP4 missing mdat atom");
     }
 }

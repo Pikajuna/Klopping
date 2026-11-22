@@ -255,7 +255,7 @@ impl GpuScalerNv12 {
                     KloppingError::Windows(format!("CreateVideoProcessorInputView failed: {e}"))
                 })?;
 
-            let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 OutputIndex: 0,
                 InputFrameOrField: 0,
@@ -267,14 +267,16 @@ impl GpuScalerNv12 {
                 ppPastSurfacesRight: std::ptr::null_mut(),
                 pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
                 ppFutureSurfacesRight: std::ptr::null_mut(),
-            };
+            }];
 
             let res = self.video_context.VideoProcessorBlt(
                 &self.processor,
                 &self.output_view,
                 0,
-                &[stream],
+                &streams,
             );
+            let _ = std::mem::ManuallyDrop::take(&mut streams[0].pInputSurface);
+            let _ = std::mem::ManuallyDrop::take(&mut streams[0].pInputSurfaceRight);
             res.map_err(|e| KloppingError::Windows(format!("VideoProcessorBlt failed: {e}")))?;
         }
         Ok(self.output_texture.clone())

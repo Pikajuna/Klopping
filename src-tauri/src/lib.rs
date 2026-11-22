@@ -214,6 +214,28 @@ fn reveal_clip_in_explorer(file_path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn open_clip_external(file_path: String) -> Result<(), String> {
+    let path = PathBuf::from(&file_path);
+    if !path.exists() {
+        return Err("Clip file not found on disk.".into());
+    }
+    let _ = std::process::Command::new("explorer")
+        .arg(&path)
+        .spawn()
+        .map_err(|e| format!("Failed opening clip in default player: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn prepare_clip_for_playback(file_path: String) -> Result<bool, String> {
+    let path = PathBuf::from(&file_path);
+    if !path.exists() {
+        return Err("Clip file not found on disk.".into());
+    }
+    klopping_encoder::mp4_writer::repair_mf_gap_if_needed(&path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn attach_game_hook(state: State<'_, AppState>, pid: u32) -> Result<String, String> {
     if !state.config.read().hook_mode_enabled {
         return Err("Enable Exclusive Fullscreen Hook Mode first.".into());
@@ -412,6 +434,8 @@ pub fn run() {
             delete_clip,
             open_output_folder,
             reveal_clip_in_explorer,
+            open_clip_external,
+            prepare_clip_for_playback,
             attach_game_hook,
         ])
         .run(tauri::generate_context!())
