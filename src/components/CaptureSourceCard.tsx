@@ -97,7 +97,7 @@ export function CaptureSourceCard({
                 <strong style={{ fontSize: 14.5 }}>Display {m.index + 1}</strong>
                 {m.isPrimary && <span className="recommended-pill">Primary</span>}
               </div>
-              <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+              <span className="choice-card-meta">
                 {m.width} × {m.height} · DXGI Fullscreen
               </span>
             </button>
@@ -141,9 +141,9 @@ export function CaptureSourceCard({
                 </strong>
               </div>
               <span
+                className="choice-card-meta"
                 style={{
                   fontSize: 12,
-                  color: "var(--text-secondary)",
                   overflow: "hidden",
                   textOverflow: "ellipsis",
                   whiteSpace: "nowrap",
@@ -161,14 +161,9 @@ export function CaptureSourceCard({
       <div style={{ display: "flex", flexWrap: "wrap", gap: 12, marginBottom: 14 }}>
         <button
           type="button"
-          className="stl-btn btn-secondary"
+          className={`stl-btn ${config.overlayEnabled ? "btn-toggle-active" : "btn-secondary"}`}
           aria-pressed={config.overlayEnabled}
           onClick={() => onToggleOverlay(!config.overlayEnabled)}
-          style={
-            config.overlayEnabled
-              ? { borderColor: "var(--accent)", background: "rgba(10, 132, 255, 0.14)" }
-              : undefined
-          }
         >
           <Layers size={16} aria-hidden="true" />
           <span>In-Game HUD Pill: {config.overlayEnabled ? "On" : "Off"}</span>
@@ -176,14 +171,9 @@ export function CaptureSourceCard({
 
         <button
           type="button"
-          className="stl-btn btn-secondary"
+          className={`stl-btn ${config.hookModeEnabled ? "btn-toggle-warning" : "btn-secondary"}`}
           aria-pressed={config.hookModeEnabled}
           onClick={openHookConfirm}
-          style={
-            config.hookModeEnabled
-              ? { borderColor: "var(--warning)", background: "rgba(255, 214, 10, 0.14)" }
-              : undefined
-          }
         >
           <Zap size={16} aria-hidden="true" />
           <span>
@@ -196,7 +186,7 @@ export function CaptureSourceCard({
         <details className="apple-disclosure" open>
           <summary>
             <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-              <ShieldAlert size={16} color="var(--warning)" aria-hidden="true" />
+              <ShieldAlert size={16} color="var(--warning-text)" aria-hidden="true" />
               Attach klopping_hook.dll to Legacy Exclusive-Fullscreen DX11 Game
             </span>
           </summary>

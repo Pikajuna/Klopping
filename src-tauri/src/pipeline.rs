@@ -250,6 +250,10 @@ impl KloppingPipeline {
                             Ok(nv12_tex) => {
                                 match video_encoder.encode_nv12_frame(&nv12_tex, pts_100ns) {
                                     Ok(packets) => {
+                                        let seq = video_encoder.seq_header();
+                                        if !seq.is_empty() {
+                                            v_rb.update_video_seq_header(seq);
+                                        }
                                         for pkt in packets {
                                             v_rb.push_video(pkt);
                                         }

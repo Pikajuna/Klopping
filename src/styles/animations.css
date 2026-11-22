@@ -18,6 +18,7 @@
     transform var(--stl-dur-fast) var(--stl-ease-out),
     background-color var(--stl-dur-fast) var(--stl-ease-out),
     border-color var(--stl-dur-fast) var(--stl-ease-out),
+    color var(--stl-dur-fast) var(--stl-ease-out),
     box-shadow var(--stl-dur-fast) var(--stl-ease-out);
   will-change: transform;
 }
@@ -34,11 +35,10 @@
   }
 }
 
-/* Law 3: Staging the Focus */
+/* Law 3: Staging the Focus — crisp solid outline, zero glow */
 :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
   outline: 2px solid var(--stl-focus-color);
-  outline-offset: 3px;
-  box-shadow: 0 0 0 5px rgba(56, 189, 248, 0.22);
+  outline-offset: 2px;
 }
 
 /* Law 4: Pose-to-Pose + Law 5: Follow-Through Staggered Entrance */
@@ -144,13 +144,15 @@
   }
 }
 
-/* Live armed recording dot pulse — explicitly gated behind no-preference (modern-web-guidance: motion) */
+/* Live armed recording dot pulse — crisp scale/opacity pulse with zero glow */
 @keyframes klop-live-pulse {
   0%, 100% {
-    box-shadow: 0 0 0 0 rgba(255, 69, 58, 0.55);
+    opacity: 1;
+    transform: scale(1);
   }
-  65% {
-    box-shadow: 0 0 0 8px rgba(255, 69, 58, 0);
+  50% {
+    opacity: 0.45;
+    transform: scale(0.86);
   }
 }
 
@@ -160,19 +162,18 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .live-dot[data-armed="true"] {
-    animation: klop-live-pulse 1.8s var(--stl-ease-in-out) infinite;
+    animation: klop-live-pulse 1.6s var(--stl-ease-in-out) infinite;
   }
 }
 
 /* Native <dialog> top-layer animation & scroll-chaining guard (modern-web-guidance: dialog + motion) */
 dialog.apple-dialog {
   padding: 0;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-strong);
   border-radius: var(--stl-radius-outer);
-  background: var(--bg-canvas);
+  background: var(--surface-1);
   color: var(--text-primary);
   box-shadow: var(--stl-shadow-3), var(--stl-specular);
-  backdrop-filter: blur(28px) saturate(180%);
   max-width: min(440px, 92vw);
   width: 100%;
   opacity: 0;
@@ -203,8 +204,8 @@ dialog.apple-dialog:modal {
 }
 
 dialog.apple-dialog::backdrop {
-  background: rgba(6, 8, 14, 0.58);
-  backdrop-filter: blur(8px);
+  background: rgba(0, 0, 0, 0.72);
+  backdrop-filter: blur(6px);
   overflow: hidden;
   overscroll-behavior: contain;
 }

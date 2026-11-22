@@ -1,6 +1,14 @@
 :root {
-  /* Native browser UI dark/light support (modern-web-guidance: dark-mode) */
-  color-scheme: dark light;
+  /* Native browser UI dark/light support (modern-web-guidance: dark-mode & dark-mode-toggle) */
+  color-scheme: light dark;
+
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
+
+  &:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
 
   /* STL-WebDevSkill Motion Curves (Laws 5 & 6: Follow-through, Slow in & slow out) */
   --stl-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
@@ -30,82 +38,124 @@
   --stl-radius-outer: 20px;
   --stl-radius-pill: 999px;
 
-  /* 3D Solid Drawing Shadows & Specular Highlights (Law 11) */
-  --stl-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.10);
-  --stl-shadow-2: 0 8px 24px rgba(0, 0, 0, 0.24), 0 2px 8px rgba(0, 0, 0, 0.14);
-  --stl-shadow-3: 0 20px 48px rgba(0, 0, 0, 0.38), 0 6px 16px rgba(0, 0, 0, 0.20);
-  --stl-specular: inset 0 1px 0 rgba(255, 255, 255, 0.15);
+  /* Pure True-Black Dark Palette (zero slate/greyish cast) */
+  --bg-canvas-dark: #000000;
+  --bg-sidebar-dark: #000000;
+  --surface-1-dark: #0a0a0a;
+  --surface-2-dark: #141414;
+  --surface-hover-dark: #1f1f1f;
+  --surface-3-dark: #262626;
+  --border-subtle-dark: #222222;
+  --border-strong-dark: #3a3a3a;
+  --text-primary-dark: #ffffff;
+  --text-secondary-dark: #a3a3a3;
+  --badge-bg-dark: #1c1c1c;
 
-  /* Apple Sequoia Dark Material Palette (default) */
-  --bg-canvas-dark: rgba(16, 17, 22, 0.86);
-  --bg-canvas-light: rgba(242, 244, 248, 0.90);
-  --bg-sidebar-dark: rgba(24, 25, 32, 0.72);
-  --bg-sidebar-light: rgba(232, 235, 242, 0.78);
-  --surface-1-dark: rgba(34, 36, 46, 0.72);
-  --surface-1-light: rgba(255, 255, 255, 0.82);
-  --surface-2-dark: rgba(46, 49, 62, 0.68);
-  --surface-2-light: rgba(244, 246, 250, 0.92);
-  --border-subtle-dark: rgba(255, 255, 255, 0.11);
-  --border-subtle-light: rgba(15, 23, 42, 0.11);
-  --text-primary-dark: #f5f5f7;
-  --text-primary-light: #111318;
-  --text-secondary-dark: #a1a6b4;
-  --text-secondary-light: #4b5565;
+  /* Crisp Clean Light Palette */
+  --bg-canvas-light: #ffffff;
+  --bg-sidebar-light: #f8f8f8;
+  --surface-1-light: #ffffff;
+  --surface-2-light: #f2f2f2;
+  --surface-hover-light: #e5e5e5;
+  --surface-3-light: #d4d4d4;
+  --border-subtle-light: #e2e2e2;
+  --border-strong-light: #8c8c8c;
+  --text-primary-light: #000000;
+  --text-secondary-light: #525252;
+  --badge-bg-light: #e8e8e8;
 
-  --apple-blue-dark: #0a84ff;
-  --apple-blue-light: #0071e3;
-  --apple-red-dark: #ff453a;
-  --apple-red-light: #e02d22;
-  --apple-green-dark: #30d158;
-  --apple-green-light: #1e9e45;
-  --apple-amber-dark: #ffd60a;
-  --apple-amber-light: #b87c00;
+  /* Clean Solid One-Color Semantic Tokens (WCAG AA >= 4.5:1 text contrast) */
+  --accent-dark: #2563eb;
+  --accent-hover-dark: #1d4ed8;
+  --accent-light: #1d4ed8;
+  --accent-hover-light: #1e40af;
+  --accent-contrast: #ffffff;
 
-  /* Resolved Tokens (fallback for older engines) */
+  --danger-dark: #dc2626;
+  --danger-hover-dark: #b91c1c;
+  --danger-light: #c81e1e;
+  --danger-hover-light: #991b1b;
+  --danger-contrast: #ffffff;
+
+  --success-dark: #15803d;
+  --success-hover-dark: #166534;
+  --success-light: #15803d;
+  --success-hover-light: #166534;
+  --success-text-dark: #22c55e;
+  --success-text-light: #15803d;
+
+  --warning-dark: #b45309;
+  --warning-hover-dark: #92400e;
+  --warning-light: #b45309;
+  --warning-hover-light: #92400e;
+  --warning-text-dark: #f59e0b;
+  --warning-text-light: #b45309;
+
+  --focus-color-dark: #ffffff;
+  --focus-color-light: #000000;
+
+  --scrollbar-thumb-dark: #404040;
+  --scrollbar-thumb-light: #a3a3a3;
+  --scrollbar-track-dark: #000000;
+  --scrollbar-track-light: #ffffff;
+
+  /* Neutral 3D Solid Drawing Shadows (Law 11 — zero colored glow) */
+  --stl-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.45), 0 2px 4px rgba(0, 0, 0, 0.30);
+  --stl-shadow-2: 0 6px 18px rgba(0, 0, 0, 0.55), 0 2px 6px rgba(0, 0, 0, 0.35);
+  --stl-shadow-3: 0 16px 36px rgba(0, 0, 0, 0.72), 0 6px 14px rgba(0, 0, 0, 0.48);
+  --stl-specular: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+
+  /* Resolved Tokens (fallback for engines without light-dark()) */
   --bg-canvas: var(--bg-canvas-dark);
   --bg-sidebar: var(--bg-sidebar-dark);
   --surface-1: var(--surface-1-dark);
   --surface-2: var(--surface-2-dark);
+  --surface-hover: var(--surface-hover-dark);
+  --surface-3: var(--surface-3-dark);
   --border-subtle: var(--border-subtle-dark);
+  --border-strong: var(--border-strong-dark);
   --text-primary: var(--text-primary-dark);
   --text-secondary: var(--text-secondary-dark);
-  --accent: var(--apple-blue-dark);
-  --danger: var(--apple-red-dark);
-  --success: var(--apple-green-dark);
-  --warning: var(--apple-amber-dark);
-  --stl-focus-color: #38bdf8;
-  --scrollbar-thumb: rgba(160, 168, 184, 0.45);
-  --scrollbar-track: transparent;
-
-  @media (prefers-color-scheme: light) {
-    --bg-canvas: var(--bg-canvas-light);
-    --bg-sidebar: var(--bg-sidebar-light);
-    --surface-1: var(--surface-1-light);
-    --surface-2: var(--surface-2-light);
-    --border-subtle: var(--border-subtle-light);
-    --text-primary: var(--text-primary-light);
-    --text-secondary: var(--text-secondary-light);
-    --accent: var(--apple-blue-light);
-    --danger: var(--apple-red-light);
-    --success: var(--apple-green-light);
-    --warning: var(--apple-amber-light);
-    --stl-specular: inset 0 1px 0 rgba(255, 255, 255, 0.78);
-    --stl-shadow-1: 0 1px 2px rgba(15, 23, 42, 0.06), 0 2px 6px rgba(15, 23, 42, 0.05);
-    --stl-shadow-2: 0 10px 26px rgba(15, 23, 42, 0.09), 0 2px 8px rgba(15, 23, 42, 0.05);
-  }
+  --badge-bg: var(--badge-bg-dark);
+  --accent: var(--accent-dark);
+  --accent-hover: var(--accent-hover-dark);
+  --danger: var(--danger-dark);
+  --danger-hover: var(--danger-hover-dark);
+  --success: var(--success-dark);
+  --success-hover: var(--success-hover-dark);
+  --success-text: var(--success-text-dark);
+  --warning: var(--warning-dark);
+  --warning-hover: var(--warning-hover-dark);
+  --warning-text: var(--warning-text-dark);
+  --stl-focus-color: var(--focus-color-dark);
+  --scrollbar-thumb: var(--scrollbar-thumb-dark);
+  --scrollbar-track: var(--scrollbar-track-dark);
 
   @supports (color: light-dark(white, black)) {
     --bg-canvas: light-dark(var(--bg-canvas-light), var(--bg-canvas-dark));
     --bg-sidebar: light-dark(var(--bg-sidebar-light), var(--bg-sidebar-dark));
     --surface-1: light-dark(var(--surface-1-light), var(--surface-1-dark));
     --surface-2: light-dark(var(--surface-2-light), var(--surface-2-dark));
+    --surface-hover: light-dark(var(--surface-hover-light), var(--surface-hover-dark));
+    --surface-3: light-dark(var(--surface-3-light), var(--surface-3-dark));
     --border-subtle: light-dark(var(--border-subtle-light), var(--border-subtle-dark));
+    --border-strong: light-dark(var(--border-strong-light), var(--border-strong-dark));
     --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
     --text-secondary: light-dark(var(--text-secondary-light), var(--text-secondary-dark));
-    --accent: light-dark(var(--apple-blue-light), var(--apple-blue-dark));
-    --danger: light-dark(var(--apple-red-light), var(--apple-red-dark));
-    --success: light-dark(var(--apple-green-light), var(--apple-green-dark));
-    --warning: light-dark(var(--apple-amber-light), var(--apple-amber-dark));
+    --badge-bg: light-dark(var(--badge-bg-light), var(--badge-bg-dark));
+    --accent: light-dark(var(--accent-light), var(--accent-dark));
+    --accent-hover: light-dark(var(--accent-hover-light), var(--accent-hover-dark));
+    --danger: light-dark(var(--danger-light), var(--danger-dark));
+    --danger-hover: light-dark(var(--danger-hover-light), var(--danger-hover-dark));
+    --success: light-dark(var(--success-light), var(--success-dark));
+    --success-hover: light-dark(var(--success-hover-light), var(--success-hover-dark));
+    --success-text: light-dark(var(--success-text-light), var(--success-text-dark));
+    --warning: light-dark(var(--warning-light), var(--warning-dark));
+    --warning-hover: light-dark(var(--warning-hover-light), var(--warning-hover-dark));
+    --warning-text: light-dark(var(--warning-text-light), var(--warning-text-dark));
+    --stl-focus-color: light-dark(var(--focus-color-light), var(--focus-color-dark));
+    --scrollbar-thumb: light-dark(var(--scrollbar-thumb-light), var(--scrollbar-thumb-dark));
+    --scrollbar-track: light-dark(var(--scrollbar-track-light), var(--scrollbar-track-dark));
   }
 
   accent-color: var(--accent);
@@ -114,11 +164,81 @@
     "Segoe UI", system-ui, sans-serif;
 }
 
-/* Explicit theme override support */
+/* Explicit theme override & non-color elevation tokens */
 :root[data-theme="dark"] {
   color-scheme: dark;
+  --stl-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.45), 0 2px 4px rgba(0, 0, 0, 0.30);
+  --stl-shadow-2: 0 6px 18px rgba(0, 0, 0, 0.55), 0 2px 6px rgba(0, 0, 0, 0.35);
+  --stl-shadow-3: 0 16px 36px rgba(0, 0, 0, 0.72), 0 6px 14px rgba(0, 0, 0, 0.48);
+  --stl-specular: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
 :root[data-theme="light"] {
   color-scheme: light;
+  --bg-canvas: var(--bg-canvas-light);
+  --bg-sidebar: var(--bg-sidebar-light);
+  --surface-1: var(--surface-1-light);
+  --surface-2: var(--surface-2-light);
+  --surface-hover: var(--surface-hover-light);
+  --surface-3: var(--surface-3-light);
+  --border-subtle: var(--border-subtle-light);
+  --border-strong: var(--border-strong-light);
+  --text-primary: var(--text-primary-light);
+  --text-secondary: var(--text-secondary-light);
+  --badge-bg: var(--badge-bg-light);
+  --accent: var(--accent-light);
+  --accent-hover: var(--accent-hover-light);
+  --danger: var(--danger-light);
+  --danger-hover: var(--danger-hover-light);
+  --success: var(--success-light);
+  --success-hover: var(--success-hover-light);
+  --success-text: var(--success-text-light);
+  --warning: var(--warning-light);
+  --warning-hover: var(--warning-hover-light);
+  --warning-text: var(--warning-text-light);
+  --stl-focus-color: var(--focus-color-light);
+  --scrollbar-thumb: var(--scrollbar-thumb-light);
+  --scrollbar-track: var(--scrollbar-track-light);
+  --stl-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.06), 0 2px 4px rgba(0, 0, 0, 0.04);
+  --stl-shadow-2: 0 6px 18px rgba(0, 0, 0, 0.08), 0 2px 6px rgba(0, 0, 0, 0.04);
+  --stl-shadow-3: 0 16px 36px rgba(0, 0, 0, 0.14), 0 6px 14px rgba(0, 0, 0, 0.08);
+  --stl-specular: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+/* Legacy scrollbar fallback for engines without scrollbar-color */
+@supports not (scrollbar-color: auto) {
+  .main-stage {
+    scrollbar-width: auto;
+  }
+
+  .main-stage::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  .main-stage::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 999px;
+  }
+
+  .main-stage::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+/* Forced Colors Mode (Windows High Contrast) — modern-web-guidance: color */
+@media (forced-colors: active) {
+  :root {
+    --bg-canvas: Canvas;
+    --bg-sidebar: Canvas;
+    --surface-1: Canvas;
+    --surface-2: ButtonFace;
+    --surface-hover: ButtonFace;
+    --border-subtle: ButtonBorder;
+    --border-strong: CanvasText;
+    --text-primary: CanvasText;
+    --text-secondary: GrayText;
+    --accent: Highlight;
+    --stl-focus-color: Highlight;
+  }
 }

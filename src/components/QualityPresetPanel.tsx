@@ -77,7 +77,7 @@ export function QualityPresetPanel({
                   <strong style={{ fontSize: 15 }}>{item.title}</strong>
                   {item.recommended && <span className="recommended-pill">Recommended</span>}
                 </div>
-                <span style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>{item.spec}</span>
+                <span className="choice-card-meta">{item.spec}</span>
               </button>
             );
           })}
@@ -221,7 +221,7 @@ export function QualityPresetPanel({
                   </div>
                   <button
                     type="button"
-                    className="stl-btn btn-secondary"
+                    className={`stl-btn ${config.qualityPreset.type === "hd720" ? "btn-primary" : "btn-secondary"}`}
                     aria-pressed={config.qualityPreset.type === "hd720"}
                     onClick={() =>
                       onUpdateConfig({ ...config, qualityPreset: { type: "hd720" } })

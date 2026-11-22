@@ -46,12 +46,23 @@ export function TitleBar({ status, theme, onToggleTheme }: TitleBarProps) {
       <div className="window-controls">
         <button
           type="button"
-          className="win-btn"
+          className="stl-btn theme-toggle-btn"
           onClick={onToggleTheme}
-          aria-label={theme === "dark" ? "Switch to light appearance" : "Switch to dark appearance"}
-          title="Toggle appearance"
+          aria-pressed={theme === "light"}
+          aria-label={theme === "dark" ? "Switch to light mode" : "Switch to black dark mode"}
+          title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
         >
-          {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
+          {theme === "dark" ? (
+            <>
+              <Sun size={15} aria-hidden="true" />
+              <span>Light</span>
+            </>
+          ) : (
+            <>
+              <Moon size={15} aria-hidden="true" />
+              <span>Dark</span>
+            </>
+          )}
         </button>
         <button
           type="button"

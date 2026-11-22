@@ -1,9 +1,18 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark light" />
+    <meta name="color-scheme" content="dark" />
+    <script>
+      try {
+        var stored = localStorage.getItem("color-scheme");
+        var scheme = stored === "light" || stored === "dark" ? stored : "dark";
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        if (meta) meta.content = scheme;
+        document.documentElement.dataset.theme = scheme;
+      } catch (e) {}
+    </script>
     <title>Klopping</title>
   </head>
   <body>

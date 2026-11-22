@@ -93,6 +93,18 @@ impl ReplayBuffer {
         Self::evict_locked(&mut g);
     }
 
+    pub fn update_video_seq_header(&self, seq_header: &[u8]) {
+        if seq_header.is_empty() {
+            return;
+        }
+        let mut g = self.inner.write();
+        if let Some(h) = g.header.as_mut() {
+            if h.video_seq_header.is_empty() {
+                h.video_seq_header = seq_header.to_vec();
+            }
+        }
+    }
+
     pub fn push_video(&self, pkt: EncodedVideoPacket) {
         let mut g = self.inner.write();
         g.memory_bytes += pkt.data.len();

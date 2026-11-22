@@ -137,6 +137,7 @@ export function AudioMixerPanel({
           const pct = Math.round(src.volume * 100);
           const meter = meters[src.id];
           const level = src.enabled && !src.muted ? Math.min(1, meter?.level ?? 0) : 0;
+          const vuZone = level >= 0.94 ? "clip" : level >= 0.78 ? "warn" : "normal";
 
           return (
             <div
@@ -147,15 +148,11 @@ export function AudioMixerPanel({
             >
               <button
                 type="button"
-                className="stl-btn"
+                className={`stl-btn ${src.enabled ? "btn-primary" : "btn-secondary"}`}
                 aria-pressed={src.enabled}
                 aria-label={src.enabled ? `Stop recording ${src.name}` : `Record ${src.name}`}
                 onClick={() => onSourceToggle({ ...src, enabled: !src.enabled })}
-                style={{
-                  padding: "0 14px",
-                  background: src.enabled ? "var(--accent)" : "var(--surface-1)",
-                  color: src.enabled ? "#ffffff" : "var(--text-primary)",
-                }}
+                style={{ padding: "0 14px" }}
               >
                 {src.enabled ? <Check size={16} aria-hidden="true" /> : <Plus size={16} aria-hidden="true" />}
                 <span>{src.enabled ? "Recording" : "Include"}</span>
@@ -184,7 +181,7 @@ export function AudioMixerPanel({
                       fontSize: 13.5,
                       fontWeight: 700,
                       fontVariantNumeric: "tabular-nums",
-                      color: pct > 100 ? "var(--warning)" : "var(--text-primary)",
+                      color: pct > 100 ? "var(--warning-text)" : "var(--text-primary)",
                     }}
                   >
                     {src.muted ? "Muted" : `${pct}%`}
@@ -206,9 +203,9 @@ export function AudioMixerPanel({
                     ["--attr-max" as string]: 200,
                     ["--control-value" as string]: pct,
                     ["--slider-fill-color" as string]: src.muted
-                      ? "rgba(142, 142, 147, 0.4)"
+                      ? "var(--border-strong)"
                       : pct > 125
-                        ? "var(--warning)"
+                        ? "var(--warning-text)"
                         : "var(--accent)",
                   }}
                   onChange={(e) => {
@@ -222,21 +219,20 @@ export function AudioMixerPanel({
                 />
 
                 <div className="vu-track" aria-hidden="true">
-                  <div className="vu-fill" style={{ transform: `scaleX(${level})` }} />
+                  <div
+                    className="vu-fill"
+                    data-zone={vuZone}
+                    style={{ transform: `scaleX(${level})` }}
+                  />
                 </div>
               </div>
 
               <button
                 type="button"
-                className="stl-btn btn-secondary"
+                className={`stl-btn ${src.muted ? "btn-muted-active" : "btn-secondary"}`}
                 aria-pressed={src.muted}
                 aria-label={src.muted ? `Unmute ${src.name}` : `Mute ${src.name}`}
                 onClick={() => onMuteToggle(src.id, !src.muted)}
-                style={
-                  src.muted
-                    ? { color: "var(--danger)", borderColor: "rgba(255, 69, 58, 0.42)" }
-                    : undefined
-                }
               >
                 {src.muted ? <VolumeX size={18} aria-hidden="true" /> : <Volume2 size={18} aria-hidden="true" />}
               </button>

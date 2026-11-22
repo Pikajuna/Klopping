@@ -12,11 +12,11 @@ export function ToastOverlay({ toasts }: ToastOverlayProps) {
         <div key={t.id} className="toast-item stl-toast">
           <span className="stl-toast-badge" aria-hidden="true">
             {t.tone === "success" ? (
-              <CheckCircle2 size={18} color="#30d158" />
+              <CheckCircle2 size={18} color="var(--success-text)" />
             ) : t.tone === "error" ? (
-              <AlertCircle size={18} color="#ff453a" />
+              <AlertCircle size={18} color="var(--danger)" />
             ) : (
-              <Info size={18} color="#0a84ff" />
+              <Info size={18} color="var(--accent)" />
             )}
           </span>
           <span>{t.text}</span>

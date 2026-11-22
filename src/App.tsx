@@ -22,10 +22,31 @@ import type {
 } from "./types/klopping";
 
 type NavTab = "capture" | "audio" | "quality" | "clips";
+type ThemeMode = "dark" | "light";
+
+function readInitialTheme(): ThemeMode {
+  try {
+    const stored = window.localStorage.getItem("color-scheme");
+    if (stored === "light" || stored === "dark") {
+      return stored;
+    }
+  } catch {
+    // Ignore storage access restrictions
+  }
+  return "dark";
+}
+
+function applyThemeToDocument(mode: ThemeMode) {
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+  if (meta) {
+    meta.content = mode;
+  }
+  document.documentElement.dataset.theme = mode;
+}
 
 export default function App() {
   const [tab, setTab] = useState<NavTab>("capture");
-  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [config, setConfig] = useState<KloppingConfig | null>(null);
   const [status, setStatus] = useState<PipelineStatus | null>(null);
   const [sources, setSources] = useState<CaptureSourcesPayload>({ monitors: [], windows: [] });
@@ -46,8 +67,23 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
+    applyThemeToDocument(theme);
+    try {
+      window.localStorage.setItem("color-scheme", theme);
+    } catch {
+      // Theme still applies even when storage is unavailable
+    }
   }, [theme]);
+
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === "color-scheme" && (event.newValue === "light" || event.newValue === "dark")) {
+        setTheme(event.newValue);
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
 
   const loadAll = useCallback(async () => {
     try {

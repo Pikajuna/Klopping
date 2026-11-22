@@ -317,15 +317,6 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(state)
         .setup(move |app| {
-            // Apply Windows 11 Mica/Acrylic translucent Apple-like glass backing
-            if let Some(window) = app.get_webview_window("main") {
-                #[cfg(target_os = "windows")]
-                {
-                    let _ = window_vibrancy::apply_mica(&window, Some(true))
-                        .or_else(|_| window_vibrancy::apply_acrylic(&window, Some((18, 18, 22, 180))));
-                }
-            }
-
             // Register default Clip Save global hotkey
             let _ = register_clip_hotkey(app.handle(), &initial_config.clip_hotkey);
 
