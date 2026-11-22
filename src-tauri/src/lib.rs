@@ -1,0 +1,428 @@
+mod pipeline;
+
+use klopping_audio::enumerator::{list_all_audio_sources, DiscoveredAudioSource};
+use klopping_capture::enumerator::{list_monitors, list_windows, MonitorInfo, WindowInfo};
+use klopping_capture::hook_receiver::inject_hook_dll;
+use klopping_core::clip::{scan_clips, ClipMetadata};
+use klopping_core::config::{AudioSourceConfig, KloppingConfig};
+use parking_lot::RwLock;
+use pipeline::{KloppingPipeline, PipelineStatus};
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tracing_subscriber::EnvFilter;
+
+pub struct AppState {
+    config: RwLock<KloppingConfig>,
+    pipeline: Arc<KloppingPipeline>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureSourcesPayload {
+    pub monitors: Vec<MonitorInfo>,
+    pub windows: Vec<WindowInfo>,
+}
+
+#[tauri::command]
+fn get_config(state: State<'_, AppState>) -> KloppingConfig {
+    state.config.read().clone()
+}
+
+#[tauri::command]
+async fn update_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut new_config: KloppingConfig,
+) -> Result<KloppingConfig, String> {
+    new_config.normalize();
+    let prev = state.config.read().clone();
+
+    let hotkey_changed = prev.clip_hotkey != new_config.clip_hotkey;
+    let video_restart_needed = state.pipeline.is_running()
+        && (prev.capture_target != new_config.capture_target
+            || prev.quality_preset != new_config.quality_preset
+            || prev.fps != new_config.fps
+            || prev.codec != new_config.codec
+            || prev.custom_bitrate_kbps != new_config.custom_bitrate_kbps
+            || prev.hook_mode_enabled != new_config.hook_mode_enabled);
+
+    state.pipeline.set_overlay_enabled(new_config.overlay_enabled);
+    state
+        .pipeline
+        .update_replay_duration(new_config.replay_duration_secs);
+    state.pipeline.sync_audio_sources(&new_config);
+
+    new_config.save().map_err(|e| e.to_string())?;
+    *state.config.write() = new_config.clone();
+
+    if hotkey_changed {
+        let _ = register_clip_hotkey(&app, &new_config.clip_hotkey);
+    }
+
+    if video_restart_needed {
+        let pl = state.pipeline.clone();
+        let cfg_clone = new_config.clone();
+        if let Ok(Ok(status)) =
+            tauri::async_runtime::spawn_blocking(move || pl.start(&cfg_clone)).await
+        {
+            let _ = app.emit("klopping://pipeline-status", status);
+        }
+    }
+
+    Ok(new_config)
+}
+
+#[tauri::command]
+fn list_capture_sources() -> Result<CaptureSourcesPayload, String> {
+    let monitors = list_monitors().map_err(|e| e.to_string())?;
+    let windows = list_windows().map_err(|e| e.to_string())?;
+    Ok(CaptureSourcesPayload { monitors, windows })
+}
+
+#[tauri::command]
+fn list_audio_sources() -> Result<Vec<DiscoveredAudioSource>, String> {
+    list_all_audio_sources().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_audio_source_gain(
+    state: State<'_, AppState>,
+    id: String,
+    volume: f32,
+) -> Result<(), String> {
+    let clamped = volume.clamp(0.0, 2.0);
+    state.pipeline.audio_mixer().set_gain(&id, clamped);
+    let mut cfg = state.config.write();
+    if let Some(src) = cfg.audio_sources.iter_mut().find(|s| s.id == id) {
+        src.volume = clamped;
+    }
+    let _ = cfg.save();
+    Ok(())
+}
+
+#[tauri::command]
+fn set_audio_source_muted(
+    state: State<'_, AppState>,
+    id: String,
+    muted: bool,
+) -> Result<(), String> {
+    state.pipeline.audio_mixer().set_muted(&id, muted);
+    let mut cfg = state.config.write();
+    if let Some(src) = cfg.audio_sources.iter_mut().find(|s| s.id == id) {
+        src.muted = muted;
+    }
+    let _ = cfg.save();
+    Ok(())
+}
+
+#[tauri::command]
+fn set_audio_source_enabled(
+    state: State<'_, AppState>,
+    source: AudioSourceConfig,
+) -> Result<Vec<AudioSourceConfig>, String> {
+    let mut cfg = state.config.write();
+    if let Some(existing) = cfg.audio_sources.iter_mut().find(|s| s.id == source.id) {
+        existing.enabled = source.enabled;
+        existing.volume = source.clamped_volume();
+        existing.muted = source.muted;
+    } else {
+        cfg.audio_sources.push(source);
+    }
+    state.pipeline.sync_audio_sources(&cfg);
+    let _ = cfg.save();
+    Ok(cfg.audio_sources.clone())
+}
+
+#[tauri::command]
+async fn start_replay_buffer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PipelineStatus, String> {
+    let cfg = state.config.read().clone();
+    let pl = state.pipeline.clone();
+    let status = tauri::async_runtime::spawn_blocking(move || pl.start(&cfg))
+        .await
+        .map_err(|e| format!("Replay start task failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("klopping://pipeline-status", status.clone());
+    Ok(status)
+}
+
+#[tauri::command]
+fn stop_replay_buffer(app: AppHandle, state: State<'_, AppState>) -> PipelineStatus {
+    state.pipeline.stop();
+    let status = state.pipeline.status();
+    let _ = app.emit("klopping://pipeline-status", status.clone());
+    status
+}
+
+#[tauri::command]
+fn get_pipeline_status(state: State<'_, AppState>) -> PipelineStatus {
+    state.pipeline.status()
+}
+
+#[tauri::command]
+async fn save_clip(app: AppHandle, state: State<'_, AppState>) -> Result<ClipMetadata, String> {
+    let cfg = state.config.read().clone();
+    let pipeline = state.pipeline.clone();
+    let clip = tauri::async_runtime::spawn_blocking(move || pipeline.save_clip(&cfg))
+        .await
+        .map_err(|e| format!("Clip save task failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+
+    let _ = app.emit("klopping://clip-saved", clip.clone());
+    Ok(clip)
+}
+
+#[tauri::command]
+fn list_clips(state: State<'_, AppState>) -> Result<Vec<ClipMetadata>, String> {
+    let dir = state.config.read().output_dir.clone();
+    scan_clips(&dir).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_clip(file_path: String) -> Result<(), String> {
+    let path = PathBuf::from(&file_path);
+    if path.exists() {
+        std::fs::remove_file(&path).map_err(|e| format!("Failed deleting clip: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_output_folder(state: State<'_, AppState>) -> Result<(), String> {
+    let cfg = state.config.read();
+    cfg.ensure_output_dir().map_err(|e| e.to_string())?;
+    let _ = std::process::Command::new("explorer")
+        .arg(&cfg.output_dir)
+        .spawn();
+    Ok(())
+}
+
+#[tauri::command]
+fn reveal_clip_in_explorer(file_path: String) -> Result<(), String> {
+    let _ = std::process::Command::new("explorer")
+        .arg("/select,")
+        .arg(&file_path)
+        .spawn();
+    Ok(())
+}
+
+#[tauri::command]
+fn attach_game_hook(state: State<'_, AppState>, pid: u32) -> Result<String, String> {
+    if !state.config.read().hook_mode_enabled {
+        return Err("Enable Exclusive Fullscreen Hook Mode first.".into());
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let candidates = [
+        exe_dir.join("klopping_hook.dll"),
+        exe_dir.join("../release/klopping_hook.dll"),
+        exe_dir.join("../debug/klopping_hook.dll"),
+        PathBuf::from("target/release/klopping_hook.dll"),
+        PathBuf::from("target/debug/klopping_hook.dll"),
+    ];
+
+    let dll_path = candidates
+        .into_iter()
+        .find(|p| p.exists())
+        .ok_or_else(|| {
+            "klopping_hook.dll was not found beside the executable. Build it with `cargo build --release -p klopping-hook`."
+                .to_string()
+        })?;
+
+    inject_hook_dll(pid, &dll_path).map_err(|e| e.to_string())?;
+    Ok(format!("Attached klopping_hook.dll to PID {pid}"))
+}
+
+fn register_clip_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
+    let _ = app.global_shortcut().unregister_all();
+    let app_handle = app.clone();
+    app.global_shortcut()
+        .on_shortcut(hotkey, move |_app, _shortcut, event| {
+            if event.state == ShortcutState::Pressed {
+                let h = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = h.state::<AppState>();
+                    let cfg = state.config.read().clone();
+                    let pipeline = state.pipeline.clone();
+                    match tauri::async_runtime::spawn_blocking(move || pipeline.save_clip(&cfg))
+                        .await
+                    {
+                        Ok(Ok(clip)) => {
+                            let _ = h.emit("klopping://clip-saved", clip);
+                        }
+                        Ok(Err(e)) => {
+                            let _ = h.emit("klopping://error", e.to_string());
+                        }
+                        Err(e) => {
+                            let _ = h.emit("klopping://error", e.to_string());
+                        }
+                    }
+                });
+            }
+        })
+        .map_err(|e| format!("Failed registering hotkey '{hotkey}': {e}"))?;
+    Ok(())
+}
+
+fn seed_default_audio_sources(cfg: &mut KloppingConfig) {
+    if !cfg.audio_sources.is_empty() {
+        return;
+    }
+    if let Ok(discovered) = list_all_audio_sources() {
+        for d in discovered {
+            if d.is_default {
+                cfg.audio_sources.push(AudioSourceConfig {
+                    id: d.id,
+                    kind: d.kind,
+                    name: d.name,
+                    process_id: d.process_id,
+                    enabled: true,
+                    volume: 1.0,
+                    muted: false,
+                });
+            }
+        }
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env().add_directive("klopping=info".parse().unwrap()))
+        .try_init();
+
+    let mut initial_config = KloppingConfig::load_or_default();
+    seed_default_audio_sources(&mut initial_config);
+    let _ = initial_config.ensure_output_dir();
+
+    let pipeline = Arc::new(KloppingPipeline::new(&initial_config));
+    let state = AppState {
+        config: RwLock::new(initial_config.clone()),
+        pipeline: pipeline.clone(),
+    };
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .manage(state)
+        .setup(move |app| {
+            // Apply Windows 11 Mica/Acrylic translucent Apple-like glass backing
+            if let Some(window) = app.get_webview_window("main") {
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = window_vibrancy::apply_mica(&window, Some(true))
+                        .or_else(|_| window_vibrancy::apply_acrylic(&window, Some((18, 18, 22, 180))));
+                }
+            }
+
+            // Register default Clip Save global hotkey
+            let _ = register_clip_hotkey(app.handle(), &initial_config.clip_hotkey);
+
+            // System Tray icon & menu
+            let show_item = MenuItem::with_id(app, "show", "Open Klopping", true, None::<&str>)?;
+            let clip_item = MenuItem::with_id(app, "clip", "Save Instant Clip", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit Klopping", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &clip_item, &quit_item])?;
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                let _ = TrayIconBuilder::new()
+                    .icon(icon)
+                    .tooltip("Klopping — Instant Replay")
+                    .menu(&menu)
+                    .on_menu_event(|app, event| match event.id.as_ref() {
+                        "show" => {
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                        "clip" => {
+                            let h = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let st = h.state::<AppState>();
+                                let cfg = st.config.read().clone();
+                                let pl = st.pipeline.clone();
+                                if let Ok(Ok(clip)) =
+                                    tauri::async_runtime::spawn_blocking(move || pl.save_clip(&cfg))
+                                        .await
+                                {
+                                    let _ = h.emit("klopping://clip-saved", clip);
+                                }
+                            });
+                        }
+                        "quit" => {
+                            app.state::<AppState>().pipeline.stop();
+                            app.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            let app = tray.app_handle();
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                    })
+                    .build(app);
+            }
+
+            // Telemetry & 25Hz live audio VU meter broadcaster
+            let handle = app.handle().clone();
+            let pl = pipeline.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut tick = 0u64;
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                    tick += 1;
+                    let meters = pl.meter_snapshot();
+                    if !meters.is_empty() {
+                        let _ = handle.emit("klopping://audio-meters", meters);
+                    }
+                    if tick % 12 == 0 {
+                        let status = pl.status();
+                        let _ = handle.emit("klopping://pipeline-status", status);
+                    }
+                }
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_config,
+            update_config,
+            list_capture_sources,
+            list_audio_sources,
+            set_audio_source_gain,
+            set_audio_source_muted,
+            set_audio_source_enabled,
+            start_replay_buffer,
+            stop_replay_buffer,
+            get_pipeline_status,
+            save_clip,
+            list_clips,
+            delete_clip,
+            open_output_folder,
+            reveal_clip_in_explorer,
+            attach_game_hook,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Klopping");
+}

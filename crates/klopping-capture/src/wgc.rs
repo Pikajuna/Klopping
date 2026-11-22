@@ -1,0 +1,177 @@
+use crate::d3d::D3DContext;
+use crate::{CapturedFrame, VideoFrameSource};
+use klopping_core::{KloppingError, Result};
+use windows::core::Interface;
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+
+pub struct WgcCaptureSource {
+    d3d: D3DContext,
+    _item: GraphicsCaptureItem,
+    frame_pool: Direct3D11CaptureFramePool,
+    _session: GraphicsCaptureSession,
+    staging_bgra: ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    has_initial_frame: bool,
+}
+
+unsafe impl Send for WgcCaptureSource {}
+
+impl WgcCaptureSource {
+    pub fn for_window(d3d: &D3DContext, hwnd: isize) -> Result<Self> {
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+        }
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(|e| KloppingError::Capture(format!("WGC interop factory failed: {e}")))?;
+        let item: GraphicsCaptureItem = unsafe {
+            interop
+                .CreateForWindow(HWND(hwnd as *mut core::ffi::c_void))
+                .map_err(|e| KloppingError::Capture(format!("WGC CreateForWindow failed: {e}")))?
+        };
+        Self::from_item(d3d, item)
+    }
+
+    pub fn for_monitor(d3d: &D3DContext, monitor_index: u32) -> Result<Self> {
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+        }
+        let hmonitor = crate::enumerator::hmonitor_by_index(monitor_index)?;
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(|e| KloppingError::Capture(format!("WGC interop factory failed: {e}")))?;
+        let item: GraphicsCaptureItem = unsafe {
+            interop
+                .CreateForMonitor(hmonitor)
+                .map_err(|e| KloppingError::Capture(format!("WGC CreateForMonitor failed: {e}")))?
+        };
+        Self::from_item(d3d, item)
+    }
+
+    fn from_item(d3d: &D3DContext, item: GraphicsCaptureItem) -> Result<Self> {
+        let size = item
+            .Size()
+            .map_err(|e| KloppingError::Capture(format!("WGC item.Size() failed: {e}")))?;
+        let width = (size.Width.max(1)) as u32;
+        let height = (size.Height.max(1)) as u32;
+
+        let dxgi_device: IDXGIDevice = d3d
+            .device
+            .cast()
+            .map_err(|e| KloppingError::Capture(format!("IDXGIDevice cast failed: {e}")))?;
+        let inspectable = unsafe {
+            CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
+                .map_err(|e| KloppingError::Capture(format!("CreateDirect3D11Device failed: {e}")))?
+        };
+        let winrt_device: IDirect3DDevice = inspectable
+            .cast()
+            .map_err(|e| KloppingError::Capture(format!("IDirect3DDevice cast failed: {e}")))?;
+
+        let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &winrt_device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            size,
+        )
+        .map_err(|e| KloppingError::Capture(format!("CreateFreeThreaded failed: {e}")))?;
+
+        let session = frame_pool
+            .CreateCaptureSession(&item)
+            .map_err(|e| KloppingError::Capture(format!("CreateCaptureSession failed: {e}")))?;
+        let _ = session.SetIsBorderRequired(false);
+        let _ = session.SetIsCursorCaptureEnabled(true);
+        session
+            .StartCapture()
+            .map_err(|e| KloppingError::Capture(format!("StartCapture failed: {e}")))?;
+
+        let staging_bgra = d3d.create_bgra_texture(width, height)?;
+
+        Ok(Self {
+            d3d: d3d.clone(),
+            _item: item,
+            frame_pool,
+            _session: session,
+            staging_bgra,
+            width,
+            height,
+            has_initial_frame: false,
+        })
+    }
+}
+
+impl VideoFrameSource for WgcCaptureSource {
+    fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn next_frame(&mut self, _timeout_ms: u32) -> Result<Option<CapturedFrame>> {
+        let mut latest_frame = None;
+        while let Ok(frame) = self.frame_pool.TryGetNextFrame() {
+            latest_frame = Some(frame);
+        }
+
+        if let Some(frame) = latest_frame {
+            let content_size = frame
+                .ContentSize()
+                .map_err(|e| KloppingError::Capture(format!("ContentSize failed: {e}")))?;
+            let w = content_size.Width.max(1) as u32;
+            let h = content_size.Height.max(1) as u32;
+
+            if w != self.width || h != self.height {
+                self.width = w;
+                self.height = h;
+                self.staging_bgra = self.d3d.create_bgra_texture(w, h)?;
+            }
+
+            let surface = frame
+                .Surface()
+                .map_err(|e| KloppingError::Capture(format!("frame.Surface() failed: {e}")))?;
+            let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(|e| {
+                KloppingError::Capture(format!("IDirect3DDxgiInterfaceAccess cast failed: {e}"))
+            })?;
+            let tex: ID3D11Texture2D = unsafe {
+                access
+                    .GetInterface()
+                    .map_err(|e| KloppingError::Capture(format!("GetInterface texture failed: {e}")))?
+            };
+
+            unsafe {
+                self.d3d.context.CopyResource(&self.staging_bgra, &tex);
+            }
+            self.has_initial_frame = true;
+
+            return Ok(Some(CapturedFrame {
+                texture: self.staging_bgra.clone(),
+                width: self.width,
+                height: self.height,
+                updated: true,
+            }));
+        }
+
+        if self.has_initial_frame {
+            Ok(Some(CapturedFrame {
+                texture: self.staging_bgra.clone(),
+                width: self.width,
+                height: self.height,
+                updated: false,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "Windows Graphics Capture (Safe)"
+    }
+}

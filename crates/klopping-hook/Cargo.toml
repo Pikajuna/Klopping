@@ -1,0 +1,14 @@
+[package]
+name = "klopping-hook"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "klopping_hook"
+crate-type = ["cdylib"]
+
+[dependencies]
+klopping-core.workspace = true
+parking_lot.workspace = true
+windows.workspace = true
+windows-core.workspace = true

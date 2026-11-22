@@ -1,0 +1,731 @@
+use crate::replay_buffer::{EncodedAudioPacket, EncodedVideoPacket};
+use crate::HNS_PER_SEC;
+use bytes::Bytes;
+use klopping_core::config::VideoCodec;
+use klopping_core::{KloppingError, Result};
+use windows::core::{Interface, GUID, VARIANT};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
+    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Media::MediaFoundation::{
+    ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator,
+    IMFMediaType, IMFSample, IMFTransform, MFAudioFormat_AAC, MFAudioFormat_PCM,
+    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NONE, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
+    MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_MT_USER_DATA, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_TRANSFORM_ASYNC,
+    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFSampleExtension_CleanPoint, MFMediaType_Audio,
+    MFMediaType_Video, MFSTARTUP_FULL, MFT_CATEGORY_AUDIO_ENCODER, MFT_CATEGORY_VIDEO_ENCODER,
+    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, METransformHaveOutput, METransformNeedInput,
+};
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
+
+const CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE: GUID =
+    GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c42423);
+const CODECAPI_AVENC_MPV_GOP_SIZE: GUID = GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
+const CODECAPI_AV_LOW_LATENCY_MODE: GUID = GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
+
+const E_AVENC_COMMON_RATE_CONTROL_QUALITY_VBR: u32 = 2;
+const E_AVENC_H264_PROFILE_HIGH: u32 = 100;
+const E_AVENC_HEVC_PROFILE_MAIN: u32 = 1;
+
+pub fn init_media_foundation() -> Result<()> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        MFStartup(MF_VERSION, MFSTARTUP_FULL)
+            .map_err(|e| KloppingError::Encoder(format!("MFStartup failed: {e}")))?;
+    }
+    Ok(())
+}
+
+fn pack_u64(hi: u32, lo: u32) -> u64 {
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+pub struct HardwareVideoEncoder {
+    mft: IMFTransform,
+    event_gen: Option<IMFMediaEventGenerator>,
+    is_async: bool,
+    uses_dxgi: bool,
+    _dxgi_mgr: Option<IMFDXGIDeviceManager>,
+    cpu_staging: Option<ID3D11Texture2D>,
+    d3d_device: ID3D11Device,
+    d3d_context: ID3D11DeviceContext,
+    width: u32,
+    height: u32,
+    fps: u32,
+    codec: VideoCodec,
+    encoder_name: String,
+    provides_samples: bool,
+    output_buf_size: u32,
+    seq_header: Vec<u8>,
+}
+
+unsafe impl Send for HardwareVideoEncoder {}
+
+impl HardwareVideoEncoder {
+    pub fn new(
+        d3d_device: &ID3D11Device,
+        d3d_context: &ID3D11DeviceContext,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+        codec: VideoCodec,
+    ) -> Result<Self> {
+        init_media_foundation()?;
+
+        let subtype = match codec {
+            VideoCodec::H264 => MFVideoFormat_H264,
+            VideoCodec::Hevc => MFVideoFormat_HEVC,
+        };
+
+        let (mft, encoder_name, is_async) = Self::activate_encoder(subtype)?;
+
+        let mut event_gen = None;
+        if is_async {
+            unsafe {
+                let attrs = mft
+                    .GetAttributes()
+                    .map_err(|e| KloppingError::Encoder(format!("MFT GetAttributes: {e}")))?;
+                let _ = attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
+                let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+                event_gen = mft.cast::<IMFMediaEventGenerator>().ok();
+            }
+        }
+
+        // Try binding DXGI Device Manager for zero-copy GPU NVENC encoding
+        let mut dxgi_mgr = None;
+        let mut uses_dxgi = false;
+        unsafe {
+            let mut token = 0u32;
+            let mut mgr: Option<IMFDXGIDeviceManager> = None;
+            if MFCreateDXGIDeviceManager(&mut token, &mut mgr).is_ok() {
+                if let Some(m) = mgr {
+                    if m.ResetDevice(d3d_device, token).is_ok() {
+                        let ptr = m.as_raw() as usize;
+                        if mft
+                            .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, ptr)
+                            .is_ok()
+                        {
+                            uses_dxgi = true;
+                            dxgi_mgr = Some(m);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Configure output compressed media type
+        unsafe {
+            let out_type: IMFMediaType = MFCreateMediaType()
+                .map_err(|e| KloppingError::Encoder(format!("MFCreateMediaType out: {e}")))?;
+            out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(map_mf)?;
+            out_type.SetGUID(&MF_MT_SUBTYPE, &subtype).map_err(map_mf)?;
+            out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps).map_err(map_mf)?;
+            out_type
+                .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                .map_err(map_mf)?;
+            out_type
+                .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))
+                .map_err(map_mf)?;
+            out_type
+                .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))
+                .map_err(map_mf)?;
+            out_type
+                .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
+                .map_err(map_mf)?;
+            let profile = match codec {
+                VideoCodec::H264 => E_AVENC_H264_PROFILE_HIGH,
+                VideoCodec::Hevc => E_AVENC_HEVC_PROFILE_MAIN,
+            };
+            let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile);
+            mft.SetOutputType(0, &out_type, 0)
+                .map_err(|e| KloppingError::Encoder(format!("MFT SetOutputType failed: {e}")))?;
+
+            // Configure input NV12 type
+            let in_type: IMFMediaType = MFCreateMediaType()
+                .map_err(|e| KloppingError::Encoder(format!("MFCreateMediaType in: {e}")))?;
+            in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(map_mf)?;
+            in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(map_mf)?;
+            in_type
+                .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                .map_err(map_mf)?;
+            in_type
+                .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))
+                .map_err(map_mf)?;
+            in_type
+                .SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))
+                .map_err(map_mf)?;
+            in_type
+                .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
+                .map_err(map_mf)?;
+            mft.SetInputType(0, &in_type, 0)
+                .map_err(|e| KloppingError::Encoder(format!("MFT SetInputType NV12 failed: {e}")))?;
+
+            // Configure GOP interval = 1 second and low latency via ICodecAPI
+            if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
+                let gop_v = VARIANT::from(fps.max(15));
+                let _ = codec_api.SetValue(&CODECAPI_AVENC_MPV_GOP_SIZE, &gop_v);
+                let rc_v = VARIANT::from(E_AVENC_COMMON_RATE_CONTROL_QUALITY_VBR);
+                let _ = codec_api.SetValue(&CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE, &rc_v);
+                let low_lat = VARIANT::from(true);
+                let _ = codec_api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &low_lat);
+            }
+
+            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        }
+
+        let (provides_samples, output_buf_size) = unsafe {
+            let info = mft.GetOutputStreamInfo(0).unwrap_or_default();
+            let provides = (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0;
+            (provides, info.cbSize.max(512 * 1024))
+        };
+
+        let seq_header = Self::read_seq_header(&mft);
+
+        let cpu_staging = if !uses_dxgi {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            unsafe {
+                d3d_device
+                    .CreateTexture2D(&desc, None, Some(&mut tex))
+                    .map_err(|e| KloppingError::Encoder(format!("NV12 staging texture: {e}")))?;
+            }
+            tex
+        } else {
+            None
+        };
+
+        tracing::info!(
+            "Initialized video encoder: {encoder_name} ({width}x{height}@{fps}, dxgi_zero_copy={uses_dxgi}, async={is_async})"
+        );
+
+        Ok(Self {
+            mft,
+            event_gen,
+            is_async,
+            uses_dxgi,
+            _dxgi_mgr: dxgi_mgr,
+            cpu_staging,
+            d3d_device: d3d_device.clone(),
+            d3d_context: d3d_context.clone(),
+            width,
+            height,
+            fps,
+            codec,
+            encoder_name,
+            provides_samples,
+            output_buf_size,
+            seq_header,
+        })
+    }
+
+    pub fn encoder_name(&self) -> &str {
+        &self.encoder_name
+    }
+
+    pub fn seq_header(&self) -> &[u8] {
+        &self.seq_header
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    fn activate_encoder(subtype: GUID) -> Result<(IMFTransform, String, bool)> {
+        let out_info = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: subtype,
+        };
+
+        // Try hardware encoders first (NVENC / AMF / QSV), then fallback to sync software MFT
+        let passes = [
+            (
+                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                "Hardware NVENC/GPU MFT",
+            ),
+            (
+                MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                "Windows Media Foundation Software MFT",
+            ),
+        ];
+
+        for (flags, label) in passes {
+            let mut activates_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+            let mut count = 0u32;
+            let enum_res = unsafe {
+                MFTEnumEx(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    flags,
+                    None,
+                    Some(&out_info),
+                    &mut activates_ptr,
+                    &mut count,
+                )
+            };
+
+            if enum_res.is_ok() && count > 0 && !activates_ptr.is_null() {
+                let slice = unsafe { std::slice::from_raw_parts(activates_ptr, count as usize) };
+                for act_opt in slice {
+                    if let Some(act) = act_opt {
+                        if let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() } {
+                            let is_async = unsafe {
+                                mft.GetAttributes()
+                                    .ok()
+                                    .and_then(|a| a.GetUINT32(&MF_TRANSFORM_ASYNC).ok())
+                                    .unwrap_or(0)
+                                    != 0
+                            };
+                            unsafe {
+                                CoTaskMemFree(Some(activates_ptr as *const core::ffi::c_void));
+                            }
+                            return Ok((mft, label.to_string(), is_async));
+                        }
+                    }
+                }
+                unsafe {
+                    CoTaskMemFree(Some(activates_ptr as *const core::ffi::c_void));
+                }
+            }
+        }
+
+        Err(KloppingError::Encoder(
+            "No compatible Windows Media Foundation H.264/HEVC encoder found".into(),
+        ))
+    }
+
+    fn read_seq_header(mft: &IMFTransform) -> Vec<u8> {
+        unsafe {
+            if let Ok(ct) = mft.GetOutputCurrentType(0) {
+                if let Ok(len) = ct.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) {
+                    if len > 0 {
+                        let mut buf = vec![0u8; len as usize];
+                        if ct.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut buf, None).is_ok() {
+                            return buf;
+                        }
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn encode_nv12_frame(
+        &mut self,
+        nv12_texture: &ID3D11Texture2D,
+        pts_100ns: i64,
+    ) -> Result<Vec<EncodedVideoPacket>> {
+        let frame_dur = HNS_PER_SEC / (self.fps.max(1) as i64);
+        let sample = self.build_input_sample(nv12_texture, pts_100ns, frame_dur)?;
+        let mut produced = Vec::new();
+
+        if self.is_async {
+            let Some(gen) = self.event_gen.clone() else {
+                return Err(KloppingError::Encoder("Async MFT missing event generator".into()));
+            };
+            let mut input_sent = false;
+            // Poll MFT events until input is accepted and available outputs are drained
+            for _ in 0..16 {
+                let evt = unsafe { gen.GetEvent(MF_EVENT_FLAG_NONE) };
+                let Ok(evt) = evt else { break };
+                let evt_type = unsafe { evt.GetType().unwrap_or(0) };
+                if evt_type == METransformNeedInput.0 as u32 && !input_sent {
+                    unsafe {
+                        self.mft
+                            .ProcessInput(0, &sample, 0)
+                            .map_err(|e| KloppingError::Encoder(format!("Async ProcessInput: {e}")))?;
+                    }
+                    input_sent = true;
+                } else if evt_type == METransformHaveOutput.0 as u32 {
+                    if let Some(pkt) = self.pull_one_output(frame_dur)? {
+                        produced.push(pkt);
+                    }
+                    if input_sent {
+                        break;
+                    }
+                }
+                if input_sent && !produced.is_empty() {
+                    break;
+                }
+            }
+        } else {
+            unsafe {
+                self.mft
+                    .ProcessInput(0, &sample, 0)
+                    .map_err(|e| KloppingError::Encoder(format!("Sync ProcessInput: {e}")))?;
+            }
+            while let Some(pkt) = self.pull_one_output(frame_dur)? {
+                produced.push(pkt);
+            }
+        }
+
+        if self.seq_header.is_empty() {
+            self.seq_header = Self::read_seq_header(&self.mft);
+        }
+
+        Ok(produced)
+    }
+
+    fn build_input_sample(
+        &self,
+        nv12_texture: &ID3D11Texture2D,
+        pts_100ns: i64,
+        dur_100ns: i64,
+    ) -> Result<IMFSample> {
+        unsafe {
+            let sample = MFCreateSample().map_err(map_mf)?;
+            let buffer: IMFMediaBuffer = if self.uses_dxgi {
+                MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, nv12_texture, 0, false)
+                    .map_err(map_mf)?
+            } else {
+                let staging = self
+                    .cpu_staging
+                    .as_ref()
+                    .ok_or_else(|| KloppingError::Encoder("Missing NV12 CPU staging".into()))?;
+                self.d3d_context.CopyResource(staging, nv12_texture);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.d3d_context
+                    .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .map_err(|e| KloppingError::Encoder(format!("Map NV12 staging: {e}")))?;
+
+                let y_size = (self.width * self.height) as usize;
+                let uv_size = y_size / 2;
+                let total = y_size + uv_size;
+                let buf = MFCreateMemoryBuffer(total as u32).map_err(map_mf)?;
+                let mut dst_ptr = std::ptr::null_mut();
+                buf.Lock(&mut dst_ptr, None, None).map_err(map_mf)?;
+
+                let row_pitch = mapped.RowPitch as usize;
+                let w = self.width as usize;
+                let h = self.height as usize;
+                let src_base = mapped.pData as *const u8;
+                for row in 0..h {
+                    std::ptr::copy_nonoverlapping(
+                        src_base.add(row * row_pitch),
+                        dst_ptr.add(row * w),
+                        w,
+                    );
+                }
+                let src_uv = src_base.add(h * row_pitch);
+                let dst_uv = dst_ptr.add(y_size);
+                for row in 0..(h / 2) {
+                    std::ptr::copy_nonoverlapping(
+                        src_uv.add(row * row_pitch),
+                        dst_uv.add(row * w),
+                        w,
+                    );
+                }
+
+                buf.Unlock().map_err(map_mf)?;
+                buf.SetCurrentLength(total as u32).map_err(map_mf)?;
+                self.d3d_context.Unmap(staging, 0);
+                buf
+            };
+
+            sample.AddBuffer(&buffer).map_err(map_mf)?;
+            sample.SetSampleTime(pts_100ns).map_err(map_mf)?;
+            sample.SetSampleDuration(dur_100ns).map_err(map_mf)?;
+            let _ = &self.d3d_device;
+            Ok(sample)
+        }
+    }
+
+    fn pull_one_output(&mut self, fallback_dur: i64) -> Result<Option<EncodedVideoPacket>> {
+        unsafe {
+            let mut out_sample = None;
+            if !self.provides_samples {
+                let s = MFCreateSample().map_err(map_mf)?;
+                let b = MFCreateMemoryBuffer(self.output_buf_size).map_err(map_mf)?;
+                s.AddBuffer(&b).map_err(map_mf)?;
+                out_sample = Some(s);
+            }
+
+            let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: std::mem::ManuallyDrop::new(out_sample),
+                dwStatus: 0,
+                pEvents: std::mem::ManuallyDrop::new(None),
+            }];
+            let mut status = 0u32;
+
+            let res = self.mft.ProcessOutput(0, &mut out_buf, &mut status);
+            match res {
+                Ok(()) => {
+                    let sample_opt = std::mem::ManuallyDrop::take(&mut out_buf[0].pSample);
+                    let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents);
+                    if let Some(sample) = sample_opt {
+                        let pts = sample.GetSampleTime().unwrap_or(0);
+                        let dur = sample.GetSampleDuration().unwrap_or(fallback_dur);
+                        let is_keyframe = sample
+                            .GetUINT32(&MFSampleExtension_CleanPoint)
+                            .unwrap_or(0)
+                            != 0;
+                        let buf = sample.ConvertToContiguousBuffer().map_err(map_mf)?;
+                        let mut ptr = std::ptr::null_mut();
+                        let mut cur_len = 0u32;
+                        buf.Lock(&mut ptr, None, Some(&mut cur_len)).map_err(map_mf)?;
+                        let bytes = Bytes::copy_from_slice(std::slice::from_raw_parts(
+                            ptr,
+                            cur_len as usize,
+                        ));
+                        let _ = buf.Unlock();
+                        return Ok(Some(EncodedVideoPacket {
+                            pts_100ns: pts,
+                            duration_100ns: dur,
+                            is_keyframe,
+                            data: bytes,
+                        }));
+                    }
+                    Ok(None)
+                }
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                    let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pSample);
+                    let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents);
+                    Ok(None)
+                }
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pSample);
+                    let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents);
+                    if let Ok(new_type) = self.mft.GetOutputAvailableType(0, 0) {
+                        let _ = self.mft.SetOutputType(0, &new_type, 0);
+                    }
+                    self.seq_header = Self::read_seq_header(&self.mft);
+                    Ok(None)
+                }
+                Err(e) => {
+                    let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pSample);
+                    let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents);
+                    Err(KloppingError::Encoder(format!("Video ProcessOutput: {e}")))
+                }
+            }
+        }
+    }
+}
+
+impl Drop for HardwareVideoEncoder {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+        }
+    }
+}
+
+/// Windows Media Foundation AAC Audio Encoder (48 kHz Stereo -> 192 kbps AAC).
+pub struct AacAudioEncoder {
+    mft: IMFTransform,
+    user_data: Vec<u8>,
+    avg_bytes_per_sec: u32,
+}
+
+unsafe impl Send for AacAudioEncoder {}
+
+impl AacAudioEncoder {
+    pub fn new() -> Result<Self> {
+        init_media_foundation()?;
+
+        let out_info = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Audio,
+            guidSubtype: MFAudioFormat_AAC,
+        };
+        let mut activates_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count = 0u32;
+
+        unsafe {
+            MFTEnumEx(
+                MFT_CATEGORY_AUDIO_ENCODER,
+                MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+                None,
+                Some(&out_info),
+                &mut activates_ptr,
+                &mut count,
+            )
+            .map_err(|e| KloppingError::Encoder(format!("MFTEnumEx AAC failed: {e}")))?;
+
+            if count == 0 || activates_ptr.is_null() {
+                return Err(KloppingError::Encoder("Windows AAC encoder not found".into()));
+            }
+            let slice = std::slice::from_raw_parts(activates_ptr, count as usize);
+            let mft = slice[0]
+                .as_ref()
+                .ok_or_else(|| KloppingError::Encoder("AAC activate None".into()))?
+                .ActivateObject::<IMFTransform>()
+                .map_err(map_mf)?;
+            CoTaskMemFree(Some(activates_ptr as *const core::ffi::c_void));
+
+            let avg_bytes_per_sec = 24_000u32; // 192 kbps
+
+            // Input: 48kHz Stereo 16-bit PCM
+            let in_type = MFCreateMediaType().map_err(map_mf)?;
+            in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(map_mf)?;
+            in_type.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM).map_err(map_mf)?;
+            in_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16).map_err(map_mf)?;
+            in_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000).map_err(map_mf)?;
+            in_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2).map_err(map_mf)?;
+            mft.SetInputType(0, &in_type, 0).map_err(map_mf)?;
+
+            // Output: Raw AAC-LC frames
+            let out_type = MFCreateMediaType().map_err(map_mf)?;
+            out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(map_mf)?;
+            out_type.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC).map_err(map_mf)?;
+            out_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16).map_err(map_mf)?;
+            out_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000).map_err(map_mf)?;
+            out_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2).map_err(map_mf)?;
+            out_type
+                .SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, avg_bytes_per_sec)
+                .map_err(map_mf)?;
+            out_type.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0).map_err(map_mf)?;
+            out_type
+                .SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)
+                .map_err(map_mf)?;
+            mft.SetOutputType(0, &out_type, 0).map_err(map_mf)?;
+
+            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+            let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+
+            let mut user_data = Vec::new();
+            if let Ok(ct) = mft.GetOutputCurrentType(0) {
+                if let Ok(len) = ct.GetBlobSize(&MF_MT_USER_DATA) {
+                    if len > 0 {
+                        let mut buf = vec![0u8; len as usize];
+                        if ct.GetBlob(&MF_MT_USER_DATA, &mut buf, None).is_ok() {
+                            user_data = buf;
+                        }
+                    }
+                }
+            }
+
+            Ok(Self {
+                mft,
+                user_data,
+                avg_bytes_per_sec,
+            })
+        }
+    }
+
+    pub fn user_data(&self) -> &[u8] {
+        &self.user_data
+    }
+
+    pub fn avg_bytes_per_sec(&self) -> u32 {
+        self.avg_bytes_per_sec
+    }
+
+    pub fn encode_pcm_i16(
+        &mut self,
+        pcm_interleaved: &[i16],
+        pts_100ns: i64,
+    ) -> Result<Vec<EncodedAudioPacket>> {
+        let frames = pcm_interleaved.len() / 2;
+        if frames == 0 {
+            return Ok(Vec::new());
+        }
+        let dur_100ns = ((frames as i64) * HNS_PER_SEC) / 48_000;
+        let byte_len = pcm_interleaved.len() * 2;
+
+        unsafe {
+            let sample = MFCreateSample().map_err(map_mf)?;
+            let buf = MFCreateMemoryBuffer(byte_len as u32).map_err(map_mf)?;
+            let mut ptr = std::ptr::null_mut();
+            buf.Lock(&mut ptr, None, None).map_err(map_mf)?;
+            std::ptr::copy_nonoverlapping(
+                pcm_interleaved.as_ptr() as *const u8,
+                ptr,
+                byte_len,
+            );
+            buf.Unlock().map_err(map_mf)?;
+            buf.SetCurrentLength(byte_len as u32).map_err(map_mf)?;
+            sample.AddBuffer(&buf).map_err(map_mf)?;
+            sample.SetSampleTime(pts_100ns).map_err(map_mf)?;
+            sample.SetSampleDuration(dur_100ns).map_err(map_mf)?;
+
+            self.mft.ProcessInput(0, &sample, 0).map_err(map_mf)?;
+
+            let mut packets = Vec::new();
+            loop {
+                let out_s = MFCreateSample().map_err(map_mf)?;
+                let out_b = MFCreateMemoryBuffer(8192).map_err(map_mf)?;
+                out_s.AddBuffer(&out_b).map_err(map_mf)?;
+
+                let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: std::mem::ManuallyDrop::new(Some(out_s)),
+                    dwStatus: 0,
+                    pEvents: std::mem::ManuallyDrop::new(None),
+                }];
+                let mut status = 0u32;
+
+                match self.mft.ProcessOutput(0, &mut out_buf, &mut status) {
+                    Ok(()) => {
+                        let s_opt = std::mem::ManuallyDrop::take(&mut out_buf[0].pSample);
+                        let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents);
+                        if let Some(s) = s_opt {
+                            let p = s.GetSampleTime().unwrap_or(pts_100ns);
+                            let d = s.GetSampleDuration().unwrap_or(213_333);
+                            let cb = s.ConvertToContiguousBuffer().map_err(map_mf)?;
+                            let mut dptr = std::ptr::null_mut();
+                            let mut dlen = 0u32;
+                            cb.Lock(&mut dptr, None, Some(&mut dlen)).map_err(map_mf)?;
+                            let data = Bytes::copy_from_slice(std::slice::from_raw_parts(
+                                dptr,
+                                dlen as usize,
+                            ));
+                            let _ = cb.Unlock();
+                            packets.push(EncodedAudioPacket {
+                                pts_100ns: p,
+                                duration_100ns: d,
+                                data,
+                            });
+                        }
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                        let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pSample);
+                        let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents);
+                        break;
+                    }
+                    Err(e) => {
+                        let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pSample);
+                        let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents);
+                        return Err(KloppingError::Encoder(format!("AAC ProcessOutput: {e}")));
+                    }
+                }
+            }
+            Ok(packets)
+        }
+    }
+}
+
+fn map_mf(e: windows::core::Error) -> KloppingError {
+    KloppingError::Encoder(format!("Media Foundation error: {e}"))
+}

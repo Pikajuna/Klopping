@@ -1,0 +1,11 @@
+[package]
+name = "klopping-capture"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+klopping-core.workspace = true
+serde.workspace = true
+tracing.workspace = true
+windows.workspace = true
+windows-core.workspace = true
