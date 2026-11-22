@@ -183,6 +183,8 @@ impl KloppingPipeline {
         );
 
         let stop = Arc::new(AtomicBool::new(false));
+        // Flush any pre-arm queued audio so audio and video start in exact lockstep.
+        self.audio_mixer.flush_rings();
         let start_epoch = Instant::now();
 
         // Video capture + GPU scale/NV12 + Hardware encode thread
@@ -281,7 +283,8 @@ impl KloppingPipeline {
             })
             .map_err(|e| KloppingError::Capture(format!("Failed spawning video thread: {e}")))?;
 
-        // Audio mixer + AAC encode thread (10ms chunks = 480 frames @ 48kHz)
+        // Audio mixer + AAC encode thread (10ms chunks = 480 frames @ 48kHz),
+        // strictly wall-clock locked to `start_epoch` so Alt-Tab stalls never desync audio from video.
         let a_stop = stop.clone();
         let a_rb = self.replay_buffer.clone();
         let a_mixer = self.audio_mixer.clone();
@@ -289,28 +292,34 @@ impl KloppingPipeline {
         let audio_thread = std::thread::Builder::new()
             .name("klopping-audio-pipeline".into())
             .spawn(move || {
-                let chunk_dur = Duration::from_millis(10);
-                let mut next_tick = Instant::now();
                 let mut total_samples: i64 = 0;
+                let chunk_frames = MIX_CHUNK_FRAMES as i64;
+                let sample_rate = MIX_SAMPLE_RATE as i64;
 
                 while !a_stop.load(Ordering::Relaxed) {
-                    let now = Instant::now();
-                    if now < next_tick {
-                        std::thread::sleep(next_tick - now);
+                    let elapsed_ns = start_epoch.elapsed().as_nanos() as i128;
+                    let target_samples = ((elapsed_ns * (sample_rate as i128)) / 1_000_000_000) as i64;
+
+                    if total_samples + chunk_frames > target_samples {
+                        let remaining_frames = (total_samples + chunk_frames) - target_samples;
+                        let sleep_us = ((remaining_frames * 1_000_000) / sample_rate).clamp(500, 10_000) as u64;
+                        std::thread::sleep(Duration::from_micros(sleep_us));
                         continue;
                     }
-                    next_tick += chunk_dur;
-                    if next_tick + Duration::from_millis(40) < now {
-                        next_tick = now + chunk_dur;
-                    }
 
-                    let pcm = a_mixer.mix_chunk_i16();
-                    let pts_100ns = (total_samples * HNS_PER_SEC) / (MIX_SAMPLE_RATE as i64);
-                    total_samples += MIX_CHUNK_FRAMES as i64;
+                    // Drain and encode all elapsed 10ms chunks (e.g. after an Alt-Tab stall) so
+                    // audio sample timestamps stay permanently aligned with video wall-clock PTS.
+                    let mut chunks_this_wake = 0u32;
+                    while total_samples + chunk_frames <= target_samples && chunks_this_wake < 50 {
+                        let pcm = a_mixer.mix_chunk_i16();
+                        let pts_100ns = (total_samples * HNS_PER_SEC) / sample_rate;
+                        total_samples += chunk_frames;
+                        chunks_this_wake += 1;
 
-                    if let Ok(packets) = audio_encoder.encode_pcm_i16(&pcm, pts_100ns) {
-                        for pkt in packets {
-                            a_rb.push_audio(pkt);
+                        if let Ok(packets) = audio_encoder.encode_pcm_i16(&pcm, pts_100ns) {
+                            for pkt in packets {
+                                a_rb.push_audio(pkt);
+                            }
                         }
                     }
                 }
@@ -337,11 +346,12 @@ impl KloppingPipeline {
         self.overlay.set_armed(false, "PAUSED");
     }
 
-    /// Snapshot the GOP-aligned replay buffer and remux directly to MP4 in < 250ms.
+    /// Snapshot the GOP-aligned replay buffer, reset it for non-overlapping future clips,
+    /// and remux directly to disk in < 250ms.
     pub fn save_clip(&self, config: &KloppingConfig) -> Result<ClipMetadata> {
         let snapshot = self
             .replay_buffer
-            .snapshot(Some(config.replay_duration_secs))
+            .snapshot_and_reset(Some(config.replay_duration_secs))
             .ok_or_else(|| {
                 KloppingError::Encoder(
                     "Replay buffer has no video frames yet — arm Instant Replay for a couple seconds first."

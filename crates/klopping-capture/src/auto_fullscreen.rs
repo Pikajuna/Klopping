@@ -80,12 +80,14 @@ impl AutoFullscreenSource {
 
     fn ensure_desktop_source(&mut self) -> Option<&mut Box<dyn VideoFrameSource>> {
         if self.desktop_source.is_none() {
+            // Prefer WGC monitor capture for desktop fallback because it immediately delivers a fresh
+            // frame even when the desktop is completely static after Alt-Tabbing out of a game.
             let src: Option<Box<dyn VideoFrameSource>> =
-                match DesktopDuplicationSource::new_raw(&self.d3d, self.desktop_monitor_index) {
-                    Ok(dxgi) => Some(Box::new(dxgi)),
-                    Err(_) => WgcCaptureSource::for_monitor(&self.d3d, self.desktop_monitor_index)
+                match WgcCaptureSource::for_monitor(&self.d3d, self.desktop_monitor_index) {
+                    Ok(wgc) => Some(Box::new(wgc)),
+                    Err(_) => DesktopDuplicationSource::new_raw(&self.d3d, self.desktop_monitor_index)
                         .ok()
-                        .map(|wgc| Box::new(wgc) as Box<dyn VideoFrameSource>),
+                        .map(|dxgi| Box::new(dxgi) as Box<dyn VideoFrameSource>),
                 };
             if let Some(s) = src {
                 let (w, h) = s.dimensions();
@@ -155,6 +157,11 @@ impl AutoFullscreenSource {
                         "desktop capture"
                     }
                 );
+                // Release the unfocused game's WGC session and recreate desktop source cleanly
+                // so the desktop renders immediately on the next frame.
+                self.active_hwnd = None;
+                self.active_game_source = None;
+                self.desktop_source = None;
             }
             self.is_game_focused = false;
         }

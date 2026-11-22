@@ -160,6 +160,24 @@ impl ReplayBuffer {
 
     pub fn snapshot(&self, requested_secs: Option<u32>) -> Option<ReplaySnapshot> {
         let g = self.inner.read();
+        Self::build_snapshot_locked(&g, requested_secs)
+    }
+
+    /// Take a GOP-aligned snapshot and immediately reset the buffer so subsequent clips
+    /// start fresh from this moment with zero overlapping footage.
+    pub fn snapshot_and_reset(&self, requested_secs: Option<u32>) -> Option<ReplaySnapshot> {
+        let mut g = self.inner.write();
+        let snap = Self::build_snapshot_locked(&g, requested_secs)?;
+        g.video.clear();
+        g.audio.clear();
+        g.memory_bytes = 0;
+        Some(snap)
+    }
+
+    fn build_snapshot_locked(
+        g: &InnerBuffer,
+        requested_secs: Option<u32>,
+    ) -> Option<ReplaySnapshot> {
         let header = g.header.clone()?;
         let latest_pts = g.video.back()?.pts_100ns;
         let secs = requested_secs.unwrap_or(g.target_secs).clamp(5, 1800) as i64;
@@ -265,5 +283,53 @@ mod tests {
         assert!(snap.duration_secs >= 9.8 && snap.duration_secs <= 11.2);
         assert!(!snap.audio_packets.is_empty());
         assert!(snap.audio_packets[0].pts_100ns >= snap.start_pts_100ns);
+    }
+
+    #[test]
+    fn snapshot_and_reset_prevents_overlapping_clips() {
+        let rb = ReplayBuffer::new(600);
+        rb.configure(sample_header(), 600);
+
+        // First 180 seconds (3 minutes) at 1fps with keyframe every second
+        for sec in 0..180i64 {
+            rb.push_video(EncodedVideoPacket {
+                pts_100ns: sec * HNS_PER_SEC,
+                duration_100ns: HNS_PER_SEC,
+                is_keyframe: true,
+                data: Bytes::from_static(&[1, 2, 3, 4]),
+            });
+            rb.push_audio(EncodedAudioPacket {
+                pts_100ns: sec * HNS_PER_SEC,
+                duration_100ns: HNS_PER_SEC,
+                data: Bytes::from_static(&[5, 6]),
+            });
+        }
+
+        let clip1 = rb
+            .snapshot_and_reset(Some(600))
+            .expect("clip1 should exist");
+        let clip1_end = clip1.video_packets.last().unwrap().pts_100ns;
+        assert_eq!(rb.telemetry().buffered_secs, 0.0);
+
+        // Next 120 seconds (2 minutes)
+        for sec in 180..300i64 {
+            rb.push_video(EncodedVideoPacket {
+                pts_100ns: sec * HNS_PER_SEC,
+                duration_100ns: HNS_PER_SEC,
+                is_keyframe: true,
+                data: Bytes::from_static(&[7, 8, 9, 10]),
+            });
+            rb.push_audio(EncodedAudioPacket {
+                pts_100ns: sec * HNS_PER_SEC,
+                duration_100ns: HNS_PER_SEC,
+                data: Bytes::from_static(&[11, 12]),
+            });
+        }
+
+        let clip2 = rb
+            .snapshot_and_reset(Some(600))
+            .expect("clip2 should exist");
+        assert!(clip2.start_pts_100ns > clip1_end);
+        assert!(clip2.duration_secs >= 118.0 && clip2.duration_secs <= 121.0);
     }
 }

@@ -201,6 +201,7 @@ async fn save_clip(app: AppHandle, state: State<'_, AppState>) -> Result<ClipMet
         .map_err(|e| e.to_string())?;
 
     let _ = app.emit("klopping://clip-saved", clip.clone());
+    let _ = app.emit("klopping://pipeline-status", state.pipeline.status());
     Ok(clip)
 }
 

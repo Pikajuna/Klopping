@@ -127,9 +127,19 @@ impl AudioMixer {
         }
     }
 
+    /// Discard any queued pre-arm audio in all channel rings so recording starts in lockstep with video.
+    pub fn flush_rings(&self) {
+        let channels: Vec<Arc<MixerChannel>> = self.channels.lock().clone();
+        for ch in channels {
+            ch.ring.lock().clear();
+        }
+    }
+
     /// Mix one 10ms chunk (`480` stereo frames = `960` i16 samples) across all enabled channels.
     pub fn mix_chunk_i16(&self) -> Vec<i16> {
         let sample_count = MIX_CHUNK_FRAMES * 2;
+        // Never allow more than ~150ms of stale buffered audio to accumulate in a channel ring.
+        let max_lag_samples = sample_count * 15;
         let mut accum = vec![0.0f32; sample_count];
         let channels: Vec<Arc<MixerChannel>> = self.channels.lock().clone();
 
@@ -141,6 +151,10 @@ impl AudioMixer {
             let mut pulled = vec![0.0f32; sample_count];
             {
                 let mut ring = ch.ring.lock();
+                if ring.len() > max_lag_samples {
+                    let drop_count = ring.len() - max_lag_samples;
+                    ring.drain(..drop_count);
+                }
                 let avail = ring.len().min(sample_count);
                 for slot in pulled.iter_mut().take(avail) {
                     if let Some(v) = ring.pop_front() {

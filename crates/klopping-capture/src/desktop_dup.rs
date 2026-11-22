@@ -169,6 +169,12 @@ impl DesktopDuplicationSource {
             tracing::info!("Display Capture: fullscreen game unfocused/closed; returning to desktop");
             self.active_game_hwnd = None;
             self.active_game_wgc = None;
+            self.has_initial_frame = false;
+            // Start a fresh WGC monitor capture so the desktop renders immediately even when static;
+            // fall back to reinitializing DXGI duplication only if WGC monitor capture is unavailable.
+            if !self.try_activate_wgc_fallback() {
+                let _ = self.recover();
+            }
         }
     }
 
