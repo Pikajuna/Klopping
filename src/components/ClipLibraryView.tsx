@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { MouseEvent as ReactMouseEvent } from "react";
 import { DitherCanvas } from "./DitherCanvas";
 import {
   PixelAlert,
@@ -37,7 +38,15 @@ export function ClipLibraryView({
   const [playbackVersion, setPlaybackVersion] = useState(0);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<ClipMetadata | null>(null);
+  const [contextClip, setContextClip] = useState<ClipMetadata | null>(null);
+
   const deleteDialogRef = useRef<HTMLDialogElement>(null);
+  const clipMenuAnchorRef = useRef<HTMLSpanElement>(null);
+  const clipMenuPopoverRef = useRef<HTMLDivElement>(null);
+  const clipMenuGroupRef = useRef<HTMLDivElement>(null);
+  const contextTriggerRef = useRef<HTMLElement | null>(null);
+  const contextPointRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const enterMenuOnOpenRef = useRef(false);
 
   const filteredClips = useMemo(() => {
     if (formatFilter === "ALL") return clips;
@@ -80,10 +89,10 @@ export function ClipLibraryView({
     }
   }, [selectedClip, onRefresh]);
 
-  const requestDelete = (clip: ClipMetadata) => {
+  const requestDelete = useCallback((clip: ClipMetadata) => {
     setPendingDelete(clip);
     deleteDialogRef.current?.showModal();
-  };
+  }, []);
 
   const handleDeleteClose = () => {
     const dlg = deleteDialogRef.current;
@@ -98,6 +107,218 @@ export function ClipLibraryView({
       onDelete(pendingDelete);
     }
     setPendingDelete(null);
+  };
+
+  // Light-dismiss fallback for <dialog closedby="any"> when unsupported
+  useEffect(() => {
+    const dlg = deleteDialogRef.current;
+    if (!dlg || "closedBy" in HTMLDialogElement.prototype) return;
+
+    const isOutside = (e: PointerEvent) => {
+      const r = dlg.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+
+    let pressedOutside = false;
+    const onPointerDown = (e: PointerEvent) => {
+      pressedOutside = isOutside(e);
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (pressedOutside && isOutside(e)) {
+        dlg.close();
+      }
+      pressedOutside = false;
+    };
+
+    dlg.addEventListener("pointerdown", onPointerDown);
+    dlg.addEventListener("pointerup", onPointerUp);
+    return () => {
+      dlg.removeEventListener("pointerdown", onPointerDown);
+      dlg.removeEventListener("pointerup", onPointerUp);
+    };
+  }, []);
+
+  const closeClipContextMenu = useCallback(
+    (opts: { restoreFocus?: boolean; fromPointer?: boolean } = {}) => {
+      const popover = clipMenuPopoverRef.current;
+      const trigger = contextTriggerRef.current;
+      if (opts.restoreFocus && trigger && trigger.isConnected) {
+        try {
+          trigger.focus({ focusVisible: !opts.fromPointer } as FocusOptions);
+        } catch {
+          trigger.focus();
+        }
+      }
+      if (popover?.matches(":popover-open")) {
+        popover.hidePopover();
+      }
+      setContextClip(null);
+    },
+    [],
+  );
+
+  // Context menu popover lifecycle, anchor-positioning fallback, and focusgroup fallback
+  useEffect(() => {
+    const popover = clipMenuPopoverRef.current;
+    const group = clipMenuGroupRef.current;
+    if (!popover || !group) return;
+
+    const supportsAnchor =
+      typeof CSS !== "undefined" &&
+      typeof CSS.supports === "function" &&
+      CSS.supports("position-area", "block-end");
+    const supportsNativeFocusgroup = "focusGroup" in HTMLElement.prototype;
+
+    if (!supportsNativeFocusgroup) {
+      group.setAttribute("role", "menu");
+      group.querySelectorAll("button:not([role])").forEach((item) => {
+        item.setAttribute("role", "menuitem");
+      });
+    }
+
+    const getEnabledItems = () =>
+      Array.from(group.querySelectorAll<HTMLButtonElement>("button")).filter(
+        (item) => !item.disabled && item.getAttribute("aria-disabled") !== "true",
+      );
+
+    const onToggle = (ev: Event) => {
+      const toggleEv = ev as ToggleEvent;
+      if (toggleEv.newState === "open") {
+        if (!supportsAnchor) {
+          const { x, y } = contextPointRef.current;
+          const rect = popover.getBoundingClientRect();
+          const pad = 8;
+          const left = Math.max(
+            pad,
+            Math.min(x, window.innerWidth - rect.width - pad),
+          );
+          const top = Math.max(
+            pad,
+            Math.min(y, window.innerHeight - rect.height - pad),
+          );
+          popover.style.left = `${left}px`;
+          popover.style.top = `${top}px`;
+        }
+        if (enterMenuOnOpenRef.current) {
+          enterMenuOnOpenRef.current = false;
+          getEnabledItems()[0]?.focus({ preventScroll: true });
+        }
+      } else {
+        setContextClip(null);
+      }
+    };
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeClipContextMenu({ restoreFocus: true, fromPointer: false });
+        return;
+      }
+
+      if (event.key === "Tab") {
+        closeClipContextMenu({ restoreFocus: false });
+        return;
+      }
+
+      if (!supportsNativeFocusgroup && ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+        const items = getEnabledItems();
+        if (items.length === 0) return;
+        const current = items.indexOf(document.activeElement as HTMLButtonElement);
+        let next = 0;
+        if (event.key === "Home") {
+          next = 0;
+        } else if (event.key === "End") {
+          next = items.length - 1;
+        } else if (current < 0) {
+          next = event.key === "ArrowUp" ? items.length - 1 : 0;
+        } else {
+          next = (current + (event.key === "ArrowUp" ? -1 : 1) + items.length) % items.length;
+        }
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        items[next].focus({ preventScroll: true });
+      }
+    };
+
+    const onFocusIn = (event: FocusEvent) => {
+      if (!popover.matches(":popover-open")) return;
+      if (event.target instanceof Node && !popover.contains(event.target)) {
+        closeClipContextMenu({ restoreFocus: false });
+      }
+    };
+
+    popover.addEventListener("toggle", onToggle);
+    group.addEventListener("keydown", onKeyDown, true);
+    document.addEventListener("focusin", onFocusIn);
+    return () => {
+      popover.removeEventListener("toggle", onToggle);
+      group.removeEventListener("keydown", onKeyDown, true);
+      document.removeEventListener("focusin", onFocusIn);
+    };
+  }, [closeClipContextMenu]);
+
+  const openClipContextMenu = (
+    event: ReactMouseEvent<HTMLButtonElement>,
+    clip: ClipMetadata,
+  ) => {
+    event.preventDefault();
+    const anchor = clipMenuAnchorRef.current;
+    const popover = clipMenuPopoverRef.current;
+    if (!anchor || !popover) return;
+
+    const triggerEl = event.currentTarget;
+    contextTriggerRef.current = triggerEl;
+
+    const isKeyboardOpen = event.clientX === 0 && event.clientY === 0;
+    let x = event.clientX;
+    let y = event.clientY;
+    if (isKeyboardOpen) {
+      const rect = triggerEl.getBoundingClientRect();
+      x = Math.round(rect.left + rect.width * 0.5);
+      y = Math.round(rect.top + rect.height * 0.5);
+    }
+
+    contextPointRef.current = { x, y };
+    anchor.style.left = `${x}px`;
+    anchor.style.top = `${y}px`;
+    enterMenuOnOpenRef.current = isKeyboardOpen;
+    setContextClip(clip);
+
+    if (popover.matches(":popover-open")) {
+      popover.hidePopover();
+    }
+    try {
+      (popover as HTMLElement & { showPopover: (opts?: { source?: HTMLElement }) => void }).showPopover({
+        source: anchor,
+      });
+    } catch {
+      popover.showPopover();
+    }
+  };
+
+  const handleMenuItemPointerMove = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    const item = event.currentTarget;
+    if (document.activeElement !== item) {
+      try {
+        item.focus({ focusVisible: false, preventScroll: true } as FocusOptions);
+      } catch {
+        item.focus({ preventScroll: true });
+      }
+    }
+  };
+
+  const runMenuAction = (
+    event: ReactMouseEvent<HTMLButtonElement>,
+    action: (clip: ClipMetadata) => void,
+    restoreFocus = true,
+  ) => {
+    const clip = contextClip;
+    const fromPointer = event.detail !== 0;
+    closeClipContextMenu({ restoreFocus, fromPointer });
+    if (clip) {
+      action(clip);
+    }
   };
 
   const videoSrc = selectedClip
@@ -262,6 +483,7 @@ export function ClipLibraryView({
           ) : (
             filteredClips.map((clip, i) => {
               const active = selectedClip?.id === clip.id;
+              const isContextTarget = contextClip?.id === clip.id;
               const thumbSrc = `${api.clipMediaUrl(clip.filePath)}#t=0.1`;
               return (
                 <button
@@ -270,7 +492,9 @@ export function ClipLibraryView({
                   className="clip-row stl-stagger"
                   style={{ ["--stl-index" as string]: Math.min(i, 6) }}
                   aria-current={active ? "true" : undefined}
+                  data-context-open={isContextTarget ? "true" : undefined}
                   onClick={() => void selectClipForPlayback(clip)}
+                  onContextMenu={(e) => openClipContextMenu(e, clip)}
                 >
                   <div className="clip-thumb-box" aria-hidden="true">
                     <video
@@ -310,19 +534,77 @@ export function ClipLibraryView({
         </div>
       </aside>
 
-      {/* Destructive confirmation <dialog> — Fitts's Law spatial separation */}
+      {/* Zero-size fixed anchor placeholder immediately before its context menu popover */}
+      <span ref={clipMenuAnchorRef} className="clip-context-anchor" aria-hidden="true" />
+      <div
+        ref={clipMenuPopoverRef}
+        className="clip-context-popover"
+        {...({ popover: "auto" } as Record<string, string>)}
+      >
+        <div
+          ref={clipMenuGroupRef}
+          className="clip-context-menu"
+          aria-label="Clip actions"
+          {...({ focusgroup: "menu nomemory" } as Record<string, string>)}
+        >
+          <button
+            type="button"
+            className="clip-menu-item"
+            onPointerMove={handleMenuItemPointerMove}
+            onClick={(e) => runMenuAction(e, (clip) => void selectClipForPlayback(clip))}
+          >
+            <PixelPlay size={13} />
+            <span>Play Clip</span>
+          </button>
+          <button
+            type="button"
+            className="clip-menu-item"
+            onPointerMove={handleMenuItemPointerMove}
+            onClick={(e) => runMenuAction(e, (clip) => void api.openClipExternal(clip.filePath))}
+          >
+            <PixelExternal size={13} />
+            <span>Open in Player</span>
+          </button>
+          <button
+            type="button"
+            className="clip-menu-item"
+            onPointerMove={handleMenuItemPointerMove}
+            onClick={(e) =>
+              runMenuAction(e, (clip) => void api.revealClipInExplorer(clip.filePath))
+            }
+          >
+            <PixelFolder size={13} />
+            <span>Reveal in Folder</span>
+          </button>
+          <hr className="clip-menu-sep" />
+          <button
+            type="button"
+            className="clip-menu-item clip-menu-item--destructive"
+            onPointerMove={handleMenuItemPointerMove}
+            onClick={(e) => runMenuAction(e, (clip) => requestDelete(clip), false)}
+          >
+            <PixelTrash size={13} />
+            <span>Delete Clip</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Compact lower destructive confirmation <dialog> — Fitts's Law spatial separation */}
       <dialog
         ref={deleteDialogRef}
-        className="studio-dialog"
+        className="studio-dialog studio-dialog--delete"
         aria-labelledby="delete-dialog-title"
         onClose={handleDeleteClose}
+        {...({ closedby: "any" } as Record<string, string>)}
       >
-        <div className="dialog-inner">
-          <h2 id="delete-dialog-title" className="dialog-title">
+        <div className="dialog-inner dialog-inner--compact">
+          <h2 id="delete-dialog-title" className="dialog-title dialog-title--compact">
             Delete clip permanently?
           </h2>
-          <p className="dialog-body mono">{pendingDelete?.fileName}</p>
-          <form method="dialog" className="dialog-actions">
+          <p className="dialog-body dialog-body--compact mono" title={pendingDelete?.fileName}>
+            {pendingDelete?.fileName}
+          </p>
+          <form method="dialog" className="dialog-actions dialog-actions--compact">
             <button type="submit" value="delete" className="stl-btn btn-destructive">
               Delete
             </button>

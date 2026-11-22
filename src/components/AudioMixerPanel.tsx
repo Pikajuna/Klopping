@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { buildAsciiMeter, DitherCanvas } from "./DitherCanvas";
+import { SettingsBackdrop } from "./SettingsBackdrop";
 import {
   PixelHeadphones,
   PixelMic,
@@ -84,8 +85,10 @@ export function AudioMixerPanel({
   const activeCount = mergedSources.filter((s) => s.enabled && !s.muted).length;
 
   return (
-    <div className="scroll-pane">
-      <div className="prefs-container">
+    <div className="prefs-stage">
+      <SettingsBackdrop variant="audio" />
+      <div className="scroll-pane prefs-scroll">
+        <div className="prefs-container">
         <div className="studio-banner">
           <DitherCanvas motif="scope" width={144} height={64} className="studio-banner-art" />
           <div className="studio-banner-body">
@@ -240,6 +243,7 @@ export function AudioMixerPanel({
             )}
           </div>
         </section>
+      </div>
       </div>
     </div>
   );

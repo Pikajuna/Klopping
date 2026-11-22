@@ -1,4 +1,5 @@
 import { DitherCanvas } from "./DitherCanvas";
+import { SettingsBackdrop } from "./SettingsBackdrop";
 import { PixelFolder } from "./PixelIcons";
 import { HotkeyRecorder } from "./HotkeyRecorder";
 import type {
@@ -57,8 +58,10 @@ export function QualityPresetPanel({
     : `${autoMbps} MBPS AUTO`;
 
   return (
-    <div className="scroll-pane">
-      <div className="prefs-container">
+    <div className="prefs-stage">
+      <SettingsBackdrop variant="settings" />
+      <div className="scroll-pane prefs-scroll">
+        <div className="prefs-container">
         <div className="studio-banner">
           <DitherCanvas motif="emblem" width={144} height={64} className="studio-banner-art" />
           <div className="studio-banner-body">
@@ -265,6 +268,7 @@ export function QualityPresetPanel({
             </div>
           </div>
         </section>
+      </div>
       </div>
     </div>
   );

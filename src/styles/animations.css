@@ -211,6 +211,64 @@ dialog.studio-dialog:modal {
   overscroll-behavior: contain;
 }
 
+dialog.studio-dialog.studio-dialog--delete {
+  margin: auto auto 92px auto;
+  max-width: min(336px, 88vw);
+}
+
+/* Native [popover="auto"] context menu animation (modern-web-guidance: menu) */
+.clip-context-popover {
+  margin: 0;
+  padding: 0;
+  border: 2px solid var(--border-strong);
+  border-radius: var(--stl-radius-outer);
+  background: var(--surface-1);
+  color: var(--text-primary);
+  box-shadow: var(--stl-shadow-3), var(--stl-specular);
+  overflow: visible;
+}
+
+@supports (position-area: block-end) {
+  .clip-context-popover {
+    position-area: block-end span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    inset: auto;
+  }
+}
+
+@supports not (position-area: block-end) {
+  .clip-context-popover {
+    position: fixed;
+    inset: auto;
+    margin: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .clip-context-popover {
+    opacity: 0;
+    translate: 0 -4px;
+    transition: opacity, translate, display, overlay;
+    transition-duration: 140ms;
+    transition-timing-function: var(--stl-ease-in);
+    transition-behavior: allow-discrete;
+  }
+
+  .clip-context-popover:is(:popover-open, .\:popover-open) {
+    opacity: 1;
+    translate: 0 0;
+    transition-duration: 100ms;
+    transition-timing-function: var(--stl-ease-out);
+  }
+
+  @starting-style {
+    .clip-context-popover:popover-open {
+      opacity: 0;
+      translate: 0 -4px;
+    }
+  }
+}
+
 dialog.studio-dialog::backdrop {
   background-color: rgba(0, 0, 0, 0.72);
   background-image: repeating-conic-gradient(

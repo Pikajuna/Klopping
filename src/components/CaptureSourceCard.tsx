@@ -1,5 +1,6 @@
 import { useRef } from "react";
 import { DitherCanvas } from "./DitherCanvas";
+import { SettingsBackdrop } from "./SettingsBackdrop";
 import {
   PixelCheck,
   PixelMonitor,
@@ -58,8 +59,10 @@ export function CaptureSourceCard({
         : `GAME HOOK · ${config.captureTarget.exeName}`;
 
   return (
-    <div className="scroll-pane">
-      <div className="prefs-container">
+    <div className="prefs-stage">
+      <SettingsBackdrop variant="sources" />
+      <div className="scroll-pane prefs-scroll">
+        <div className="prefs-container">
         <div className="studio-banner">
           <DitherCanvas motif="crt" width={144} height={64} className="studio-banner-art" />
           <div className="studio-banner-body">
@@ -247,6 +250,7 @@ export function CaptureSourceCard({
             </form>
           </div>
         </dialog>
+      </div>
       </div>
     </div>
   );
