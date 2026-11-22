@@ -91,15 +91,15 @@ function sampleThermalWaves(
   const w1 =
     spec.y1Base +
     nx * spec.tilt1 +
-    Math.sin(nx * spec.freq1 + t * 0.22 + spec.phase1) * spec.amp1 +
-    Math.cos(nx * spec.freq1 * 0.52 - t * 0.14) * (spec.amp1 * 0.34);
+    Math.sin(nx * spec.freq1 + t * 0.1 + spec.phase1) * spec.amp1 +
+    Math.cos(nx * spec.freq1 * 0.52 - t * 0.06) * (spec.amp1 * 0.34);
 
   // Wave 2: sweeping counter-wave (lower-left -> upper-right)
   const w2 =
     spec.y2Base +
     nx * spec.tilt2 +
-    Math.cos(nx * spec.freq2 - t * 0.18 + spec.phase2) * spec.amp2 +
-    Math.sin(nx * spec.freq2 * 0.65 + t * 0.12) * (spec.amp2 * 0.3);
+    Math.cos(nx * spec.freq2 - t * 0.08 + spec.phase2) * spec.amp2 +
+    Math.sin(nx * spec.freq2 * 0.65 + t * 0.05) * (spec.amp2 * 0.3);
 
   const d1 = Math.abs(ny - w1);
   const d2 = Math.abs(ny - w2);
@@ -109,28 +109,28 @@ function sampleThermalWaves(
   const thermal2 = Math.exp(-(d2 * d2) * 7.2);
 
   // Hollow stepped thermal contour isolines radiating outward from each wave
-  const iso1 = Math.pow(Math.abs(Math.sin(d1 * spec.contourFreq)), 10) * thermal1 * 0.92;
-  const iso2 = Math.pow(Math.abs(Math.sin(d2 * spec.contourFreq)), 10) * thermal2 * 0.88;
+  const iso1 = Math.pow(Math.abs(Math.sin(d1 * spec.contourFreq)), 12) * thermal1 * 0.72;
+  const iso2 = Math.pow(Math.abs(Math.sin(d2 * spec.contourFreq)), 12) * thermal2 * 0.68;
 
-  // Soft dithered thermal halo gradient (capped well below 1.0 so it stays airy & stippled)
-  const halo1 = thermal1 * 0.42;
-  const halo2 = thermal2 * 0.38;
+  // Soft dithered thermal halo gradient (airy & stippled)
+  const halo1 = thermal1 * 0.28;
+  const halo2 = thermal2 * 0.25;
 
-  // Geometric L1-diamond interference shimmer where the two thermal waves cross
+  // Subtle geometric L1-diamond interference where the two thermal waves cross
   const cross = thermal1 * thermal2;
   const diamondWave =
-    cross > 0.04
+    cross > 0.05
       ? Math.pow(
           Math.abs(
-            Math.sin((Math.abs(nx) + Math.abs(ny)) * 14.0 - t * 0.35),
+            Math.sin((Math.abs(nx) + Math.abs(ny)) * 14.0 - t * 0.16),
           ),
-          6,
+          8,
         ) *
         cross *
-        0.95
+        0.72
       : 0;
 
-  return Math.min(0.86, Math.max(iso1, iso2, halo1 + halo2 * 0.72, diamondWave));
+  return Math.min(0.68, Math.max(iso1, iso2, halo1 + halo2 * 0.7, diamondWave));
 }
 
 export function SettingsBackdrop({ variant }: SettingsBackdropProps) {
