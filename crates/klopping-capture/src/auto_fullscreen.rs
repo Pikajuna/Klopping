@@ -5,7 +5,7 @@ use crate::wgc::WgcCaptureSource;
 use crate::{CapturedFrame, VideoFrameSource};
 use klopping_core::Result;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
@@ -13,33 +13,28 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible,
 };
 
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const FULLSCREEN_TOLERANCE_PX: i32 = 8;
 
 pub(crate) struct DetectedFullscreen {
-    pub hwnd: isize,
-    pub hmonitor: HMONITOR,
     pub monitor_index: u32,
     pub process_name: String,
 }
 
 /// Anti-cheat-safe automatic fullscreen game capture with seamless desktop fallback.
 ///
-/// Watches the foreground window and automatically binds Windows Graphics Capture (WGC)
-/// to whichever fullscreen game is active. When you alt-tab or exit back to the desktop,
-/// it automatically switches back to capturing the desktop (unless `pause_on_alt_tab` is enabled).
-/// Zero DLL injection and zero process memory access.
+/// Maintains a single active DXGI Desktop Duplication source on the monitor hosting the
+/// foreground fullscreen game (or active desktop monitor after Alt-Tab), never opening two
+/// duplications on the same output and never getting stuck on an unfocused app's window handle.
 pub struct AutoFullscreenSource {
     d3d: D3DContext,
     pause_on_alt_tab: bool,
-    active_hwnd: Option<isize>,
-    active_name: String,
-    active_game_source: Option<Box<dyn VideoFrameSource>>,
-    desktop_source: Option<Box<dyn VideoFrameSource>>,
-    desktop_monitor_index: u32,
+    primary_monitor_index: u32,
+    target_monitor_index: u32,
+    active_source: Option<(u32, Box<dyn VideoFrameSource>)>,
     is_game_focused: bool,
     last_poll: Instant,
     width: u32,
@@ -63,11 +58,9 @@ impl AutoFullscreenSource {
         let mut this = Self {
             d3d: d3d.clone(),
             pause_on_alt_tab,
-            active_hwnd: None,
-            active_name: String::new(),
-            active_game_source: None,
-            desktop_source: None,
-            desktop_monitor_index: primary_idx,
+            primary_monitor_index: primary_idx,
+            target_monitor_index: primary_idx,
+            active_source: None,
             is_game_focused: false,
             last_poll: Instant::now() - POLL_INTERVAL,
             width: init_w.max(320),
@@ -78,116 +71,67 @@ impl AutoFullscreenSource {
         Ok(this)
     }
 
-    fn ensure_desktop_source(&mut self) -> Option<&mut Box<dyn VideoFrameSource>> {
-        if self.desktop_source.is_none() {
-            // Prefer DXGI Desktop Duplication so Windows never displays the yellow WGC capture border.
+    fn ensure_monitor_source(&mut self, monitor_index: u32) -> Option<&mut Box<dyn VideoFrameSource>> {
+        let already_on_monitor = self
+            .active_source
+            .as_ref()
+            .map(|(idx, _)| *idx == monitor_index)
+            .unwrap_or(false);
+
+        if !already_on_monitor {
+            // Release any previous monitor's IDXGIOutputDuplication BEFORE opening a new one.
+            self.active_source = None;
             let src: Option<Box<dyn VideoFrameSource>> =
-                match DesktopDuplicationSource::new_raw(&self.d3d, self.desktop_monitor_index) {
+                match DesktopDuplicationSource::new_raw(&self.d3d, monitor_index) {
                     Ok(dxgi) => Some(Box::new(dxgi)),
-                    Err(_) => WgcCaptureSource::for_monitor(&self.d3d, self.desktop_monitor_index)
-                        .ok()
-                        .map(|wgc| Box::new(wgc) as Box<dyn VideoFrameSource>),
+                    Err(err) => {
+                        tracing::warn!(
+                            "AutoFullscreen: DXGI duplication failed on monitor {monitor_index} ({err}); falling back to WGC"
+                        );
+                        WgcCaptureSource::for_monitor(&self.d3d, monitor_index)
+                            .ok()
+                            .map(|wgc| Box::new(wgc) as Box<dyn VideoFrameSource>)
+                    }
                 };
             if let Some(s) = src {
                 let (w, h) = s.dimensions();
                 self.width = w.max(1);
                 self.height = h.max(1);
-                self.desktop_source = Some(s);
+                self.active_source = Some((monitor_index, s));
             }
         }
-        self.desktop_source.as_mut()
+
+        self.active_source.as_mut().map(|(_, s)| s)
     }
 
     fn poll_foreground(&mut self) {
         self.last_poll = Instant::now();
 
-        // Drop tracked game source if its window was closed.
-        if let Some(hwnd_val) = self.active_hwnd {
-            let still_valid = unsafe {
-                IsWindow(HWND(hwnd_val as *mut core::ffi::c_void)).as_bool()
-            };
-            if !still_valid {
-                tracing::info!(
-                    "AutoFullscreen: tracked window '{}' closed; switching back to desktop",
-                    self.active_name
-                );
-                self.active_hwnd = None;
-                self.active_game_source = None;
-                self.active_name.clear();
-                self.is_game_focused = false;
-            }
-        }
-
         if let Some(detected) = detect_foreground_fullscreen() {
-            self.is_game_focused = true;
-            self.desktop_monitor_index = detected.monitor_index;
-            if self.active_hwnd != Some(detected.hwnd) {
+            if !self.is_game_focused || self.target_monitor_index != detected.monitor_index {
                 tracing::info!(
-                    "AutoFullscreen: attaching safe capture to '{}' (HWND {:#x}, monitor {})",
+                    "AutoFullscreen: tracking '{}' on monitor {}",
                     detected.process_name,
-                    detected.hwnd,
                     detected.monitor_index
                 );
-                match self.create_safe_game_source(&detected) {
-                    Ok(src) => {
-                        let (w, h) = src.dimensions();
-                        self.width = w.max(1);
-                        self.height = h.max(1);
-                        self.active_hwnd = Some(detected.hwnd);
-                        self.active_name = detected.process_name;
-                        self.active_game_source = Some(src);
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "AutoFullscreen: failed attaching to '{}': {e}",
-                            detected.process_name
-                        );
-                    }
-                }
             }
+            self.is_game_focused = true;
+            self.target_monitor_index = detected.monitor_index;
         } else {
             if self.is_game_focused {
                 tracing::info!(
-                    "AutoFullscreen: '{}' unfocused; switching to {}",
-                    self.active_name,
+                    "AutoFullscreen: fullscreen app unfocused; switching to {}",
                     if self.pause_on_alt_tab {
                         "paused (hold last frame)"
                     } else {
                         "desktop capture"
                     }
                 );
-                // Release the unfocused game's WGC session and recreate desktop source cleanly
-                // so the desktop renders immediately on the next frame.
-                self.active_hwnd = None;
-                self.active_game_source = None;
-                self.desktop_source = None;
             }
             self.is_game_focused = false;
-        }
-    }
-
-    fn create_safe_game_source(
-        &self,
-        detected: &DetectedFullscreen,
-    ) -> Result<Box<dyn VideoFrameSource>> {
-        // Prefer DXGI Desktop Duplication on the game's monitor: anti-cheat safe, HDR tone-mapped,
-        // and avoids the Windows Graphics Capture yellow privacy border on unpackaged Win32 apps.
-        match DesktopDuplicationSource::new_raw(&self.d3d, detected.monitor_index) {
-            Ok(dxgi) => Ok(Box::new(dxgi)),
-            Err(dxgi_err) => {
-                tracing::warn!(
-                    "AutoFullscreen: DXGI duplication failed for monitor {} ({dxgi_err}); falling back to WGC for '{}'",
-                    detected.monitor_index,
-                    detected.process_name
-                );
-                match WgcCaptureSource::for_window(&self.d3d, detected.hwnd) {
-                    Ok(wgc) => Ok(Box::new(wgc)),
-                    Err(_) => {
-                        let wgc_mon =
-                            WgcCaptureSource::for_monitor(&self.d3d, detected.monitor_index)?;
-                        Ok(Box::new(wgc_mon))
-                    }
-                }
+            if !self.pause_on_alt_tab {
+                self.target_monitor_index =
+                    foreground_monitor_index().unwrap_or(self.primary_monitor_index);
             }
         }
     }
@@ -203,32 +147,13 @@ impl VideoFrameSource for AutoFullscreenSource {
             self.poll_foreground();
         }
 
-        if self.is_game_focused {
-            if let Some(src) = &mut self.active_game_source {
-                match src.next_frame(timeout_ms) {
-                    Ok(Some(frame)) => {
-                        self.width = frame.width;
-                        self.height = frame.height;
-                        return Ok(Some(frame));
-                    }
-                    Ok(None) => return Ok(None),
-                    Err(e) => {
-                        tracing::warn!("AutoFullscreen game capture error ({e}); resetting target");
-                        self.active_hwnd = None;
-                        self.active_game_source = None;
-                        return Ok(None);
-                    }
-                }
-            }
-        }
-
-        // Not focused on a fullscreen game: either pause (hold last game frame) or capture desktop.
-        if self.pause_on_alt_tab {
+        if !self.is_game_focused && self.pause_on_alt_tab {
             return Ok(None);
         }
 
-        if let Some(desktop) = self.ensure_desktop_source() {
-            match desktop.next_frame(timeout_ms) {
+        let target_mon = self.target_monitor_index;
+        if let Some(src) = self.ensure_monitor_source(target_mon) {
+            match src.next_frame(timeout_ms) {
                 Ok(Some(frame)) => {
                     self.width = frame.width;
                     self.height = frame.height;
@@ -236,8 +161,8 @@ impl VideoFrameSource for AutoFullscreenSource {
                 }
                 Ok(None) => Ok(None),
                 Err(e) => {
-                    tracing::warn!("AutoFullscreen desktop fallback error ({e}); reinitializing");
-                    self.desktop_source = None;
+                    tracing::warn!("AutoFullscreen capture error ({e}); reinitializing monitor {target_mon}");
+                    self.active_source = None;
                     Ok(None)
                 }
             }
@@ -247,7 +172,21 @@ impl VideoFrameSource for AutoFullscreenSource {
     }
 
     fn backend_name(&self) -> &'static str {
-        "Auto Fullscreen + Desktop (Anti-Cheat Safe)"
+        "Auto Fullscreen + Desktop (DXGI Borderless)"
+    }
+}
+
+fn foreground_monitor_index() -> Option<u32> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon.0.is_null() {
+            return None;
+        }
+        Some(monitor_index_for_hmonitor(hmon))
     }
 }
 
@@ -332,8 +271,6 @@ pub(crate) fn detect_foreground_fullscreen() -> Option<DetectedFullscreen> {
 
         let monitor_index = monitor_index_for_hmonitor(hmon);
         Some(DetectedFullscreen {
-            hwnd: hwnd.0 as isize,
-            hmonitor: hmon,
             monitor_index,
             process_name,
         })
