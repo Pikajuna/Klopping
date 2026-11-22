@@ -372,14 +372,7 @@ impl KloppingPipeline {
         write_replay_clip(&snapshot, &full_path, config.container)?;
 
         let size_bytes = std::fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0);
-        let toast_label = format!(
-            "Saved {}s · {} {}fps {}",
-            rounded_secs,
-            config.quality_preset.short_label(),
-            config.fps,
-            config.container.label()
-        );
-        self.overlay.show_clip_saved(toast_label);
+        self.overlay.show_clip_saved(format!("Saved {filename}"));
 
         Ok(ClipMetadata {
             id: filename.clone(),
