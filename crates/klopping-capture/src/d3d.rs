@@ -10,11 +10,12 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11_TEX2D_VPIV,
+    D3D11_TEX2D_VPOV,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
@@ -104,7 +105,14 @@ pub struct GpuScalerNv12 {
 }
 
 impl GpuScalerNv12 {
-    pub fn new(d3d: &D3DContext, in_w: u32, in_h: u32, out_w: u32, out_h: u32) -> Result<Self> {
+    pub fn new(
+        d3d: &D3DContext,
+        in_w: u32,
+        in_h: u32,
+        out_w: u32,
+        out_h: u32,
+        fps: u32,
+    ) -> Result<Self> {
         let video_device: ID3D11VideoDevice = d3d
             .device
             .cast()
@@ -114,21 +122,22 @@ impl GpuScalerNv12 {
             .cast()
             .map_err(|e| KloppingError::Windows(format!("ID3D11VideoContext unavailable: {e}")))?;
 
+        let rate = fps.max(30);
         let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: DXGI_RATIONAL {
-                Numerator: 60,
+                Numerator: rate,
                 Denominator: 1,
             },
             InputWidth: in_w,
             InputHeight: in_h,
             OutputFrameRate: DXGI_RATIONAL {
-                Numerator: 60,
+                Numerator: rate,
                 Denominator: 1,
             },
             OutputWidth: out_w,
             OutputHeight: out_h,
-            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
         };
 
         let enumerator = unsafe {
@@ -198,7 +207,20 @@ impl GpuScalerNv12 {
         };
         let dst_rect = compute_aspect_fit_rect(in_w, in_h, out_w, out_h);
 
+        // Configure crisp BT.709 RGB Full (0..255) -> YCbCr Studio (16..235) color conversion
+        // and disable driver auto-processing filters that soften sharp text/HUD edges.
+        let mut in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE::default();
+        // Usage=0 (playback), RGB_Range=0 (full 0..255), YCbCr_Matrix=1 (BT.709), Nominal_Range=2 (0..255)
+        in_cs._bitfield = (1 << 2) | (2 << 4);
+
+        let mut out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE::default();
+        // Usage=0, RGB_Range=0, YCbCr_Matrix=1 (BT.709), YCbCr_xvYCC=0, Nominal_Range=1 (16..235 studio)
+        out_cs._bitfield = (1 << 2) | (1 << 4);
+
         unsafe {
+            video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
+            video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
             video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_rect));
             video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
             video_context.VideoProcessorSetOutputTargetRect(

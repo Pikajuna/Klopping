@@ -1,14 +1,5 @@
 import { useMemo, useState } from "react";
-import {
-  Headphones,
-  Mic,
-  AppWindow,
-  Volume2,
-  VolumeX,
-  Plus,
-  RefreshCw,
-  Check,
-} from "lucide-react";
+import { Headphones, Mic, AppWindow, Volume2, VolumeX, RefreshCw } from "lucide-react";
 import { normalizeSearch } from "../lib/tauri";
 import type {
   AudioMeterLevel,
@@ -30,22 +21,22 @@ interface AudioMixerPanelProps {
 function kindLabel(kind: AudioSourceKind): string {
   switch (kind) {
     case "deviceRender":
-      return "Desktop Audio";
+      return "Desktop";
     case "deviceCapture":
-      return "Microphone";
+      return "Mic";
     case "processLoopback":
-      return "Per-App Audio";
+      return "App";
   }
 }
 
 function KindIcon({ kind }: { kind: AudioSourceKind }) {
   switch (kind) {
     case "deviceRender":
-      return <Headphones size={18} aria-hidden="true" />;
+      return <Headphones size={15} aria-hidden="true" />;
     case "deviceCapture":
-      return <Mic size={18} aria-hidden="true" />;
+      return <Mic size={15} aria-hidden="true" />;
     case "processLoopback":
-      return <AppWindow size={18} aria-hidden="true" />;
+      return <AppWindow size={15} aria-hidden="true" />;
   }
 }
 
@@ -62,9 +53,7 @@ export function AudioMixerPanel({
 
   const mergedSources = useMemo(() => {
     const byId = new Map<string, AudioSourceConfig>();
-    for (const c of configured) {
-      byId.set(c.id, c);
-    }
+    for (const c of configured) byId.set(c.id, c);
     for (const d of discovered) {
       if (!byId.has(d.id)) {
         byId.set(d.id, {
@@ -87,159 +76,141 @@ export function AudioMixerPanel({
   const activeCount = mergedSources.filter((s) => s.enabled && !s.muted).length;
 
   return (
-    <section
-      className="apple-card stl-stagger"
-      style={{ ["--stl-index" as string]: 0 }}
-      aria-labelledby="audio-mixer-heading"
-    >
-      <div className="section-header">
-        <div>
-          <h1 id="audio-mixer-heading" className="section-title">
-            Multi-Source Audio Mixer
-          </h1>
-          <p className="section-subtitle">
-            Mix speakers, microphones, and individual Windows 11 apps (Game, Discord, Spotify) with
-            per-source volume up to 200% boost and soft-clipping protection.
-          </p>
-        </div>
-        <button type="button" className="stl-btn btn-secondary" onClick={onRefresh}>
-          <RefreshCw size={16} aria-hidden="true" />
-          <span>Scan Apps &amp; Devices</span>
-        </button>
-      </div>
+    <div className="scroll-pane">
+      <div className="prefs-container">
+        <section className="prefs-section" aria-labelledby="audio-mixer-heading">
+          <div className="prefs-section-head">
+            <h1 id="audio-mixer-heading" className="prefs-section-title">
+              Audio Mixer · {activeCount} active · 48 kHz AAC
+            </h1>
+            <button type="button" className="stl-btn btn-secondary" onClick={onRefresh}>
+              <RefreshCw size={14} aria-hidden="true" />
+              <span>Scan</span>
+            </button>
+          </div>
 
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 12,
-          marginBottom: 16,
-          flexWrap: "wrap",
-        }}
-      >
-        <input
-          type="search"
-          className="apple-input"
-          style={{ maxWidth: 320 }}
-          placeholder="Filter devices or running apps..."
-          aria-label="Filter audio sources"
-          value={filterText}
-          onChange={(e) => setFilterText(e.target.value)}
-        />
-        <span className="telemetry-chip">
-          {activeCount} active {activeCount === 1 ? "track" : "tracks"} mixed to 48 kHz Stereo AAC
-        </span>
-      </div>
+          <div className="mixer-toolbar">
+            <input
+              type="search"
+              className="studio-input"
+              style={{ maxWidth: 300 }}
+              placeholder="Filter devices or apps…"
+              aria-label="Filter audio sources"
+              value={filterText}
+              onChange={(e) => setFilterText(e.target.value)}
+            />
+          </div>
 
-      <div className="mixer-list">
-        {mergedSources.map((src, index) => {
-          const pct = Math.round(src.volume * 100);
-          const meter = meters[src.id];
-          const level = src.enabled && !src.muted ? Math.min(1, meter?.level ?? 0) : 0;
-          const vuZone = level >= 0.94 ? "clip" : level >= 0.78 ? "warn" : "normal";
+          <div className="mixer-list">
+            {mergedSources.map((src) => {
+              const pct = Math.round(src.volume * 100);
+              const meter = meters[src.id];
+              const level = src.enabled && !src.muted ? Math.min(1, meter?.level ?? 0) : 0;
+              const vuZone = level >= 0.94 ? "clip" : level >= 0.78 ? "warn" : "normal";
 
-          return (
-            <div
-              key={src.id}
-              className="audio-strip stl-stagger"
-              style={{ ["--stl-index" as string]: Math.min(index, 5) }}
-              data-enabled={src.enabled ? "true" : "false"}
-            >
-              <button
-                type="button"
-                className={`stl-btn ${src.enabled ? "btn-primary" : "btn-secondary"}`}
-                aria-pressed={src.enabled}
-                aria-label={src.enabled ? `Stop recording ${src.name}` : `Record ${src.name}`}
-                onClick={() => onSourceToggle({ ...src, enabled: !src.enabled })}
-                style={{ padding: "0 14px" }}
-              >
-                {src.enabled ? <Check size={16} aria-hidden="true" /> : <Plus size={16} aria-hidden="true" />}
-                <span>{src.enabled ? "Recording" : "Include"}</span>
-              </button>
-
-              <div className="audio-strip-main">
-                <div className="audio-strip-header">
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                    <KindIcon kind={src.kind} />
-                    <label
-                      htmlFor={`slider-${src.id}`}
-                      style={{
-                        fontWeight: 650,
-                        fontSize: 14.5,
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {src.name}
-                    </label>
-                    <span className="audio-kind-pill">{kindLabel(src.kind)}</span>
-                  </div>
-                  <span
-                    style={{
-                      fontSize: 13.5,
-                      fontWeight: 700,
-                      fontVariantNumeric: "tabular-nums",
-                      color: pct > 100 ? "var(--warning-text)" : "var(--text-primary)",
-                    }}
+              return (
+                <div
+                  key={src.id}
+                  className="audio-strip"
+                  data-enabled={src.enabled ? "true" : "false"}
+                >
+                  <button
+                    type="button"
+                    className={`stl-btn ${src.enabled ? "btn-primary" : "btn-secondary"}`}
+                    aria-pressed={src.enabled}
+                    aria-label={src.enabled ? `Disable ${src.name}` : `Enable ${src.name}`}
+                    onClick={() => onSourceToggle({ ...src, enabled: !src.enabled })}
                   >
-                    {src.muted ? "Muted" : `${pct}%`}
-                  </span>
+                    {src.enabled ? "Active" : "Off"}
+                  </button>
+
+                  <div className="audio-strip-main">
+                    <div className="audio-strip-header">
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                        <KindIcon kind={src.kind} />
+                        <label
+                          htmlFor={`slider-${src.id}`}
+                          style={{
+                            fontWeight: 600,
+                            fontSize: 13,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {src.name}
+                        </label>
+                        <span className="tag-chip">{kindLabel(src.kind)}</span>
+                      </div>
+                      <span
+                        className="mono"
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 600,
+                          color: pct > 100 ? "var(--warning-text)" : "var(--text-secondary)",
+                        }}
+                      >
+                        {src.muted ? "MUTED" : `${pct}%`}
+                      </span>
+                    </div>
+
+                    <input
+                      id={`slider-${src.id}`}
+                      type="range"
+                      className="studio-slider"
+                      min={0}
+                      max={200}
+                      step={1}
+                      value={pct}
+                      aria-valuetext={src.muted ? "Muted" : `${pct} percent volume`}
+                      style={{
+                        ["--attr-min" as string]: 0,
+                        ["--attr-max" as string]: 200,
+                        ["--control-value" as string]: pct,
+                        ["--slider-fill-color" as string]: src.muted
+                          ? "var(--border-strong)"
+                          : pct > 125
+                            ? "var(--warning-text)"
+                            : "var(--accent)",
+                      }}
+                      onChange={(e) => {
+                        const nextVol = Number(e.target.value) / 100;
+                        if (!src.enabled) {
+                          onSourceToggle({ ...src, enabled: true, volume: nextVol });
+                        } else {
+                          onGainChange(src.id, nextVol);
+                        }
+                      }}
+                    />
+
+                    <div className="vu-track" aria-hidden="true">
+                      <div
+                        className="vu-fill"
+                        data-zone={vuZone}
+                        style={{ transform: `scaleX(${level})` }}
+                      />
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    className={`stl-btn ${src.muted ? "btn-destructive" : "btn-secondary"}`}
+                    aria-pressed={src.muted}
+                    aria-label={src.muted ? `Unmute ${src.name}` : `Mute ${src.name}`}
+                    onClick={() => onMuteToggle(src.id, !src.muted)}
+                  >
+                    {src.muted ? (
+                      <VolumeX size={16} aria-hidden="true" />
+                    ) : (
+                      <Volume2 size={16} aria-hidden="true" />
+                    )}
+                  </button>
                 </div>
-
-                {/* Native accessible range slider — modern-web-guidance: slider */}
-                <input
-                  id={`slider-${src.id}`}
-                  type="range"
-                  className="apple-slider"
-                  min={0}
-                  max={200}
-                  step={1}
-                  value={pct}
-                  aria-valuetext={src.muted ? "Muted" : `${pct} percent volume`}
-                  style={{
-                    ["--attr-min" as string]: 0,
-                    ["--attr-max" as string]: 200,
-                    ["--control-value" as string]: pct,
-                    ["--slider-fill-color" as string]: src.muted
-                      ? "var(--border-strong)"
-                      : pct > 125
-                        ? "var(--warning-text)"
-                        : "var(--accent)",
-                  }}
-                  onChange={(e) => {
-                    const nextVol = Number(e.target.value) / 100;
-                    if (!src.enabled) {
-                      onSourceToggle({ ...src, enabled: true, volume: nextVol });
-                    } else {
-                      onGainChange(src.id, nextVol);
-                    }
-                  }}
-                />
-
-                <div className="vu-track" aria-hidden="true">
-                  <div
-                    className="vu-fill"
-                    data-zone={vuZone}
-                    style={{ transform: `scaleX(${level})` }}
-                  />
-                </div>
-              </div>
-
-              <button
-                type="button"
-                className={`stl-btn ${src.muted ? "btn-muted-active" : "btn-secondary"}`}
-                aria-pressed={src.muted}
-                aria-label={src.muted ? `Unmute ${src.name}` : `Mute ${src.name}`}
-                onClick={() => onMuteToggle(src.id, !src.muted)}
-              >
-                {src.muted ? <VolumeX size={18} aria-hidden="true" /> : <Volume2 size={18} aria-hidden="true" />}
-              </button>
-            </div>
-          );
-        })}
+              );
+            })}
+          </div>
+        </section>
       </div>
-    </section>
+    </div>
   );
 }

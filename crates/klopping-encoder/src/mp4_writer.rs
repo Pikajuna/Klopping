@@ -1,6 +1,6 @@
 use crate::mf_encoder::init_media_foundation;
 use crate::replay_buffer::ReplaySnapshot;
-use klopping_core::config::VideoCodec;
+use klopping_core::config::{VideoCodec, VideoContainer};
 use klopping_core::{KloppingError, Result};
 use std::ffi::OsStr;
 use std::fs::File;
@@ -11,14 +11,17 @@ use windows::core::PCWSTR;
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFByteStream, IMFMediaType, IMFSinkWriter, MFAudioFormat_AAC,
     MFCreateAttributes, MFCreateFile, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFSampleExtension_CleanPoint,
-    MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_HEVC,
-    MFVideoInterlace_Progressive, MF_ACCESSMODE_READWRITE, MF_FILEFLAGS_NONE,
+    MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235,
+    MFSampleExtension_CleanPoint, MFTranscodeContainerType_MPEG4, MFVideoFormat_H264,
+    MFVideoFormat_HEVC, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+    MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, MF_ACCESSMODE_READWRITE, MF_FILEFLAGS_NONE,
     MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_MT_USER_DATA, MF_OPENMODE_DELETE_IF_EXIST, MF_TRANSCODE_CONTAINERTYPE,
+    MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_USER_DATA, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_OPENMODE_DELETE_IF_EXIST,
+    MF_TRANSCODE_CONTAINERTYPE,
 };
 
 fn pack_u64(hi: u32, lo: u32) -> u64 {
@@ -35,14 +38,27 @@ fn pack_u64(hi: u32, lo: u32) -> u64 {
 /// relocate `moov` ahead of `mdat` in pure Rust (updating `stco`/`co64` offsets cleanly)
 /// before atomically renaming to `output_path`.
 pub fn write_replay_mp4(snapshot: &ReplaySnapshot, output_path: &Path) -> Result<()> {
+    write_replay_isobmff(snapshot, output_path, VideoContainer::Mp4)
+}
+
+/// Fast-start QuickTime `.mov` remuxer using the same zero-reencode pipeline with QuickTime `qt  ` brand.
+pub fn write_replay_mov(snapshot: &ReplaySnapshot, output_path: &Path) -> Result<()> {
+    write_replay_isobmff(snapshot, output_path, VideoContainer::Mov)
+}
+
+fn write_replay_isobmff(
+    snapshot: &ReplaySnapshot,
+    output_path: &Path,
+    container: VideoContainer,
+) -> Result<()> {
     init_media_foundation()?;
 
     if let Some(parent) = output_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
-    let raw_tmp = output_path.with_extension("mp4.raw.tmp");
-    let fast_tmp = output_path.with_extension("mp4.fast.tmp");
+    let raw_tmp = output_path.with_extension("raw.tmp");
+    let fast_tmp = output_path.with_extension("fast.tmp");
 
     let write_res = write_to_path_rw(snapshot, &raw_tmp);
     if let Err(err) = write_res {
@@ -50,7 +66,7 @@ pub fn write_replay_mp4(snapshot: &ReplaySnapshot, output_path: &Path) -> Result
         return Err(err);
     }
 
-    let fast_res = relocate_moov_before_mdat(&raw_tmp, &fast_tmp);
+    let fast_res = relocate_moov_before_mdat(&raw_tmp, &fast_tmp, container == VideoContainer::Mov);
     let _ = std::fs::remove_file(&raw_tmp);
     if let Err(err) = fast_res {
         let _ = std::fs::remove_file(&fast_tmp);
@@ -117,6 +133,10 @@ fn write_to_path_rw(snapshot: &ReplaySnapshot, file_path: &Path) -> Result<()> {
         v_type
             .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
             .map_err(|e| map_step("VideoType.AspectRatio", e))?;
+        let _ = v_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        let _ = v_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = v_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+        let _ = v_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
         if !h.video_seq_header.is_empty() {
             let _ = v_type.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &h.video_seq_header);
         }
@@ -396,8 +416,8 @@ fn copy_range(src: &mut File, dst: &mut File, offset: u64, mut remaining: u64) -
 }
 
 /// Pure-Rust `qt-faststart`: moves `moov` ahead of `mdat` while shifting `stco`/`co64` offsets,
-/// producing an immediately streamable & seekable MP4 without Media Foundation's 1 MiB shift bug.
-fn relocate_moov_before_mdat(src_path: &Path, dst_path: &Path) -> Result<()> {
+/// producing an immediately streamable & seekable MP4/MOV without Media Foundation's 1 MiB shift bug.
+fn relocate_moov_before_mdat(src_path: &Path, dst_path: &Path, quicktime_brand: bool) -> Result<()> {
     let mut src = File::open(src_path)?;
     let file_len = src.metadata()?.len();
     let boxes = read_top_level_boxes(&mut src, file_len)?;
@@ -411,8 +431,24 @@ fn relocate_moov_before_mdat(src_path: &Path, dst_path: &Path) -> Result<()> {
         .position(|b| &b.kind == b"mdat")
         .ok_or_else(|| KloppingError::Encoder("Generated MP4 is missing mdat atom".into()))?;
 
-    if moov_idx < mdat_idx {
-        // Already fast-start and structurally verified
+    // QuickTime `.mov` standard ftyp box (20 bytes: size=20, 'ftyp', 'qt  ', version, 'qt  ')
+    const QT_FTYP: [u8; 20] = [
+        0x00, 0x00, 0x00, 0x14, b'f', b't', b'y', b'p', b'q', b't', b' ', b' ', 0x20, 0x05, 0x03,
+        0x00, b'q', b't', b' ', b' ',
+    ];
+
+    let ftyp_delta: i64 = if quicktime_brand {
+        let orig_ftyp_size = boxes
+            .iter()
+            .find(|b| &b.kind == b"ftyp")
+            .map(|b| b.size as i64)
+            .unwrap_or(0);
+        (QT_FTYP.len() as i64) - orig_ftyp_size
+    } else {
+        0
+    };
+
+    if moov_idx < mdat_idx && !quicktime_brand {
         drop(src);
         std::fs::copy(src_path, dst_path)?;
         return Ok(());
@@ -423,16 +459,34 @@ fn relocate_moov_before_mdat(src_path: &Path, dst_path: &Path) -> Result<()> {
     src.seek(SeekFrom::Start(moov_box.offset))?;
     src.read_exact(&mut moov_bytes)?;
 
-    // Because `moov` is inserted immediately before `mdat`, every box from `mdat` onward
-    // (including `mdat` itself) shifts forward by exactly `moov_box.size` bytes.
-    let moov_len = moov_bytes.len();
-    patch_moov_chunk_offsets(&mut moov_bytes, 0, moov_len, moov_box.size as i64)?;
+    let moov_shift = if moov_idx > mdat_idx {
+        moov_box.size as i64
+    } else {
+        0
+    };
+    let total_delta = moov_shift + ftyp_delta;
+    if total_delta != 0 {
+        let moov_len = moov_bytes.len();
+        patch_moov_chunk_offsets(&mut moov_bytes, 0, moov_len, total_delta)?;
+    }
 
     let mut dst = File::create(dst_path)?;
 
-    // 1. Copy boxes before `mdat` (typically `ftyp`, optional `uuid`/`free`)
-    for b in &boxes[..mdat_idx] {
-        copy_range(&mut src, &mut dst, b.offset, b.size)?;
+    // 1. Copy boxes before `mdat` (replacing `ftyp` when writing `.mov`)
+    let mut wrote_qt_ftyp = false;
+    for (idx, b) in boxes[..mdat_idx].iter().enumerate() {
+        if idx == moov_idx {
+            continue;
+        }
+        if quicktime_brand && &b.kind == b"ftyp" {
+            dst.write_all(&QT_FTYP)?;
+            wrote_qt_ftyp = true;
+        } else {
+            copy_range(&mut src, &mut dst, b.offset, b.size)?;
+        }
+    }
+    if quicktime_brand && !wrote_qt_ftyp {
+        dst.write_all(&QT_FTYP)?;
     }
 
     // 2. Write relocated `moov` right before `mdat`
@@ -743,5 +797,20 @@ mod tests {
         assert_eq!(repaired_bytes, valid_bytes);
 
         let _ = std::fs::remove_file(&out_path);
+
+        // Verify QuickTime .mov fast-start output and qt brand
+        let mov_path = std::env::temp_dir().join("klopping_faststart_test.mov");
+        let _ = std::fs::remove_file(&mov_path);
+        write_replay_mov(&snapshot, &mov_path).expect("write_replay_mov must succeed");
+        let mut mf = File::open(&mov_path).unwrap();
+        let mlen = mf.metadata().unwrap().len();
+        let mboxes = read_top_level_boxes(&mut mf, mlen).expect("valid mov boxes");
+        assert_eq!(&mboxes[0].kind, b"ftyp");
+        let mut ftyp_hdr = [0u8; 12];
+        mf.seek(SeekFrom::Start(0)).unwrap();
+        mf.read_exact(&mut ftyp_hdr).unwrap();
+        assert_eq!(&ftyp_hdr[8..12], b"qt  ");
+        drop(mf);
+        let _ = std::fs::remove_file(&mov_path);
     }
 }

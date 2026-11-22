@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Video, SlidersHorizontal, Sparkles, Film, FolderOpen } from "lucide-react";
 import { api } from "./lib/tauri";
-import { TitleBar } from "./components/TitleBar";
-import { HeroReplayCard } from "./components/HeroReplayCard";
+import { TitleBar, type StudioView } from "./components/TitleBar";
+import { ReplayDock } from "./components/ReplayDock";
 import { CaptureSourceCard } from "./components/CaptureSourceCard";
 import { AudioMixerPanel } from "./components/AudioMixerPanel";
 import { QualityPresetPanel } from "./components/QualityPresetPanel";
@@ -21,7 +20,6 @@ import type {
   ToastMessage,
 } from "./types/klopping";
 
-type NavTab = "capture" | "audio" | "quality" | "clips";
 type ThemeMode = "dark" | "light";
 
 function readInitialTheme(): ThemeMode {
@@ -31,7 +29,7 @@ function readInitialTheme(): ThemeMode {
       return stored;
     }
   } catch {
-    // Ignore storage access restrictions
+    // Ignore storage restrictions
   }
   return "dark";
 }
@@ -45,7 +43,7 @@ function applyThemeToDocument(mode: ThemeMode) {
 }
 
 export default function App() {
-  const [tab, setTab] = useState<NavTab>("capture");
+  const [view, setView] = useState<StudioView>("clips");
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [config, setConfig] = useState<KloppingConfig | null>(null);
   const [status, setStatus] = useState<PipelineStatus | null>(null);
@@ -63,7 +61,7 @@ export default function App() {
     setToasts((prev) => [...prev.slice(-3), { id, tone, text }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3400);
+    }, 3200);
   }, []);
 
   useEffect(() => {
@@ -126,7 +124,7 @@ export default function App() {
         if (!active) return;
         setClips((prev) => [ev.payload, ...prev.filter((c) => c.id !== ev.payload.id)]);
         setSaveState("saved");
-        pushToast("success", `Clip saved: ${ev.payload.fileName}`);
+        pushToast("success", `Saved ${ev.payload.fileName}`);
         window.setTimeout(() => setSaveState("idle"), 1600);
       });
       const u4 = await listen<string>("klopping://error", (ev) => {
@@ -142,7 +140,6 @@ export default function App() {
   }, [pushToast]);
 
   const handleUpdateConfig = async (next: KloppingConfig) => {
-    // Doherty optimistic update (< 16ms UI response)
     setConfig(next);
     try {
       const saved = await api.updateConfig(next);
@@ -161,9 +158,7 @@ export default function App() {
       setStatus(nextStatus);
       pushToast(
         "info",
-        nextStatus.running
-          ? `Instant Replay armed (${nextStatus.backendName})`
-          : "Instant Replay paused",
+        nextStatus.running ? `Replay armed · ${nextStatus.encoderName}` : "Replay paused",
       );
     } catch (err) {
       pushToast("error", String(err));
@@ -247,7 +242,7 @@ export default function App() {
       await handleUpdateConfig({ ...config, outputDir: picked });
       const refreshed = await api.listClips();
       setClips(refreshed);
-      pushToast("success", `Clip folder set to ${picked}`);
+      pushToast("success", `Folder set to ${picked}`);
     }
   };
 
@@ -261,138 +256,88 @@ export default function App() {
     }
   };
 
+  const activeAudioCount = config
+    ? config.audioSources.filter((s) => s.enabled && !s.muted).length
+    : 0;
+
   return (
     <div className="app-shell">
       <TitleBar
-        status={status}
+        view={view}
+        clipCount={clips.length}
+        activeAudioCount={activeAudioCount}
         theme={theme}
+        onChangeView={(next) => {
+          setView(next);
+          if (next === "clips") {
+            void api.listClips().then(setClips);
+          }
+        }}
         onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
       />
 
-      <div className="workspace-grid">
-        <aside className="sidebar" aria-label="Main navigation">
-          <nav className="nav-list">
-            <button
-              type="button"
-              className="stl-btn nav-item"
-              aria-current={tab === "capture" ? "page" : undefined}
-              onClick={() => setTab("capture")}
-            >
-              <Video size={18} aria-hidden="true" />
-              <span>Capture</span>
-            </button>
-            <button
-              type="button"
-              className="stl-btn nav-item"
-              aria-current={tab === "audio" ? "page" : undefined}
-              onClick={() => setTab("audio")}
-            >
-              <SlidersHorizontal size={18} aria-hidden="true" />
-              <span>Audio Mixer</span>
-              {config && (
-                <span className="nav-badge">
-                  {config.audioSources.filter((s) => s.enabled && !s.muted).length}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              className="stl-btn nav-item"
-              aria-current={tab === "quality" ? "page" : undefined}
-              onClick={() => setTab("quality")}
-            >
-              <Sparkles size={18} aria-hidden="true" />
-              <span>Quality</span>
-              {config && <span className="nav-badge">{config.fps}</span>}
-            </button>
-            <button
-              type="button"
-              className="stl-btn nav-item"
-              aria-current={tab === "clips" ? "page" : undefined}
-              onClick={() => {
-                setTab("clips");
-                void api.listClips().then(setClips);
-              }}
-            >
-              <Film size={18} aria-hidden="true" />
-              <span>Clips</span>
-              <span className="nav-badge">{clips.length}</span>
-            </button>
-          </nav>
+      <main className="main-content">
+        {config && view === "clips" && (
+          <ClipLibraryView
+            clips={clips}
+            outputDir={config.outputDir}
+            armed={Boolean(status?.running)}
+            onToggleArm={() => void handleToggleArm()}
+            onRefresh={() => void api.listClips().then(setClips)}
+            onDelete={(c) => void handleDeleteClip(c)}
+            onOpenFolder={() => void api.openOutputFolder()}
+          />
+        )}
 
-          <div className="sidebar-footer">
-            <button
-              type="button"
-              className="stl-btn btn-secondary"
-              style={{ width: "100%", justifyContent: "flex-start" }}
-              onClick={() => void api.openOutputFolder()}
-            >
-              <FolderOpen size={16} aria-hidden="true" />
-              <span>Clips Folder</span>
-            </button>
-          </div>
-        </aside>
+        {config && view === "sources" && (
+          <CaptureSourceCard
+            config={config}
+            sources={sources}
+            refreshing={refreshingSources}
+            onRefresh={() => void handleRefreshCapture()}
+            onSelectTarget={handleSelectTarget}
+            onToggleOverlay={(enabled) =>
+              void handleUpdateConfig({ ...config, overlayEnabled: enabled })
+            }
+            onToggleHookMode={(enabled) =>
+              void handleUpdateConfig({ ...config, hookModeEnabled: enabled })
+            }
+            onAttachHook={(pid, exeName) => void handleAttachHook(pid, exeName)}
+          />
+        )}
 
-        <main className="main-stage">
-          {config && tab === "capture" && (
-            <>
-              <HeroReplayCard
-                config={config}
-                status={status}
-                saveState={saveState}
-                armBusy={armBusy}
-                onToggleArm={() => void handleToggleArm()}
-                onSaveClip={() => void handleSaveClip()}
-              />
-              <CaptureSourceCard
-                config={config}
-                sources={sources}
-                refreshing={refreshingSources}
-                onRefresh={() => void handleRefreshCapture()}
-                onSelectTarget={handleSelectTarget}
-                onToggleOverlay={(enabled) =>
-                  void handleUpdateConfig({ ...config, overlayEnabled: enabled })
-                }
-                onToggleHookMode={(enabled) =>
-                  void handleUpdateConfig({ ...config, hookModeEnabled: enabled })
-                }
-                onAttachHook={(pid, exeName) => void handleAttachHook(pid, exeName)}
-              />
-            </>
-          )}
+        {config && view === "audio" && (
+          <AudioMixerPanel
+            configured={config.audioSources}
+            discovered={audioDiscovered}
+            meters={meters}
+            onRefresh={() => void api.listAudioSources().then(setAudioDiscovered)}
+            onGainChange={handleGainChange}
+            onMuteToggle={handleMuteToggle}
+            onSourceToggle={(s) => void handleAudioToggle(s)}
+          />
+        )}
 
-          {config && tab === "audio" && (
-            <AudioMixerPanel
-              configured={config.audioSources}
-              discovered={audioDiscovered}
-              meters={meters}
-              onRefresh={() => void api.listAudioSources().then(setAudioDiscovered)}
-              onGainChange={handleGainChange}
-              onMuteToggle={handleMuteToggle}
-              onSourceToggle={(s) => void handleAudioToggle(s)}
-            />
-          )}
+        {config && view === "settings" && (
+          <QualityPresetPanel
+            config={config}
+            onUpdateConfig={(next) => void handleUpdateConfig(next)}
+            onPickFolder={() => void handlePickFolder()}
+            onOpenFolder={() => void api.openOutputFolder()}
+          />
+        )}
+      </main>
 
-          {config && tab === "quality" && (
-            <QualityPresetPanel
-              config={config}
-              onUpdateConfig={(next) => void handleUpdateConfig(next)}
-              onPickFolder={() => void handlePickFolder()}
-              onOpenFolder={() => void api.openOutputFolder()}
-            />
-          )}
-
-          {config && tab === "clips" && (
-            <ClipLibraryView
-              clips={clips}
-              outputDir={config.outputDir}
-              onRefresh={() => void api.listClips().then(setClips)}
-              onDelete={(c) => void handleDeleteClip(c)}
-              onOpenFolder={() => void api.openOutputFolder()}
-            />
-          )}
-        </main>
-      </div>
+      {config && (
+        <ReplayDock
+          config={config}
+          status={status}
+          saveState={saveState}
+          armBusy={armBusy}
+          onToggleArm={() => void handleToggleArm()}
+          onSaveClip={() => void handleSaveClip()}
+        />
+      )}
 
       <ToastOverlay toasts={toasts} />
     </div>

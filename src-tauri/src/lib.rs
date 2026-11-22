@@ -232,6 +232,14 @@ fn prepare_clip_for_playback(file_path: String) -> Result<bool, String> {
     if !path.exists() {
         return Err("Clip file not found on disk.".into());
     }
+    let is_isobmff = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("mov"))
+        .unwrap_or(false);
+    if !is_isobmff {
+        return Ok(false);
+    }
     klopping_encoder::mp4_writer::repair_mf_gap_if_needed(&path).map_err(|e| e.to_string())
 }
 

@@ -9,29 +9,32 @@
   gap: var(--stl-space-2);
   min-height: var(--stl-hit-min);
   min-width: var(--stl-hit-min);
-  border-radius: var(--stl-radius-inner);
+  border-radius: var(--stl-radius-xs);
   border: 1px solid var(--border-subtle);
-  font-weight: 600;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 550;
   cursor: pointer;
   user-select: none;
   transition:
     transform var(--stl-dur-fast) var(--stl-ease-out),
     background-color var(--stl-dur-fast) var(--stl-ease-out),
     border-color var(--stl-dur-fast) var(--stl-ease-out),
-    color var(--stl-dur-fast) var(--stl-ease-out),
-    box-shadow var(--stl-dur-fast) var(--stl-ease-out);
+    color var(--stl-dur-fast) var(--stl-ease-out);
   will-change: transform;
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .stl-btn:hover:not(:disabled) {
-    transform: translateY(-2px);
+  @media (hover: hover) {
+    .stl-btn:hover:not(:disabled):not([aria-disabled="true"]) {
+      transform: translateY(-1px);
+    }
   }
 
-  .stl-btn:active:not(:disabled) {
+  .stl-btn:active:not(:disabled):not([aria-disabled="true"]) {
     transition-duration: var(--stl-dur-instant);
     transition-timing-function: var(--stl-ease-spring);
-    transform: scale3d(1.035, 0.955, 1) translateY(1px);
+    transform: scale3d(1.03, 0.96, 1) translateY(1px);
   }
 }
 
@@ -42,14 +45,14 @@
 }
 
 /* Law 4: Pose-to-Pose + Law 5: Follow-Through Staggered Entrance */
-@keyframes stl-card-enter {
+@keyframes stl-item-enter {
   from {
     opacity: 0;
-    transform: translateY(12px) scale(0.985);
+    transform: translateY(6px);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translateY(0);
   }
 }
 
@@ -59,20 +62,20 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .stl-stagger {
-    animation: stl-card-enter var(--stl-dur-medium) var(--stl-ease-spring) both;
-    animation-delay: min(calc(var(--stl-index, 0) * 35ms), 175ms);
+    animation: stl-item-enter var(--stl-dur-medium) var(--stl-ease-out) both;
+    animation-delay: min(calc(var(--stl-index, 0) * 28ms), 140ms);
   }
 }
 
-/* Law 7: Moving in Arcs (floating Clip Saved toasts) */
+/* Law 7: Moving in Arcs (floating Toast notifications) */
 @keyframes stl-toast-arc-in {
   0% {
     opacity: 0;
-    transform: translate3d(28px, 24px, 0) scale(0.92);
+    transform: translate3d(20px, 18px, 0) scale(0.95);
   }
-  55% {
+  60% {
     opacity: 1;
-    transform: translate3d(-4px, -3px, 0) scale(1.02);
+    transform: translate3d(-2px, -2px, 0) scale(1.01);
   }
   100% {
     opacity: 1;
@@ -86,33 +89,35 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .stl-toast {
-    animation: stl-toast-arc-in 260ms var(--stl-ease-out) both;
+    animation: stl-toast-arc-in 240ms var(--stl-ease-out) both;
   }
 
   @supports (offset-path: path("M 0,0 Q 10,-10 0,0")) {
     .stl-toast-badge {
-      offset-path: path("M 18,16 Q -4,4 0,0");
+      offset-path: path("M 14,12 Q -3,3 0,0");
       offset-rotate: 0deg;
       offset-distance: 100%;
     }
   }
 }
 
-/* Law 8: Secondary Action (icon nudge + animated SVG checkmark draw) */
+/* Law 8: Secondary Action (icon nudge + SVG checkmark stroke draw) */
 .stl-btn .stl-icon-nudge {
   transition: transform var(--stl-dur-fast) var(--stl-ease-spring);
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .stl-btn:hover:not(:disabled) .stl-icon-nudge {
-    transform: translateX(3px);
+  @media (hover: hover) {
+    .stl-btn:hover:not(:disabled):not([aria-disabled="true"]) .stl-icon-nudge {
+      transform: translateX(2px);
+    }
   }
 }
 
 .stl-check-path {
   stroke-dasharray: 28;
   stroke-dashoffset: 28;
-  transition: stroke-dashoffset var(--stl-dur-medium) var(--stl-ease-out) 40ms;
+  transition: stroke-dashoffset var(--stl-dur-medium) var(--stl-ease-out) 30ms;
 }
 
 [data-state="saved"] .stl-check-path {
@@ -122,37 +127,37 @@
 /* Law 10: Exaggerated Feedback (Error Shake + Success Pop) */
 @keyframes stl-shake-error {
   0%, 100% { transform: translateX(0); }
-  20% { transform: translateX(-6px); }
-  40% { transform: translateX(6px); }
-  60% { transform: translateX(-4px); }
-  80% { transform: translateX(4px); }
+  20% { transform: translateX(-5px); }
+  40% { transform: translateX(5px); }
+  60% { transform: translateX(-3px); }
+  80% { transform: translateX(3px); }
 }
 
 @keyframes stl-success-pop {
   0% { transform: scale(0.96); }
-  50% { transform: scale(1.04); }
+  50% { transform: scale(1.03); }
   100% { transform: scale(1); }
 }
 
 @media (prefers-reduced-motion: no-preference) {
   [data-state="error"] {
-    animation: stl-shake-error 260ms var(--stl-ease-out);
+    animation: stl-shake-error 240ms var(--stl-ease-out);
   }
 
   [data-state="saved"] {
-    animation: stl-success-pop 240ms var(--stl-ease-spring);
+    animation: stl-success-pop 220ms var(--stl-ease-spring);
   }
 }
 
-/* Live armed recording dot pulse — crisp scale/opacity pulse with zero glow */
+/* Live armed recording dot pulse — crisp opacity/scale pulse, zero glow */
 @keyframes klop-live-pulse {
   0%, 100% {
     opacity: 1;
     transform: scale(1);
   }
   50% {
-    opacity: 0.45;
-    transform: scale(0.86);
+    opacity: 0.4;
+    transform: scale(0.84);
   }
 }
 
@@ -162,22 +167,22 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .live-dot[data-armed="true"] {
-    animation: klop-live-pulse 1.6s var(--stl-ease-in-out) infinite;
+    animation: klop-live-pulse 1.5s var(--stl-ease-in-out) infinite;
   }
 }
 
-/* Native <dialog> top-layer animation & scroll-chaining guard (modern-web-guidance: dialog + motion) */
-dialog.apple-dialog {
+/* Native <dialog> top-layer animation & scroll-chaining guard */
+dialog.studio-dialog {
   padding: 0;
   border: 1px solid var(--border-strong);
   border-radius: var(--stl-radius-outer);
   background: var(--surface-1);
   color: var(--text-primary);
   box-shadow: var(--stl-shadow-3), var(--stl-specular);
-  max-width: min(440px, 92vw);
+  max-width: min(420px, 92vw);
   width: 100%;
   opacity: 0;
-  transform: translateY(10px) scale(0.96);
+  transform: translateY(8px) scale(0.97);
   transition:
     opacity var(--stl-dur-modal) var(--stl-ease-out),
     transform var(--stl-dur-modal) var(--stl-ease-out),
@@ -186,32 +191,32 @@ dialog.apple-dialog {
   transition-behavior: allow-discrete;
 }
 
-dialog.apple-dialog[open] {
+dialog.studio-dialog[open] {
   display: block;
   opacity: 1;
   transform: translateY(0) scale(1);
 }
 
 @starting-style {
-  dialog.apple-dialog[open] {
+  dialog.studio-dialog[open] {
     opacity: 0;
-    transform: translateY(12px) scale(0.96);
+    transform: translateY(10px) scale(0.97);
   }
 }
 
-dialog.apple-dialog:modal {
+dialog.studio-dialog:modal {
   overscroll-behavior: contain;
 }
 
-dialog.apple-dialog::backdrop {
-  background: rgba(0, 0, 0, 0.72);
+dialog.studio-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.74);
   backdrop-filter: blur(6px);
   overflow: hidden;
   overscroll-behavior: contain;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  dialog.apple-dialog {
+  dialog.studio-dialog {
     transform: none;
     transition: opacity 120ms ease-out, display 120ms, overlay 120ms;
     transition-behavior: allow-discrete;

@@ -1,30 +1,59 @@
-import { useRef, useState } from "react";
-import { Play, FolderOpen, Trash2, RefreshCw, Film, ExternalLink, AlertCircle } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  FolderOpen,
+  Trash2,
+  RefreshCw,
+  Film,
+  ExternalLink,
+  AlertCircle,
+  Play,
+} from "lucide-react";
 import { api, formatBytes } from "../lib/tauri";
 import type { ClipMetadata } from "../types/klopping";
 
 interface ClipLibraryViewProps {
   clips: ClipMetadata[];
   outputDir: string;
+  armed: boolean;
+  onToggleArm: () => void;
   onRefresh: () => void;
   onDelete: (clip: ClipMetadata) => void;
   onOpenFolder: () => void;
 }
 
+type FormatFilter = "ALL" | "MP4" | "MKV" | "MOV";
+
 export function ClipLibraryView({
   clips,
   outputDir,
+  armed,
+  onToggleArm,
   onRefresh,
   onDelete,
   onOpenFolder,
 }: ClipLibraryViewProps) {
-  const [selectedClip, setSelectedClip] = useState<ClipMetadata | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [formatFilter, setFormatFilter] = useState<FormatFilter>("ALL");
   const [playbackVersion, setPlaybackVersion] = useState(0);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<ClipMetadata | null>(null);
   const deleteDialogRef = useRef<HTMLDialogElement>(null);
 
-  const handleWatchClip = async (clip: ClipMetadata) => {
+  const filteredClips = useMemo(() => {
+    if (formatFilter === "ALL") return clips;
+    return clips.filter((c) => (c.format || "MP4").toUpperCase() === formatFilter);
+  }, [clips, formatFilter]);
+
+  const selectedClip = useMemo(() => {
+    if (selectedId) {
+      const found = clips.find((c) => c.id === selectedId);
+      if (found) return found;
+    }
+    return filteredClips[0] ?? null;
+  }, [clips, filteredClips, selectedId]);
+
+  const selectClipForPlayback = async (clip: ClipMetadata) => {
+    setSelectedId(clip.id);
     setPlaybackError(null);
     try {
       const repaired = await api.prepareClipForPlayback(clip.filePath);
@@ -33,10 +62,23 @@ export function ClipLibraryView({
       }
       setPlaybackVersion((v) => v + 1);
     } catch (err) {
-      setPlaybackError(`Could not prepare clip: ${String(err)}`);
+      setPlaybackError(String(err));
     }
-    setSelectedClip(clip);
   };
+
+  // Auto-prepare the initially selected clip once when clips load
+  const preparedFirstRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (selectedClip && preparedFirstRef.current !== selectedClip.id) {
+      preparedFirstRef.current = selectedClip.id;
+      void api.prepareClipForPlayback(selectedClip.filePath).then((repaired) => {
+        if (repaired) {
+          onRefresh();
+          setPlaybackVersion((v) => v + 1);
+        }
+      });
+    }
+  }, [selectedClip, onRefresh]);
 
   const requestDelete = (clip: ClipMetadata) => {
     setPendingDelete(clip);
@@ -49,8 +91,8 @@ export function ClipLibraryView({
     const action = dlg.returnValue;
     dlg.returnValue = "";
     if (action === "delete" && pendingDelete) {
-      if (selectedClip?.id === pendingDelete.id) {
-        setSelectedClip(null);
+      if (selectedId === pendingDelete.id) {
+        setSelectedId(null);
         setPlaybackError(null);
       }
       onDelete(pendingDelete);
@@ -63,213 +105,217 @@ export function ClipLibraryView({
     : "";
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-      {selectedClip && (
-        <section className="apple-card stl-stagger" style={{ ["--stl-index" as string]: 0 }}>
-          <div className="section-header" style={{ marginBottom: 12 }}>
-            <div>
-              <h2 className="section-title">{selectedClip.fileName}</h2>
-              <p className="section-subtitle">
-                {selectedClip.qualityLabel} · {formatBytes(selectedClip.sizeBytes)}
-              </p>
-            </div>
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <button
-                type="button"
-                className="stl-btn btn-secondary"
-                onClick={() => void api.openClipExternal(selectedClip.filePath)}
-              >
-                <ExternalLink size={16} aria-hidden="true" />
-                <span>System Player</span>
-              </button>
-              <button
-                type="button"
-                className="stl-btn btn-secondary"
-                onClick={() => void api.revealClipInExplorer(selectedClip.filePath)}
-              >
-                <FolderOpen size={16} aria-hidden="true" />
-                <span>Show in Explorer</span>
-              </button>
-              <button
-                type="button"
-                className="stl-btn btn-secondary"
-                onClick={() => {
-                  setSelectedClip(null);
-                  setPlaybackError(null);
-                }}
-              >
-                Close Player
-              </button>
-            </div>
-          </div>
-
-          {playbackError ? (
-            <div
-              role="alert"
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 12,
-                padding: 16,
-                borderRadius: "var(--stl-radius-inner)",
-                border: "1px solid var(--danger)",
-                background: "var(--surface-2)",
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                <AlertCircle size={18} color="var(--danger)" aria-hidden="true" />
-                <span style={{ fontSize: 13.5 }}>{playbackError}</span>
+    <div className="studio-split">
+      {/* Left: Full Theater Video Stage + Inspector Action Bar */}
+      <section className="theater-pane" aria-label="Clip player">
+        <div className="theater-stage">
+          {!selectedClip ? (
+            <div className="theater-empty">
+              <Film size={28} strokeWidth={1.6} aria-hidden="true" />
+              <p className="theater-empty-title">No clips yet</p>
+              <p className="theater-empty-sub mono">{outputDir}</p>
+              <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
+                {!armed && (
+                  <button type="button" className="stl-btn btn-primary" onClick={onToggleArm}>
+                    <Play size={14} aria-hidden="true" />
+                    <span>Arm Replay</span>
+                  </button>
+                )}
+                <button type="button" className="stl-btn btn-secondary" onClick={onOpenFolder}>
+                  <FolderOpen size={14} aria-hidden="true" />
+                  <span>Open Folder</span>
+                </button>
               </div>
+            </div>
+          ) : playbackError ? (
+            <div className="theater-error" role="alert">
+              <AlertCircle size={24} color="var(--danger)" aria-hidden="true" />
+              <span style={{ fontSize: 13 }}>{playbackError}</span>
               <button
                 type="button"
                 className="stl-btn btn-primary"
                 onClick={() => void api.openClipExternal(selectedClip.filePath)}
               >
-                <ExternalLink size={15} aria-hidden="true" />
+                <ExternalLink size={14} aria-hidden="true" />
                 <span>Open in System Player</span>
               </button>
             </div>
           ) : (
             <video
               key={`${selectedClip.filePath}-${playbackVersion}`}
-              className="clip-video-player"
+              className="theater-video"
               controls
-              autoPlay
               playsInline
               preload="auto"
               src={videoSrc}
               onError={() =>
                 setPlaybackError(
-                  "The built-in player could not decode this clip (for example, HEVC without Windows HEVC extensions). Open it in your system player instead.",
+                  `Built-in player cannot decode this ${selectedClip.format || "video"} stream (e.g. HEVC without Windows HEVC extensions). Open in your system player instead.`,
                 )
               }
             />
           )}
-        </section>
-      )}
-
-      <section
-        className="apple-card stl-stagger"
-        style={{ ["--stl-index" as string]: 1 }}
-        aria-labelledby="clips-heading"
-      >
-        <div className="section-header">
-          <div>
-            <h1 id="clips-heading" className="section-title">
-              Clip Library
-            </h1>
-            <p className="section-subtitle">Saved in {outputDir}</p>
-          </div>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button type="button" className="stl-btn btn-secondary" onClick={onOpenFolder}>
-              <FolderOpen size={16} aria-hidden="true" />
-              <span>Open Folder</span>
-            </button>
-            <button type="button" className="stl-btn btn-secondary" onClick={onRefresh}>
-              <RefreshCw size={16} aria-hidden="true" />
-              <span>Refresh</span>
-            </button>
-          </div>
         </div>
 
-        {clips.length === 0 ? (
-          <div
-            style={{
-              padding: "36px 20px",
-              textAlign: "center",
-              color: "var(--text-secondary)",
-            }}
-          >
-            <Film size={36} style={{ opacity: 0.45, marginBottom: 10 }} aria-hidden="true" />
-            <p style={{ margin: 0, fontWeight: 600 }}>No clips saved yet</p>
-            <p style={{ margin: "6px 0 0", fontSize: 13.5 }}>
-              Arm Instant Replay on the Capture tab and hit your save hotkey to capture your first
-              highlight.
-            </p>
-          </div>
-        ) : (
-          <div className="clips-grid">
-            {clips.map((clip, i) => (
-              <article
-                key={clip.id}
-                className="clip-card stl-stagger"
-                style={{ ["--stl-index" as string]: Math.min(i, 5) }}
+        {selectedClip && (
+          <div className="theater-bar">
+            <div className="theater-meta">
+              <span className="theater-filename" title={selectedClip.fileName}>
+                {selectedClip.fileName}
+              </span>
+              <span className="theater-specs mono">
+                {selectedClip.qualityLabel} · {(selectedClip.format || "MP4").toUpperCase()}
+                {selectedClip.durationHintSecs ? ` · ${selectedClip.durationHintSecs}s` : ""} ·{" "}
+                {formatBytes(selectedClip.sizeBytes)} ·{" "}
+                {new Date(selectedClip.createdAt).toLocaleString()}
+              </span>
+            </div>
+
+            <div className="theater-actions">
+              <button
+                type="button"
+                className="stl-btn btn-secondary"
+                onClick={() => void api.openClipExternal(selectedClip.filePath)}
               >
-                <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                  <span className="recommended-pill">{clip.qualityLabel}</span>
-                  <span style={{ fontSize: 12, color: "var(--text-secondary)", fontVariantNumeric: "tabular-nums" }}>
-                    {formatBytes(clip.sizeBytes)}
-                  </span>
-                </div>
-                <strong
-                  style={{
-                    fontSize: 13.5,
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    whiteSpace: "nowrap",
-                  }}
-                  title={clip.fileName}
-                >
-                  {clip.fileName}
-                </strong>
-                <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                  {new Date(clip.createdAt).toLocaleString()}
-                </span>
-                <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
-                  <button
-                    type="button"
-                    className="stl-btn btn-primary"
-                    style={{ flex: 1 }}
-                    onClick={() => void handleWatchClip(clip)}
-                  >
-                    <Play size={15} aria-hidden="true" />
-                    <span>Watch</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="stl-btn btn-secondary"
-                    aria-label={`Reveal ${clip.fileName} in Explorer`}
-                    onClick={() => void api.revealClipInExplorer(clip.filePath)}
-                  >
-                    <FolderOpen size={15} aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    className="stl-btn btn-destructive"
-                    aria-label={`Delete ${clip.fileName}`}
-                    onClick={() => requestDelete(clip)}
-                  >
-                    <Trash2 size={15} aria-hidden="true" />
-                  </button>
-                </div>
-              </article>
-            ))}
+                <ExternalLink size={14} aria-hidden="true" />
+                <span>Player</span>
+              </button>
+              <button
+                type="button"
+                className="stl-btn btn-secondary"
+                onClick={() => void api.revealClipInExplorer(selectedClip.filePath)}
+              >
+                <FolderOpen size={14} aria-hidden="true" />
+                <span>Reveal</span>
+              </button>
+              <button
+                type="button"
+                className="stl-btn btn-destructive"
+                aria-label={`Delete ${selectedClip.fileName}`}
+                title="Delete clip"
+                onClick={() => requestDelete(selectedClip)}
+              >
+                <Trash2 size={14} aria-hidden="true" />
+              </button>
+            </div>
           </div>
         )}
       </section>
 
-      {/* Destructive confirmation <dialog> — safe Cancel autofocused, Delete spatially separated */}
+      {/* Right: Clip Library Rail */}
+      <aside className="clip-rail" aria-label="Clip library">
+        <div className="clip-rail-header">
+          <div className="format-filter" role="group" aria-label="Filter by format">
+            {(["ALL", "MP4", "MKV", "MOV"] as FormatFilter[]).map((fmt) => (
+              <button
+                key={fmt}
+                type="button"
+                className="filter-pill"
+                aria-pressed={formatFilter === fmt}
+                onClick={() => setFormatFilter(fmt)}
+              >
+                {fmt === "ALL" ? "All" : fmt}
+              </button>
+            ))}
+          </div>
+
+          <div style={{ display: "flex", gap: 2 }}>
+            <button
+              type="button"
+              className="win-btn"
+              aria-label="Open clips folder"
+              title="Open folder"
+              onClick={onOpenFolder}
+            >
+              <FolderOpen size={15} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="win-btn"
+              aria-label="Refresh clips"
+              title="Refresh"
+              onClick={onRefresh}
+            >
+              <RefreshCw size={15} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+
+        <div className="clip-list scroll-pane">
+          {filteredClips.length === 0 ? (
+            <div style={{ padding: 20, textAlign: "center", fontSize: 12.5, color: "var(--text-secondary)" }}>
+              {formatFilter === "ALL" ? "Folder is empty" : `No ${formatFilter} clips`}
+            </div>
+          ) : (
+            filteredClips.map((clip, i) => {
+              const active = selectedClip?.id === clip.id;
+              const thumbSrc = `${api.clipMediaUrl(clip.filePath)}#t=0.1`;
+              return (
+                <button
+                  key={clip.id}
+                  type="button"
+                  className="clip-row stl-stagger"
+                  style={{ ["--stl-index" as string]: Math.min(i, 6) }}
+                  aria-current={active ? "true" : undefined}
+                  onClick={() => void selectClipForPlayback(clip)}
+                >
+                  <div className="clip-thumb-box" aria-hidden="true">
+                    <video
+                      className="clip-thumb-video"
+                      muted
+                      playsInline
+                      preload="metadata"
+                      src={thumbSrc}
+                    />
+                    {clip.durationHintSecs && (
+                      <span className="clip-thumb-dur">{clip.durationHintSecs}s</span>
+                    )}
+                  </div>
+
+                  <div className="clip-row-info">
+                    <span className="clip-row-name" title={clip.fileName}>
+                      {clip.fileName.replace(/^Klopping_/, "")}
+                    </span>
+                    <div className="clip-row-tags">
+                      <span className="tag-chip">{clip.qualityLabel}</span>
+                      <span className="tag-chip">{(clip.format || "MP4").toUpperCase()}</span>
+                      <span className="clip-row-date mono">{formatBytes(clip.sizeBytes)}</span>
+                    </div>
+                    <span className="clip-row-date">
+                      {new Date(clip.createdAt).toLocaleTimeString([], {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}
+                      {" · "}
+                      {new Date(clip.createdAt).toLocaleDateString()}
+                    </span>
+                  </div>
+                </button>
+              );
+            })
+          )}
+        </div>
+      </aside>
+
+      {/* Destructive confirmation <dialog> — Fitts's Law spatial separation */}
       <dialog
         ref={deleteDialogRef}
-        className="apple-dialog"
+        className="studio-dialog"
         aria-labelledby="delete-dialog-title"
         onClose={handleDeleteClose}
       >
         <div className="dialog-inner">
-          <h2 id="delete-dialog-title" className="section-title">
-            Delete this clip permanently?
+          <h2 id="delete-dialog-title" className="dialog-title">
+            Delete clip permanently?
           </h2>
-          <p className="section-subtitle" style={{ margin: 0 }}>
-            {pendingDelete?.fileName} will be removed from disk. This action cannot be undone.
-          </p>
+          <p className="dialog-body mono">{pendingDelete?.fileName}</p>
           <form method="dialog" className="dialog-actions">
             <button type="submit" value="delete" className="stl-btn btn-destructive">
-              Delete Clip
+              Delete
             </button>
             <span className="spacer" />
             <button type="submit" value="cancel" className="stl-btn btn-primary" autoFocus>
-              Keep Clip
+              Cancel
             </button>
           </form>
         </div>

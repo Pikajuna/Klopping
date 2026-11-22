@@ -1,47 +1,72 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Minus, Square, X, Sun, Moon } from "lucide-react";
-import type { PipelineStatus } from "../types/klopping";
+
+export type StudioView = "clips" | "sources" | "audio" | "settings";
 
 interface TitleBarProps {
-  status: PipelineStatus | null;
+  view: StudioView;
+  clipCount: number;
+  activeAudioCount: number;
   theme: "dark" | "light";
+  onChangeView: (view: StudioView) => void;
   onToggleTheme: () => void;
 }
 
-export function TitleBar({ status, theme, onToggleTheme }: TitleBarProps) {
-  const armed = Boolean(status?.running);
-  const buffered = Math.round(status?.buffer.bufferedSecs ?? 0);
-  const target = status?.buffer.targetSecs ?? 30;
-
-  const minimize = () => {
-    void getCurrentWindow().minimize();
-  };
-  const toggleMaximize = () => {
-    void getCurrentWindow().toggleMaximize();
-  };
-  const close = () => {
-    void getCurrentWindow().close();
-  };
+export function TitleBar({
+  view,
+  clipCount,
+  activeAudioCount,
+  theme,
+  onChangeView,
+  onToggleTheme,
+}: TitleBarProps) {
+  const minimize = () => void getCurrentWindow().minimize();
+  const toggleMaximize = () => void getCurrentWindow().toggleMaximize();
+  const close = () => void getCurrentWindow().close();
 
   return (
     <header className="titlebar" data-tauri-drag-region>
       <div className="titlebar-brand" data-tauri-drag-region>
-        <div className="brand-mark" aria-hidden="true">
-          <span className="brand-mark-orb" />
-        </div>
+        <span className="brand-dot" aria-hidden="true" />
         <span className="brand-title">Klopping</span>
       </div>
 
-      <div className="titlebar-status-pill" aria-live="polite">
-        <span className="live-dot" data-armed={armed ? "true" : "false"} aria-hidden="true" />
-        {armed ? (
-          <span>
-            Replay Armed · {buffered}s / {target}s · {Math.round(status?.measuredFps ?? 0)} FPS
-          </span>
-        ) : (
-          <span>Replay Paused</span>
-        )}
-      </div>
+      <nav className="top-nav" aria-label="Primary">
+        <button
+          type="button"
+          className="top-nav-btn"
+          aria-current={view === "clips" ? "page" : undefined}
+          onClick={() => onChangeView("clips")}
+        >
+          <span>Clips</span>
+          <span className="nav-count">{clipCount}</span>
+        </button>
+        <button
+          type="button"
+          className="top-nav-btn"
+          aria-current={view === "sources" ? "page" : undefined}
+          onClick={() => onChangeView("sources")}
+        >
+          <span>Sources</span>
+        </button>
+        <button
+          type="button"
+          className="top-nav-btn"
+          aria-current={view === "audio" ? "page" : undefined}
+          onClick={() => onChangeView("audio")}
+        >
+          <span>Audio</span>
+          {activeAudioCount > 0 && <span className="nav-count">{activeAudioCount}</span>}
+        </button>
+        <button
+          type="button"
+          className="top-nav-btn"
+          aria-current={view === "settings" ? "page" : undefined}
+          onClick={() => onChangeView("settings")}
+        >
+          <span>Settings</span>
+        </button>
+      </nav>
 
       <div className="window-controls">
         <button
@@ -49,17 +74,17 @@ export function TitleBar({ status, theme, onToggleTheme }: TitleBarProps) {
           className="stl-btn theme-toggle-btn"
           onClick={onToggleTheme}
           aria-pressed={theme === "light"}
-          aria-label={theme === "dark" ? "Switch to light mode" : "Switch to black dark mode"}
+          aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
           title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
         >
           {theme === "dark" ? (
             <>
-              <Sun size={15} aria-hidden="true" />
+              <Sun size={14} aria-hidden="true" />
               <span>Light</span>
             </>
           ) : (
             <>
-              <Moon size={15} aria-hidden="true" />
+              <Moon size={14} aria-hidden="true" />
               <span>Dark</span>
             </>
           )}
@@ -69,24 +94,27 @@ export function TitleBar({ status, theme, onToggleTheme }: TitleBarProps) {
           className="win-btn"
           onClick={minimize}
           aria-label="Minimize window"
+          title="Minimize"
         >
-          <Minus size={16} />
+          <Minus size={15} aria-hidden="true" />
         </button>
         <button
           type="button"
           className="win-btn"
           onClick={toggleMaximize}
           aria-label="Maximize or restore window"
+          title="Maximize"
         >
-          <Square size={14} />
+          <Square size={13} aria-hidden="true" />
         </button>
         <button
           type="button"
           className="win-btn win-close"
           onClick={close}
           aria-label="Close window"
+          title="Close"
         >
-          <X size={16} />
+          <X size={15} aria-hidden="true" />
         </button>
       </div>
     </header>

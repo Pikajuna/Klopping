@@ -6,9 +6,8 @@ use klopping_core::clip::{generate_clip_filename, ClipMetadata};
 use klopping_core::config::KloppingConfig;
 use klopping_core::{KloppingError, Result};
 use klopping_encoder::mf_encoder::{AacAudioEncoder, HardwareVideoEncoder};
-use klopping_encoder::mp4_writer::write_replay_mp4;
 use klopping_encoder::replay_buffer::{BufferTelemetry, ReplayBuffer, StreamHeaderInfo};
-use klopping_encoder::HNS_PER_SEC;
+use klopping_encoder::{write_replay_clip, HNS_PER_SEC};
 use klopping_overlay::HudOverlay;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -133,7 +132,7 @@ impl KloppingPipeline {
         });
         let bitrate_bps = bitrate_kbps * 1000;
 
-        let scaler = GpuScalerNv12::new(&d3d, src_w, src_h, out_w, out_h)?;
+        let scaler = GpuScalerNv12::new(&d3d, src_w, src_h, out_w, out_h, config.fps)?;
         let mut video_encoder = HardwareVideoEncoder::new(
             &d3d.device,
             &d3d.context,
@@ -229,6 +228,7 @@ impl KloppingPipeline {
                                     frame.height,
                                     cur_out_w,
                                     cur_out_h,
+                                    fps,
                                 ) {
                                     scaler = new_scaler;
                                 }
@@ -351,17 +351,23 @@ impl KloppingPipeline {
 
         config.ensure_output_dir()?;
         let rounded_secs = snapshot.duration_secs.round().max(1.0) as u32;
-        let filename = generate_clip_filename(&config.quality_preset, config.fps, rounded_secs);
+        let filename = generate_clip_filename(
+            &config.quality_preset,
+            config.fps,
+            rounded_secs,
+            config.container,
+        );
         let full_path = config.output_dir.join(&filename);
 
-        write_replay_mp4(&snapshot, &full_path)?;
+        write_replay_clip(&snapshot, &full_path, config.container)?;
 
         let size_bytes = std::fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0);
         let toast_label = format!(
-            "Clip Saved · {}s ({} {}fps)",
+            "Saved {}s · {} {}fps {}",
             rounded_secs,
             config.quality_preset.short_label(),
-            config.fps
+            config.fps,
+            config.container.label()
         );
         self.overlay.show_clip_saved(toast_label);
 
@@ -372,6 +378,7 @@ impl KloppingPipeline {
             size_bytes,
             created_at: chrono::Utc::now(),
             quality_label: config.quality_preset.short_label().to_string(),
+            format: config.container.label().to_string(),
             duration_hint_secs: Some(rounded_secs),
         })
     }

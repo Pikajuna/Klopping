@@ -14,29 +14,45 @@ use windows::Win32::Media::MediaFoundation::{
     IMFMediaType, IMFSample, IMFTransform, MFAudioFormat_AAC, MFAudioFormat_PCM,
     MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
     MFCreateSample, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
-    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NONE, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
-    MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
-    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-    MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_MT_USER_DATA, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_TRANSFORM_ASYNC,
-    MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFSampleExtension_CleanPoint, MFMediaType_Audio,
-    MFMediaType_Video, MFSTARTUP_FULL, MFT_CATEGORY_AUDIO_ENCODER, MFT_CATEGORY_VIDEO_ENCODER,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+    MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, MFNominalRange_16_235,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NONE,
+    MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_USER_DATA,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+    MF_VERSION, MFSampleExtension_CleanPoint, MFMediaType_Audio, MFMediaType_Video,
+    MFSTARTUP_FULL, MFT_CATEGORY_AUDIO_ENCODER, MFT_CATEGORY_VIDEO_ENCODER,
     MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, METransformHaveOutput, METransformNeedInput,
+    MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, METransformHaveOutput,
+    METransformNeedInput,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 
 const CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE: GUID =
     GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c42423);
+const CODECAPI_AVENC_COMMON_MEAN_BITRATE: GUID =
+    GUID::from_u128(0xf7222374_2144_4815_b550_a37f8e12ee52);
+const CODECAPI_AVENC_COMMON_MAX_BITRATE: GUID =
+    GUID::from_u128(0x9651eae4_39b9_4ebf_85ef_d7f444ec7465);
+const CODECAPI_AVENC_COMMON_QUALITY: GUID =
+    GUID::from_u128(0xfcbf57a3_7ea5_4b0c_9644_69b40c39c391);
+const CODECAPI_AVENC_COMMON_QUALITY_VS_SPEED: GUID =
+    GUID::from_u128(0x98332df8_03cd_476b_89fa_3f9e442dec9f);
 const CODECAPI_AVENC_MPV_GOP_SIZE: GUID = GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
+const CODECAPI_AVENC_MPV_DEFAULT_BPICTURE_COUNT: GUID =
+    GUID::from_u128(0x8d390aac_dc5c_4200_b57f_814d04babab2);
+const CODECAPI_AVENC_H264_CABAC_ENABLE: GUID =
+    GUID::from_u128(0xee6cad62_d305_4248_a50e_e1b255f7caf8);
 const CODECAPI_AV_LOW_LATENCY_MODE: GUID = GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
 
-const E_AVENC_COMMON_RATE_CONTROL_QUALITY_VBR: u32 = 2;
+const E_AVENC_COMMON_RATE_CONTROL_PEAK_CONSTRAINED_VBR: u32 = 1;
 const E_AVENC_H264_PROFILE_HIGH: u32 = 100;
 const E_AVENC_HEVC_PROFILE_MAIN: u32 = 1;
 
@@ -65,6 +81,7 @@ pub struct HardwareVideoEncoder {
     width: u32,
     height: u32,
     fps: u32,
+    bitrate_bps: u32,
     codec: VideoCodec,
     encoder_name: String,
     provides_samples: bool,
@@ -151,10 +168,14 @@ impl HardwareVideoEncoder {
                 VideoCodec::Hevc => E_AVENC_HEVC_PROFILE_MAIN,
             };
             let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile);
+            let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+            let _ = out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = out_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+            let _ = out_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
             mft.SetOutputType(0, &out_type, 0)
                 .map_err(|e| KloppingError::Encoder(format!("MFT SetOutputType failed: {e}")))?;
 
-            // Configure input NV12 type
+            // Configure input NV12 type with explicit BT.709 colorimetry
             let in_type: IMFMediaType = MFCreateMediaType()
                 .map_err(|e| KloppingError::Encoder(format!("MFCreateMediaType in: {e}")))?;
             in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(map_mf)?;
@@ -171,16 +192,36 @@ impl HardwareVideoEncoder {
             in_type
                 .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
                 .map_err(map_mf)?;
+            let _ = in_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+            let _ = in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = in_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+            let _ = in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
             mft.SetInputType(0, &in_type, 0)
                 .map_err(|e| KloppingError::Encoder(format!("MFT SetInputType NV12 failed: {e}")))?;
 
-            // Configure GOP interval = 1 second and low latency via ICodecAPI
+            // Configure high-quality Peak-Constrained VBR so 2K/4K presets hold crisp detail
             if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
                 let gop_v = VARIANT::from(fps.max(15));
                 let _ = codec_api.SetValue(&CODECAPI_AVENC_MPV_GOP_SIZE, &gop_v);
-                let rc_v = VARIANT::from(E_AVENC_COMMON_RATE_CONTROL_QUALITY_VBR);
+                let rc_v = VARIANT::from(E_AVENC_COMMON_RATE_CONTROL_PEAK_CONSTRAINED_VBR);
                 let _ = codec_api.SetValue(&CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE, &rc_v);
-                let low_lat = VARIANT::from(true);
+                let mean_br = VARIANT::from(bitrate_bps);
+                let _ = codec_api.SetValue(&CODECAPI_AVENC_COMMON_MEAN_BITRATE, &mean_br);
+                let max_br = VARIANT::from(
+                    ((bitrate_bps as u64) * 3 / 2).min(u32::MAX as u64) as u32,
+                );
+                let _ = codec_api.SetValue(&CODECAPI_AVENC_COMMON_MAX_BITRATE, &max_br);
+                let quality = VARIANT::from(90u32);
+                let _ = codec_api.SetValue(&CODECAPI_AVENC_COMMON_QUALITY, &quality);
+                let q_vs_s = VARIANT::from(85u32);
+                let _ = codec_api.SetValue(&CODECAPI_AVENC_COMMON_QUALITY_VS_SPEED, &q_vs_s);
+                let b_frames = VARIANT::from(0u32);
+                let _ = codec_api.SetValue(&CODECAPI_AVENC_MPV_DEFAULT_BPICTURE_COUNT, &b_frames);
+                if codec == VideoCodec::H264 {
+                    let cabac = VARIANT::from(true);
+                    let _ = codec_api.SetValue(&CODECAPI_AVENC_H264_CABAC_ENABLE, &cabac);
+                }
+                let low_lat = VARIANT::from(false);
                 let _ = codec_api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &low_lat);
             }
 
@@ -239,6 +280,7 @@ impl HardwareVideoEncoder {
             width,
             height,
             fps,
+            bitrate_bps,
             codec,
             encoder_name,
             provides_samples,
@@ -300,6 +342,28 @@ impl HardwareVideoEncoder {
                 for act_opt in slice {
                     if let Some(act) = act_opt {
                         if let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() } {
+                            let friendly = unsafe {
+                                act.GetStringLength(&MFT_FRIENDLY_NAME_Attribute)
+                                    .ok()
+                                    .and_then(|len| {
+                                        let mut buf = vec![0u16; (len as usize) + 1];
+                                        act.GetString(
+                                            &MFT_FRIENDLY_NAME_Attribute,
+                                            &mut buf,
+                                            None,
+                                        )
+                                        .ok()
+                                        .map(|_| {
+                                            let nul = buf
+                                                .iter()
+                                                .position(|&c| c == 0)
+                                                .unwrap_or(buf.len());
+                                            String::from_utf16_lossy(&buf[..nul])
+                                        })
+                                    })
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| label.to_string())
+                            };
                             let is_async = unsafe {
                                 mft.GetAttributes()
                                     .ok()
@@ -310,7 +374,7 @@ impl HardwareVideoEncoder {
                             unsafe {
                                 CoTaskMemFree(Some(activates_ptr as *const core::ffi::c_void));
                             }
-                            return Ok((mft, label.to_string(), is_async));
+                            return Ok((mft, friendly, is_async));
                         }
                     }
                 }
@@ -518,6 +582,19 @@ impl HardwareVideoEncoder {
                     let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pSample);
                     let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents);
                     if let Ok(new_type) = self.mft.GetOutputAvailableType(0, 0) {
+                        let _ = new_type.SetUINT32(&MF_MT_AVG_BITRATE, self.bitrate_bps);
+                        let _ = new_type
+                            .SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(self.width, self.height));
+                        let _ = new_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(self.fps, 1));
+                        let _ = new_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1));
+                        let _ = new_type
+                            .SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                        let _ = new_type
+                            .SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+                        let _ = new_type
+                            .SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+                        let _ = new_type
+                            .SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
                         let _ = self.mft.SetOutputType(0, &new_type, 0);
                     }
                     self.seq_header = Self::read_seq_header(&self.mft);

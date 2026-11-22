@@ -35,23 +35,23 @@ impl QualityPreset {
         ((w & !1).max(320), (h & !1).max(240))
     }
 
-    /// Recommended bitrate in kbps scaled smoothly by framerate.
+    /// Recommended bitrate in kbps scaled smoothly by framerate for crisp, artifact-free clips.
     pub fn recommended_bitrate_kbps(&self, fps: u32, native_w: u32, native_h: u32) -> u32 {
         let base_60 = match self {
-            QualityPreset::Hd720 => 8_000,
-            QualityPreset::FullHd1080 => 16_000,
-            QualityPreset::Qhd2k => 28_000,
-            QualityPreset::Uhd4k => 48_000,
+            QualityPreset::Hd720 => 10_000,
+            QualityPreset::FullHd1080 => 20_000,
+            QualityPreset::Qhd2k => 36_000,
+            QualityPreset::Uhd4k => 60_000,
             QualityPreset::Native => {
                 let pixels = (native_w as u64) * (native_h as u64);
                 if pixels >= 3840 * 2160 {
-                    48_000
+                    60_000
                 } else if pixels >= 2560 * 1440 {
-                    28_000
+                    36_000
                 } else if pixels >= 1920 * 1080 {
-                    16_000
+                    20_000
                 } else {
-                    10_000
+                    12_000
                 }
             }
             QualityPreset::Custom { bitrate_kbps, .. } => return (*bitrate_kbps).clamp(2_000, 150_000),
@@ -82,6 +82,33 @@ impl QualityPreset {
 pub enum VideoCodec {
     H264,
     Hevc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum VideoContainer {
+    #[default]
+    Mp4,
+    Mkv,
+    Mov,
+}
+
+impl VideoContainer {
+    pub fn extension(&self) -> &'static str {
+        match self {
+            VideoContainer::Mp4 => "mp4",
+            VideoContainer::Mkv => "mkv",
+            VideoContainer::Mov => "mov",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            VideoContainer::Mp4 => "MP4",
+            VideoContainer::Mkv => "MKV",
+            VideoContainer::Mov => "MOV",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +169,8 @@ pub struct KloppingConfig {
     pub quality_preset: QualityPreset,
     pub fps: u32,
     pub codec: VideoCodec,
+    #[serde(default)]
+    pub container: VideoContainer,
     pub custom_bitrate_kbps: Option<u32>,
     pub replay_duration_secs: u32,
     pub output_dir: PathBuf,
@@ -161,6 +190,7 @@ impl Default for KloppingConfig {
             quality_preset: QualityPreset::Qhd2k,
             fps: 60,
             codec: VideoCodec::H264,
+            container: VideoContainer::Mp4,
             custom_bitrate_kbps: None,
             replay_duration_secs: 30,
             output_dir: default_output_dir(),

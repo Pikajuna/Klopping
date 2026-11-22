@@ -8,6 +8,8 @@ export type QualityPreset =
 
 export type VideoCodec = "h264" | "hevc";
 
+export type VideoContainer = "mp4" | "mkv" | "mov";
+
 export type CaptureTarget =
   | { kind: "monitor"; index: number; name: string }
   | { kind: "window"; hwnd: number; title: string; processName: string }
@@ -38,6 +40,7 @@ export interface KloppingConfig {
   qualityPreset: QualityPreset;
   fps: number;
   codec: VideoCodec;
+  container: VideoContainer;
   customBitrateKbps: number | null;
   replayDurationSecs: number;
   outputDir: string;
@@ -102,6 +105,7 @@ export interface ClipMetadata {
   sizeBytes: number;
   createdAt: string;
   qualityLabel: string;
+  format: string;
   durationHintSecs: number | null;
 }
 

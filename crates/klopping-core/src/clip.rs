@@ -1,4 +1,4 @@
-use crate::config::QualityPreset;
+use crate::config::{QualityPreset, VideoContainer};
 use crate::Result;
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
@@ -13,17 +13,24 @@ pub struct ClipMetadata {
     pub size_bytes: u64,
     pub created_at: DateTime<Utc>,
     pub quality_label: String,
+    pub format: String,
     pub duration_hint_secs: Option<u32>,
 }
 
-pub fn generate_clip_filename(preset: &QualityPreset, fps: u32, duration_secs: u32) -> String {
+pub fn generate_clip_filename(
+    preset: &QualityPreset,
+    fps: u32,
+    duration_secs: u32,
+    container: VideoContainer,
+) -> String {
     let now = Local::now();
     format!(
-        "Klopping_{}_{}_{}fps_{}s.mp4",
+        "Klopping_{}_{}_{}fps_{}s.{}",
         now.format("%Y-%m-%d_%H-%M-%S"),
         preset.short_label(),
         fps,
-        duration_secs
+        duration_secs,
+        container.extension()
     )
 }
 
@@ -38,14 +45,16 @@ pub fn scan_clips(dir: &Path) -> Result<Vec<ClipMetadata>> {
         if !path.is_file() {
             continue;
         }
-        let is_mp4 = path
+        let ext = path
             .extension()
             .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("mp4"))
-            .unwrap_or(false);
-        if !is_mp4 {
-            continue;
-        }
+            .map(|e| e.to_ascii_lowercase());
+        let format = match ext.as_deref() {
+            Some("mp4") => "MP4",
+            Some("mkv") => "MKV",
+            Some("mov") => "MOV",
+            _ => continue,
+        };
         let meta = entry.metadata()?;
         let created_at = meta
             .modified()
@@ -65,6 +74,7 @@ pub fn scan_clips(dir: &Path) -> Result<Vec<ClipMetadata>> {
             size_bytes: meta.len(),
             created_at,
             quality_label,
+            format: format.to_string(),
             duration_hint_secs,
         });
     }
@@ -73,7 +83,10 @@ pub fn scan_clips(dir: &Path) -> Result<Vec<ClipMetadata>> {
 }
 
 fn parse_filename_tags(name: &str) -> (String, Option<u32>) {
-    let stem = name.strip_suffix(".mp4").unwrap_or(name);
+    let stem = name
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(name);
     let mut quality = "HD".to_string();
     let mut dur = None;
     for part in stem.split('_') {
@@ -94,9 +107,9 @@ mod tests {
 
     #[test]
     fn filename_generation_and_tag_parsing() {
-        let name = generate_clip_filename(&QualityPreset::Uhd4k, 120, 45);
+        let name = generate_clip_filename(&QualityPreset::Uhd4k, 120, 45, VideoContainer::Mkv);
         assert!(name.starts_with("Klopping_"));
-        assert!(name.ends_with("_4K_120fps_45s.mp4"));
+        assert!(name.ends_with("_4K_120fps_45s.mkv"));
         let (q, d) = parse_filename_tags(&name);
         assert_eq!(q, "4K");
         assert_eq!(d, Some(45));
