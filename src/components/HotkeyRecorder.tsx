@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { RotateCcw } from "lucide-react";
+import { PixelReset } from "./PixelIcons";
 import { api } from "../lib/tauri";
 import {
   extractModifiers,
@@ -261,7 +261,7 @@ export function HotkeyRecorder({ id, describedBy, value, onCommit }: HotkeyRecor
             title={`Reset to ${DEFAULT_HOTKEY}`}
             onClick={() => void handleResetDefault()}
           >
-            <RotateCcw size={13} aria-hidden="true" />
+            <PixelReset size={13} />
             <span>Reset</span>
           </button>
         )

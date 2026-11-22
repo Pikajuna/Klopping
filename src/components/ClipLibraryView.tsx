@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { DitherCanvas } from "./DitherCanvas";
 import {
-  FolderOpen,
-  Trash2,
-  RefreshCw,
-  Film,
-  ExternalLink,
-  AlertCircle,
-  Play,
-} from "lucide-react";
+  PixelAlert,
+  PixelExternal,
+  PixelFolder,
+  PixelPlay,
+  PixelRefresh,
+  PixelTrash,
+} from "./PixelIcons";
 import { api, formatBytes } from "../lib/tauri";
 import type { ClipMetadata } from "../types/klopping";
 
@@ -111,32 +111,45 @@ export function ClipLibraryView({
         <div className="theater-stage">
           {!selectedClip ? (
             <div className="theater-empty">
-              <Film size={28} strokeWidth={1.6} aria-hidden="true" />
-              <p className="theater-empty-title">No clips yet</p>
+              <div className="theater-dither-frame">
+                <DitherCanvas
+                  motif="reel"
+                  width={160}
+                  height={88}
+                  armed={armed}
+                  className="theater-dither-art"
+                />
+                <div className="theater-dither-caption mono">
+                  <span>{armed ? "[DECK :: ARMED]" : "[DECK :: IDLE]"}</span>
+                  <span>1-BIT BAYER</span>
+                </div>
+              </div>
+
+              <p className="theater-empty-title">No clips recorded</p>
               <p className="theater-empty-sub mono">{outputDir}</p>
-              <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
+              <div style={{ display: "flex", gap: 10, marginTop: 4 }}>
                 {!armed && (
                   <button type="button" className="stl-btn btn-primary" onClick={onToggleArm}>
-                    <Play size={14} aria-hidden="true" />
+                    <PixelPlay size={13} />
                     <span>Arm Replay</span>
                   </button>
                 )}
                 <button type="button" className="stl-btn btn-secondary" onClick={onOpenFolder}>
-                  <FolderOpen size={14} aria-hidden="true" />
+                  <PixelFolder size={14} />
                   <span>Open Folder</span>
                 </button>
               </div>
             </div>
           ) : playbackError ? (
             <div className="theater-error" role="alert">
-              <AlertCircle size={24} color="var(--danger)" aria-hidden="true" />
-              <span style={{ fontSize: 13 }}>{playbackError}</span>
+              <PixelAlert size={24} style={{ color: "var(--danger)" }} />
+              <span style={{ fontSize: 12.5 }}>{playbackError}</span>
               <button
                 type="button"
                 className="stl-btn btn-primary"
                 onClick={() => void api.openClipExternal(selectedClip.filePath)}
               >
-                <ExternalLink size={14} aria-hidden="true" />
+                <PixelExternal size={14} />
                 <span>Open in System Player</span>
               </button>
             </div>
@@ -164,7 +177,7 @@ export function ClipLibraryView({
                 {selectedClip.fileName}
               </span>
               <span className="theater-specs mono">
-                {selectedClip.qualityLabel} · {(selectedClip.format || "MP4").toUpperCase()}
+                [{selectedClip.qualityLabel}] · [{(selectedClip.format || "MP4").toUpperCase()}]
                 {selectedClip.durationHintSecs ? ` · ${selectedClip.durationHintSecs}s` : ""} ·{" "}
                 {formatBytes(selectedClip.sizeBytes)} ·{" "}
                 {new Date(selectedClip.createdAt).toLocaleString()}
@@ -177,7 +190,7 @@ export function ClipLibraryView({
                 className="stl-btn btn-secondary"
                 onClick={() => void api.openClipExternal(selectedClip.filePath)}
               >
-                <ExternalLink size={14} aria-hidden="true" />
+                <PixelExternal size={14} />
                 <span>Player</span>
               </button>
               <button
@@ -185,7 +198,7 @@ export function ClipLibraryView({
                 className="stl-btn btn-secondary"
                 onClick={() => void api.revealClipInExplorer(selectedClip.filePath)}
               >
-                <FolderOpen size={14} aria-hidden="true" />
+                <PixelFolder size={14} />
                 <span>Reveal</span>
               </button>
               <button
@@ -195,7 +208,7 @@ export function ClipLibraryView({
                 title="Delete clip"
                 onClick={() => requestDelete(selectedClip)}
               >
-                <Trash2 size={14} aria-hidden="true" />
+                <PixelTrash size={14} />
               </button>
             </div>
           </div>
@@ -214,7 +227,7 @@ export function ClipLibraryView({
                 aria-pressed={formatFilter === fmt}
                 onClick={() => setFormatFilter(fmt)}
               >
-                {fmt === "ALL" ? "All" : fmt}
+                {fmt}
               </button>
             ))}
           </div>
@@ -227,7 +240,7 @@ export function ClipLibraryView({
               title="Open folder"
               onClick={onOpenFolder}
             >
-              <FolderOpen size={15} aria-hidden="true" />
+              <PixelFolder size={14} />
             </button>
             <button
               type="button"
@@ -236,15 +249,15 @@ export function ClipLibraryView({
               title="Refresh"
               onClick={onRefresh}
             >
-              <RefreshCw size={15} aria-hidden="true" />
+              <PixelRefresh size={14} />
             </button>
           </div>
         </div>
 
         <div className="clip-list scroll-pane">
           {filteredClips.length === 0 ? (
-            <div style={{ padding: 20, textAlign: "center", fontSize: 12.5, color: "var(--text-secondary)" }}>
-              {formatFilter === "ALL" ? "Folder is empty" : `No ${formatFilter} clips`}
+            <div className="rail-empty-ascii mono">
+              {formatFilter === "ALL" ? "[ 0 CLIPS IN VAULT ]" : `[ NO ${formatFilter} CLIPS ]`}
             </div>
           ) : (
             filteredClips.map((clip, i) => {

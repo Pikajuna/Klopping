@@ -1,5 +1,5 @@
 :root {
-  /* Native browser UI dark/light support (modern-web-guidance: dark-mode & dark-mode-toggle) */
+  /* Native browser UI dark/light support (modern-web-guidance: dark-mode & color) */
   color-scheme: light dark;
 
   &:has(> head > meta[name="color-scheme"][content="dark"]) {
@@ -17,10 +17,10 @@
   --stl-ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
 
   /* STL-WebDevSkill Snappy Duration Budgets (Law 9: <= 320ms ceiling) */
-  --stl-dur-instant: 90ms;
-  --stl-dur-fast: 140ms;
-  --stl-dur-medium: 200ms;
-  --stl-dur-modal: 260ms;
+  --stl-dur-instant: 85ms;
+  --stl-dur-fast: 130ms;
+  --stl-dur-medium: 190ms;
+  --stl-dur-modal: 250ms;
 
   /* Hit Areas & 4px/8px Spatial Rhythm (Laws 12 & 14) */
   --stl-hit-min: 44px;
@@ -32,83 +32,92 @@
   --stl-space-5: 20px;
   --stl-space-6: 24px;
 
-  /* Tight Pro Studio Concentric Radii (Law 12) */
-  --stl-radius-xs: 6px;
-  --stl-radius-inner: 8px;
-  --stl-radius-outer: 12px;
-  --stl-radius-pill: 999px;
+  /* Crisp 0-2px Pixel Studio Geometry (Law 12) */
+  --stl-radius-xs: 0px;
+  --stl-radius-inner: 2px;
+  --stl-radius-outer: 2px;
+  --stl-radius-pill: 2px;
 
-  /* Pure True-Black Studio Palette (Dark Default) */
-  --bg-canvas-dark: #000000;
-  --bg-chrome-dark: #070707;
-  --surface-1-dark: #0c0c0c;
-  --surface-2-dark: #141414;
-  --surface-hover-dark: #1f1f1f;
-  --surface-3-dark: #262626;
-  --border-subtle-dark: #1d1d1d;
-  --border-strong-dark: #363636;
-  --text-primary-dark: #ffffff;
-  --text-secondary-dark: #8c8c8c;
-  --badge-bg-dark: #1a1a1a;
+  /* Typography: Pixel Display Accents + Crisp Monospace UI */
+  --font-pixel: "Silkscreen", "JetBrains Mono", "Cascadia Mono", ui-monospace, Consolas, monospace;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-family: var(--font-mono);
 
-  /* High-Contrast Monochrome Primary CTA (zero generic SaaS blue) */
-  --accent-dark: #ffffff;
-  --accent-hover-dark: #e4e4e7;
-  --accent-contrast-dark: #000000;
+  /* Clean 1-Bit Studio Palette — Dark Default */
+  --bg-canvas-dark: #060606;
+  --bg-chrome-dark: #0c0c0c;
+  --surface-1-dark: #111111;
+  --surface-2-dark: #191919;
+  --surface-hover-dark: #242424;
+  --surface-3-dark: #2e2e2e;
+  --border-subtle-dark: #2c2c2c;
+  --border-strong-dark: #5c5c5c;
+  --text-primary-dark: #f4f4f4;
+  --text-secondary-dark: #9c9c9c;
+  --badge-bg-dark: #1c1c1c;
+  --pixel-shadow-dark: #000000;
+  --pixel-shadow-hi-dark: #3a3a3a;
 
-  /* Clean Crisp Light Studio Palette */
-  --bg-canvas-light: #ffffff;
-  --bg-chrome-light: #f7f7f8;
+  /* High-Contrast 1-Bit Primary CTA */
+  --accent-dark: #f4f4f4;
+  --accent-hover-dark: #ffffff;
+  --accent-contrast-dark: #060606;
+
+  /* Clean 1-Bit Studio Palette — Crisp Paper Light */
+  --bg-canvas-light: #f4f4ef;
+  --bg-chrome-light: #eaeae3;
   --surface-1-light: #ffffff;
-  --surface-2-light: #f0f0f2;
-  --surface-hover-light: #e4e4e7;
-  --surface-3-light: #d4d4d8;
-  --border-subtle-light: #e4e4e7;
-  --border-strong-light: #9ca3af;
-  --text-primary-light: #000000;
-  --text-secondary-light: #52525b;
-  --badge-bg-light: #e8e8ec;
+  --surface-2-light: #e5e5dd;
+  --surface-hover-light: #dadad0;
+  --surface-3-light: #cbcbc0;
+  --border-subtle-light: #9e9e94;
+  --border-strong-light: #181818;
+  --text-primary-light: #0c0c0c;
+  --text-secondary-light: #4a4a44;
+  --badge-bg-light: #e3e3da;
+  --pixel-shadow-light: #0c0c0c;
+  --pixel-shadow-hi-light: #0c0c0c;
 
-  --accent-light: #000000;
-  --accent-hover-light: #27272a;
-  --accent-contrast-light: #ffffff;
+  --accent-light: #0c0c0c;
+  --accent-hover-light: #242424;
+  --accent-contrast-light: #f4f4ef;
 
-  /* Functional Single-Color Signals (Recording / Destructive / Saved / Boost) */
-  --danger-dark: #dc2626;
-  --danger-hover-dark: #b91c1c;
-  --danger-light: #c81e1e;
-  --danger-hover-light: #991b1b;
+  /* Single Functional Signal Red (REC / Live / Destructive) + Semantic Status */
+  --danger-dark: #ef233c;
+  --danger-hover-dark: #d61a32;
+  --danger-light: #cc182e;
+  --danger-hover-light: #a61123;
   --danger-contrast: #ffffff;
 
   --success-dark: #15803d;
   --success-hover-dark: #166534;
   --success-light: #15803d;
   --success-hover-light: #166534;
-  --success-text-dark: #22c55e;
-  --success-text-light: #15803d;
+  --success-text-dark: #34d399;
+  --success-text-light: #146c34;
 
   --warning-dark: #b45309;
   --warning-hover-dark: #92400e;
   --warning-light: #b45309;
   --warning-hover-light: #92400e;
-  --warning-text-dark: #f59e0b;
-  --warning-text-light: #b45309;
+  --warning-text-dark: #fbbf24;
+  --warning-text-light: #9a4406;
 
   --focus-color-dark: #ffffff;
-  --focus-color-light: #000000;
+  --focus-color-light: #0c0c0c;
 
-  --scrollbar-thumb-dark: #333333;
-  --scrollbar-thumb-light: #b4b4bc;
-  --scrollbar-track-dark: #000000;
-  --scrollbar-track-light: #ffffff;
+  --scrollbar-thumb-dark: #3d3d3d;
+  --scrollbar-thumb-light: #8f8f85;
+  --scrollbar-track-dark: #060606;
+  --scrollbar-track-light: #f4f4ef;
 
-  /* Neutral 3D Solid Drawing Shadows for Elevated Surfaces Only (Law 11 — zero glow) */
-  --stl-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
-  --stl-shadow-2: 0 8px 24px rgba(0, 0, 0, 0.55);
-  --stl-shadow-3: 0 20px 44px rgba(0, 0, 0, 0.78), 0 4px 12px rgba(0, 0, 0, 0.45);
-  --stl-specular: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  /* Procedural CSS 1-Bit Dither Patterns (decorative only; stripped in forced-colors) */
+  --dither-dot-dark: rgba(255, 255, 255, 0.12);
+  --dither-dot-strong-dark: rgba(255, 255, 255, 0.22);
+  --dither-dot-light: rgba(12, 12, 12, 0.11);
+  --dither-dot-strong-light: rgba(12, 12, 12, 0.22);
 
-  /* Resolved Tokens (fallback for engines without light-dark()) */
+  /* Resolved Tokens (Dark Default Fallback) */
   --bg-canvas: var(--bg-canvas-dark);
   --bg-chrome: var(--bg-chrome-dark);
   --surface-1: var(--surface-1-dark);
@@ -134,6 +143,28 @@
   --stl-focus-color: var(--focus-color-dark);
   --scrollbar-thumb: var(--scrollbar-thumb-dark);
   --scrollbar-track: var(--scrollbar-track-dark);
+  --pixel-shadow: var(--pixel-shadow-hi-dark);
+  --dither-dot: var(--dither-dot-dark);
+  --dither-dot-strong: var(--dither-dot-strong-dark);
+
+  /* Hard Offset Pixel Shadows + Top Specular Edge (Law 11: Solid Drawing in 3D) */
+  --stl-shadow-1: 2px 2px 0 var(--pixel-shadow);
+  --stl-shadow-2: 3px 3px 0 var(--pixel-shadow);
+  --stl-shadow-3: 6px 6px 0 var(--pixel-shadow);
+  --stl-specular: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+
+  /* Bayer 2x2 & 4x4 CSS checkerboard/halftone surfaces */
+  --dither-pattern-subtle: radial-gradient(var(--dither-dot) 1px, transparent 1px);
+  --dither-pattern-checker: repeating-conic-gradient(
+      var(--dither-dot) 0% 25%,
+      transparent 0% 50%
+    )
+    50% / 4px 4px;
+  --dither-pattern-bar: repeating-conic-gradient(
+      var(--dither-dot-strong) 0% 25%,
+      transparent 0% 50%
+    )
+    50% / 4px 4px;
 
   @supports (color: light-dark(white, black)) {
     --bg-canvas: light-dark(var(--bg-canvas-light), var(--bg-canvas-dark));
@@ -161,21 +192,24 @@
     --stl-focus-color: light-dark(var(--focus-color-light), var(--focus-color-dark));
     --scrollbar-thumb: light-dark(var(--scrollbar-thumb-light), var(--scrollbar-thumb-dark));
     --scrollbar-track: light-dark(var(--scrollbar-track-light), var(--scrollbar-track-dark));
+    --pixel-shadow: light-dark(var(--pixel-shadow-light), var(--pixel-shadow-hi-dark));
+    --dither-dot: light-dark(var(--dither-dot-light), var(--dither-dot-dark));
+    --dither-dot-strong: light-dark(var(--dither-dot-strong-light), var(--dither-dot-strong-dark));
   }
 
   accent-color: var(--accent);
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
-  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text",
-    "Segoe UI", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --stl-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.4);
-  --stl-shadow-2: 0 8px 24px rgba(0, 0, 0, 0.55);
-  --stl-shadow-3: 0 20px 44px rgba(0, 0, 0, 0.78), 0 4px 12px rgba(0, 0, 0, 0.45);
-  --stl-specular: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --pixel-shadow: var(--pixel-shadow-hi-dark);
+  --dither-dot: var(--dither-dot-dark);
+  --dither-dot-strong: var(--dither-dot-strong-dark);
+  --stl-shadow-1: 2px 2px 0 var(--pixel-shadow);
+  --stl-shadow-2: 3px 3px 0 var(--pixel-shadow);
+  --stl-shadow-3: 6px 6px 0 var(--pixel-shadow);
+  --stl-specular: inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
 
 :root[data-theme="light"] {
@@ -205,10 +239,13 @@
   --stl-focus-color: var(--focus-color-light);
   --scrollbar-thumb: var(--scrollbar-thumb-light);
   --scrollbar-track: var(--scrollbar-track-light);
-  --stl-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.06);
-  --stl-shadow-2: 0 8px 24px rgba(0, 0, 0, 0.09);
-  --stl-shadow-3: 0 20px 44px rgba(0, 0, 0, 0.16), 0 4px 12px rgba(0, 0, 0, 0.08);
-  --stl-specular: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --pixel-shadow: var(--pixel-shadow-light);
+  --dither-dot: var(--dither-dot-light);
+  --dither-dot-strong: var(--dither-dot-strong-light);
+  --stl-shadow-1: 2px 2px 0 var(--pixel-shadow);
+  --stl-shadow-2: 3px 3px 0 var(--pixel-shadow);
+  --stl-shadow-3: 6px 6px 0 var(--pixel-shadow);
+  --stl-specular: inset 0 1px 0 rgba(255, 255, 255, 0.9);
 }
 
 @supports not (scrollbar-color: auto) {
@@ -223,7 +260,7 @@
 
   .scroll-pane::-webkit-scrollbar-thumb {
     background: var(--scrollbar-thumb);
-    border-radius: 999px;
+    border-radius: 0;
   }
 
   .scroll-pane::-webkit-scrollbar-track {
@@ -245,5 +282,8 @@
     --accent: Highlight;
     --accent-contrast: HighlightText;
     --stl-focus-color: Highlight;
+    --dither-pattern-subtle: none;
+    --dither-pattern-checker: none;
+    --dither-pattern-bar: none;
   }
 }

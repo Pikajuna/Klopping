@@ -1,6 +1,6 @@
-/* STL-WebDevSkill 12 Principles of Animation + modern-web-guidance (motion) */
+/* STL-WebDevSkill 12 Principles of Animation — Clean 1-Bit Pixel Studio Edition */
 
-/* Law 1: Squash & Stretch + Law 2: Anticipation Wind-Up */
+/* Law 1: Squash & Stretch + Law 2: Anticipation Wind-Up + Law 11: Solid 3D Pixel Depth */
 .stl-btn {
   position: relative;
   display: inline-flex;
@@ -10,14 +10,16 @@
   min-height: var(--stl-hit-min);
   min-width: var(--stl-hit-min);
   border-radius: var(--stl-radius-xs);
-  border: 1px solid var(--border-subtle);
-  font-family: inherit;
-  font-size: 13px;
-  font-weight: 550;
+  border: 1px solid var(--border-strong);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
   cursor: pointer;
   user-select: none;
   transition:
-    transform var(--stl-dur-fast) var(--stl-ease-out),
+    transform var(--stl-dur-instant) var(--stl-ease-out),
+    box-shadow var(--stl-dur-instant) var(--stl-ease-out),
     background-color var(--stl-dur-fast) var(--stl-ease-out),
     border-color var(--stl-dur-fast) var(--stl-ease-out),
     color var(--stl-dur-fast) var(--stl-ease-out);
@@ -27,18 +29,19 @@
 @media (prefers-reduced-motion: no-preference) {
   @media (hover: hover) {
     .stl-btn:hover:not(:disabled):not([aria-disabled="true"]) {
-      transform: translateY(-1px);
+      transform: translate(-1px, -1px);
     }
   }
 
   .stl-btn:active:not(:disabled):not([aria-disabled="true"]) {
     transition-duration: var(--stl-dur-instant);
     transition-timing-function: var(--stl-ease-spring);
-    transform: scale3d(1.03, 0.96, 1) translateY(1px);
+    transform: translate(2px, 2px) scale3d(1.02, 0.96, 1);
+    box-shadow: 0 0 0 transparent !important;
   }
 }
 
-/* Law 3: Staging the Focus — crisp solid outline, zero glow */
+/* Law 3: Staging the Focus — crisp solid 2px pixel outline */
 :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
   outline: 2px solid var(--stl-focus-color);
   outline-offset: 2px;
@@ -71,7 +74,7 @@
 @keyframes stl-toast-arc-in {
   0% {
     opacity: 0;
-    transform: translate3d(20px, 18px, 0) scale(0.95);
+    transform: translate3d(20px, 16px, 0) scale(0.95);
   }
   60% {
     opacity: 1;
@@ -89,12 +92,12 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .stl-toast {
-    animation: stl-toast-arc-in 240ms var(--stl-ease-out) both;
+    animation: stl-toast-arc-in 220ms var(--stl-ease-out) both;
   }
 
   @supports (offset-path: path("M 0,0 Q 10,-10 0,0")) {
     .stl-toast-badge {
-      offset-path: path("M 14,12 Q -3,3 0,0");
+      offset-path: path("M 12,10 Q -2,2 0,0");
       offset-rotate: 0deg;
       offset-distance: 100%;
     }
@@ -145,19 +148,19 @@
   }
 
   [data-state="saved"] {
-    animation: stl-success-pop 220ms var(--stl-ease-spring);
+    animation: stl-success-pop 210ms var(--stl-ease-spring);
   }
 }
 
-/* Live armed recording dot pulse — crisp opacity/scale pulse, zero glow */
+/* Live armed recording pixel square blink */
 @keyframes klop-live-pulse {
   0%, 100% {
     opacity: 1;
     transform: scale(1);
   }
   50% {
-    opacity: 0.4;
-    transform: scale(0.84);
+    opacity: 0.35;
+    transform: scale(0.85);
   }
 }
 
@@ -167,19 +170,19 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .live-dot[data-armed="true"] {
-    animation: klop-live-pulse 1.5s var(--stl-ease-in-out) infinite;
+    animation: klop-live-pulse 1.2s steps(2, end) infinite;
   }
 }
 
-/* Native <dialog> top-layer animation & scroll-chaining guard */
+/* Native <dialog> top-layer animation & dithered scrim */
 dialog.studio-dialog {
   padding: 0;
-  border: 1px solid var(--border-strong);
+  border: 2px solid var(--border-strong);
   border-radius: var(--stl-radius-outer);
   background: var(--surface-1);
   color: var(--text-primary);
   box-shadow: var(--stl-shadow-3), var(--stl-specular);
-  max-width: min(420px, 92vw);
+  max-width: min(440px, 92vw);
   width: 100%;
   opacity: 0;
   transform: translateY(8px) scale(0.97);
@@ -209,8 +212,13 @@ dialog.studio-dialog:modal {
 }
 
 dialog.studio-dialog::backdrop {
-  background: rgba(0, 0, 0, 0.74);
-  backdrop-filter: blur(6px);
+  background-color: rgba(0, 0, 0, 0.72);
+  background-image: repeating-conic-gradient(
+    rgba(0, 0, 0, 0.45) 0% 25%,
+    transparent 0% 50%
+  );
+  background-size: 4px 4px;
+  backdrop-filter: blur(2px);
   overflow: hidden;
   overscroll-behavior: contain;
 }

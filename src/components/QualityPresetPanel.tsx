@@ -1,4 +1,5 @@
-import { FolderOpen } from "lucide-react";
+import { DitherCanvas } from "./DitherCanvas";
+import { PixelFolder } from "./PixelIcons";
 import { HotkeyRecorder } from "./HotkeyRecorder";
 import type {
   KloppingConfig,
@@ -15,10 +16,10 @@ interface QualityPresetPanelProps {
 }
 
 const PRESETS: Array<{ preset: QualityPreset; label: string; dims: string; baseMbps: number }> = [
-  { preset: { type: "hd720" }, label: "720p", dims: "1280×720", baseMbps: 10 },
-  { preset: { type: "fullHd1080" }, label: "1080p", dims: "1920×1080", baseMbps: 20 },
-  { preset: { type: "qhd2k" }, label: "2K", dims: "2560×1440", baseMbps: 36 },
-  { preset: { type: "uhd4k" }, label: "4K", dims: "3840×2160", baseMbps: 60 },
+  { preset: { type: "hd720" }, label: "720p", dims: "1280x720", baseMbps: 10 },
+  { preset: { type: "fullHd1080" }, label: "1080p", dims: "1920x1080", baseMbps: 20 },
+  { preset: { type: "qhd2k" }, label: "2K", dims: "2560x1440", baseMbps: 36 },
+  { preset: { type: "uhd4k" }, label: "4K", dims: "3840x2160", baseMbps: 60 },
   { preset: { type: "native" }, label: "Native", dims: "Source", baseMbps: 36 },
 ];
 
@@ -51,15 +52,31 @@ export function QualityPresetPanel({
   const activePreset = PRESETS.find((p) => p.preset.type === config.qualityPreset.type);
   const autoMbps = calcAutoMbps(config.qualityPreset.type, config.fps);
   const currentContainer: VideoContainer = config.container ?? "mp4";
+  const mbpsDisplay = config.customBitrateKbps
+    ? `${Math.round(config.customBitrateKbps / 1000)} MBPS`
+    : `${autoMbps} MBPS AUTO`;
 
   return (
     <div className="scroll-pane">
       <div className="prefs-container">
+        <div className="studio-banner">
+          <DitherCanvas motif="emblem" width={144} height={64} className="studio-banner-art" />
+          <div className="studio-banner-body">
+            <h1 id="video-settings-heading" className="studio-banner-title">
+              Encoder &amp; Storage
+            </h1>
+            <p className="studio-banner-meta mono">
+              [SPEC] {(activePreset?.label ?? "CUSTOM").toUpperCase()} · {config.fps}FPS ·{" "}
+              {config.codec === "hevc" ? "HEVC" : "H.264"}/{currentContainer.toUpperCase()} ·{" "}
+              {mbpsDisplay}
+            </p>
+          </div>
+          <span className="tag-chip">{config.replayDurationSecs}S BUF</span>
+        </div>
+
         <section className="prefs-section" aria-labelledby="video-settings-heading">
           <div className="prefs-section-head">
-            <h1 id="video-settings-heading" className="prefs-section-title">
-              Video
-            </h1>
+            <h2 className="prefs-section-title">Video</h2>
           </div>
 
           <div className="prefs-list">
@@ -238,7 +255,7 @@ export function QualityPresetPanel({
                   onChange={(e) => onUpdateConfig({ ...config, outputDir: e.target.value })}
                 />
                 <button type="button" className="stl-btn btn-secondary" onClick={onPickFolder}>
-                  <FolderOpen size={14} aria-hidden="true" />
+                  <PixelFolder size={14} />
                   <span>Browse</span>
                 </button>
                 <button type="button" className="stl-btn btn-secondary" onClick={onOpenFolder}>

@@ -1,4 +1,5 @@
-import { Clapperboard, Play, Square } from "lucide-react";
+import { buildAsciiMeter } from "./DitherCanvas";
+import { PixelClapper, PixelPlay, PixelStop } from "./PixelIcons";
 import { formatBytes } from "../lib/tauri";
 import type { KloppingConfig, PipelineStatus } from "../types/klopping";
 
@@ -18,27 +19,27 @@ function targetLabel(config: KloppingConfig): string {
     case "window":
       return config.captureTarget.processName;
     case "gameHook":
-      return `${config.captureTarget.exeName} (Hook)`;
+      return `${config.captureTarget.exeName} [HOOK]`;
   }
 }
 
 function presetDimensions(config: KloppingConfig, status: PipelineStatus | null): string {
   if (status?.running) {
-    return `${status.outputWidth}×${status.outputHeight}`;
+    return `${status.outputWidth}x${status.outputHeight}`;
   }
   switch (config.qualityPreset.type) {
     case "hd720":
-      return "1280×720";
+      return "1280x720";
     case "fullHd1080":
-      return "1920×1080";
+      return "1920x1080";
     case "qhd2k":
-      return "2560×1440";
+      return "2560x1440";
     case "uhd4k":
-      return "3840×2160";
+      return "3840x2160";
     case "native":
-      return "Native";
+      return "NATIVE";
     case "custom":
-      return `${config.qualityPreset.width}×${config.qualityPreset.height}`;
+      return `${config.qualityPreset.width}x${config.qualityPreset.height}`;
   }
 }
 
@@ -53,7 +54,9 @@ export function ReplayDock({
   const armed = Boolean(status?.running);
   const bufferedSecs = Math.round(status?.buffer.bufferedSecs ?? 0);
   const targetSecs = status?.buffer.targetSecs ?? config.replayDurationSecs;
-  const fillPct = armed ? Math.min(100, Math.round((bufferedSecs / Math.max(1, targetSecs)) * 100)) : 0;
+  const fillFraction = armed ? Math.min(1, bufferedSecs / Math.max(1, targetSecs)) : 0;
+  const fillPct = Math.round(fillFraction * 100);
+  const asciiBuffer = buildAsciiMeter(fillFraction, 12);
   const containerLabel = (config.container ?? "mp4").toUpperCase();
   const codecLabel = config.codec === "hevc" ? "HEVC" : "H.264";
   const canSave = armed && saveState !== "saving";
@@ -66,12 +69,15 @@ export function ReplayDock({
       {...({ focusgroup: "toolbar wrap" } as Record<string, string>)}
     >
       <div className="dock-status" aria-live="polite">
-        <span className="live-dot" data-armed={armed ? "true" : "false"} aria-hidden="true" />
+        <span className="live-badge" data-armed={armed ? "true" : "false"}>
+          <span className="live-dot" data-armed={armed ? "true" : "false"} aria-hidden="true" />
+          <span>{armed ? "REC" : "STBY"}</span>
+        </span>
         <div className="dock-status-text">
           <span className="dock-status-primary">
             {armed
-              ? `Live · ${targetLabel(config)} · ${Math.round(status?.measuredFps ?? config.fps)} FPS`
-              : `Standby · ${targetLabel(config)}`}
+              ? `${targetLabel(config)} · ${Math.round(status?.measuredFps ?? config.fps)} FPS`
+              : targetLabel(config)}
           </span>
           <span className="dock-status-specs mono">
             {presetDimensions(config, status)} · {config.fps}fps · {codecLabel}/{containerLabel}
@@ -82,9 +88,9 @@ export function ReplayDock({
 
       <div className="dock-buffer">
         <div className="dock-buffer-head mono">
-          <span>Buffer</span>
+          <span>BUF [{asciiBuffer}]</span>
           <span>
-            {armed ? `${bufferedSecs}s / ${targetSecs}s` : `0s / ${targetSecs}s`}
+            {armed ? `${bufferedSecs}s/${targetSecs}s` : `0s/${targetSecs}s`}
           </span>
         </div>
         <div
@@ -109,7 +115,7 @@ export function ReplayDock({
             if (!armBusy) onToggleArm();
           }}
         >
-          {armed ? <Square size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
+          {armed ? <PixelStop size={13} /> : <PixelPlay size={13} />}
           <span>{armBusy ? (armed ? "Stopping" : "Arming") : armed ? "Stop" : "Arm Replay"}</span>
         </button>
 
@@ -125,18 +131,18 @@ export function ReplayDock({
           }}
         >
           {saveState === "saved" ? (
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path
                 className="stl-check-path"
                 d="M5 13l4 4L19 7"
                 stroke="currentColor"
-                strokeWidth="2.6"
-                strokeLinecap="round"
-                strokeLinejoin="round"
+                strokeWidth="3"
+                strokeLinecap="square"
+                strokeLinejoin="miter"
               />
             </svg>
           ) : (
-            <Clapperboard size={15} className="stl-icon-nudge" aria-hidden="true" />
+            <PixelClapper size={15} className="stl-icon-nudge" />
           )}
           <span>
             {saveState === "saving"

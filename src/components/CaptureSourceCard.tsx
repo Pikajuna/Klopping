@@ -1,5 +1,12 @@
 import { useRef } from "react";
-import { Monitor, AppWindow, RefreshCw, Check, Zap } from "lucide-react";
+import { DitherCanvas } from "./DitherCanvas";
+import {
+  PixelCheck,
+  PixelMonitor,
+  PixelRefresh,
+  PixelWindow,
+  PixelZap,
+} from "./PixelIcons";
 import type { CaptureSourcesPayload, CaptureTarget, KloppingConfig } from "../types/klopping";
 
 interface CaptureSourceCardProps {
@@ -43,23 +50,41 @@ export function CaptureSourceCard({
     }
   };
 
+  const activeTargetSummary =
+    config.captureTarget.kind === "monitor"
+      ? `DISPLAY ${config.captureTarget.index + 1} · DXGI DESKTOP`
+      : config.captureTarget.kind === "window"
+        ? `WINDOW · ${config.captureTarget.processName}`
+        : `GAME HOOK · ${config.captureTarget.exeName}`;
+
   return (
     <div className="scroll-pane">
       <div className="prefs-container">
+        <div className="studio-banner">
+          <DitherCanvas motif="crt" width={144} height={64} className="studio-banner-art" />
+          <div className="studio-banner-body">
+            <h1 id="displays-heading" className="studio-banner-title">
+              Capture Sources
+            </h1>
+            <p className="studio-banner-meta mono">
+              [TARGET] {activeTargetSummary} · {sources.monitors.length} DISPLAY ·{" "}
+              {sources.windows.length} WIN
+            </p>
+          </div>
+          <button
+            type="button"
+            className="stl-btn btn-secondary"
+            onClick={onRefresh}
+            disabled={refreshing}
+          >
+            <PixelRefresh size={14} />
+            <span>{refreshing ? "Scanning…" : "Refresh"}</span>
+          </button>
+        </div>
+
         <section className="prefs-section" aria-labelledby="displays-heading">
           <div className="prefs-section-head">
-            <h1 id="displays-heading" className="prefs-section-title">
-              Displays
-            </h1>
-            <button
-              type="button"
-              className="stl-btn btn-secondary"
-              onClick={onRefresh}
-              disabled={refreshing}
-            >
-              <RefreshCw size={14} aria-hidden="true" />
-              <span>Refresh</span>
-            </button>
+            <h2 className="prefs-section-title">Displays [{sources.monitors.length}]</h2>
           </div>
 
           <div className="source-grid">
@@ -80,17 +105,17 @@ export function CaptureSourceCard({
                     })
                   }
                 >
-                  <Monitor size={16} aria-hidden="true" />
+                  <PixelMonitor size={16} />
                   <div className="source-item-body">
                     <span className="source-item-title">
                       Display {m.index + 1}
-                      {m.isPrimary ? " (Primary)" : ""}
+                      {m.isPrimary ? " [PRI]" : ""}
                     </span>
                     <span className="source-item-sub mono">
-                      {m.width}×{m.height} · DXGI
+                      {m.width}x{m.height} · DXGI
                     </span>
                   </div>
-                  {active && <Check size={15} aria-hidden="true" />}
+                  {active && <PixelCheck size={14} />}
                 </button>
               );
             })}
@@ -100,39 +125,43 @@ export function CaptureSourceCard({
         <section className="prefs-section" aria-labelledby="windows-heading">
           <div className="prefs-section-head">
             <h2 id="windows-heading" className="prefs-section-title">
-              Windows
+              Windows [{Math.min(sources.windows.length, 8)}]
             </h2>
           </div>
 
-          <div className="source-grid">
-            {sources.windows.slice(0, 8).map((w) => {
-              const active =
-                config.captureTarget.kind === "window" && config.captureTarget.hwnd === w.hwnd;
-              return (
-                <button
-                  key={w.hwnd}
-                  type="button"
-                  className="stl-btn source-item"
-                  aria-pressed={active}
-                  onClick={() =>
-                    onSelectTarget({
-                      kind: "window",
-                      hwnd: w.hwnd,
-                      title: w.title,
-                      processName: w.processName,
-                    })
-                  }
-                >
-                  <AppWindow size={16} aria-hidden="true" />
-                  <div className="source-item-body">
-                    <span className="source-item-title">{w.processName}</span>
-                    <span className="source-item-sub">{w.title}</span>
-                  </div>
-                  {active && <Check size={15} aria-hidden="true" />}
-                </button>
-              );
-            })}
-          </div>
+          {sources.windows.length === 0 ? (
+            <div className="rail-empty-ascii mono">[ NO CAPTURABLE WINDOWS FOUND ]</div>
+          ) : (
+            <div className="source-grid">
+              {sources.windows.slice(0, 8).map((w) => {
+                const active =
+                  config.captureTarget.kind === "window" && config.captureTarget.hwnd === w.hwnd;
+                return (
+                  <button
+                    key={w.hwnd}
+                    type="button"
+                    className="stl-btn source-item"
+                    aria-pressed={active}
+                    onClick={() =>
+                      onSelectTarget({
+                        kind: "window",
+                        hwnd: w.hwnd,
+                        title: w.title,
+                        processName: w.processName,
+                      })
+                    }
+                  >
+                    <PixelWindow size={16} />
+                    <div className="source-item-body">
+                      <span className="source-item-title">{w.processName}</span>
+                      <span className="source-item-sub">{w.title}</span>
+                    </div>
+                    {active && <PixelCheck size={14} />}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </section>
 
         <section className="prefs-section" aria-labelledby="capture-options-heading">
@@ -154,7 +183,7 @@ export function CaptureSourceCard({
                 aria-pressed={config.overlayEnabled}
                 onClick={() => onToggleOverlay(!config.overlayEnabled)}
               >
-                {config.overlayEnabled ? "On" : "Off"}
+                {config.overlayEnabled ? "[ON]" : "[OFF]"}
               </button>
             </div>
 
@@ -169,7 +198,7 @@ export function CaptureSourceCard({
                 aria-pressed={config.hookModeEnabled}
                 onClick={openHookConfirm}
               >
-                {config.hookModeEnabled ? "Enabled" : "Off"}
+                {config.hookModeEnabled ? "[ENABLED]" : "[OFF]"}
               </button>
             </div>
           </div>
@@ -183,7 +212,7 @@ export function CaptureSourceCard({
                   className="stl-btn btn-secondary"
                   onClick={() => onAttachHook(w.pid, w.processName)}
                 >
-                  <Zap size={14} aria-hidden="true" />
+                  <PixelZap size={14} />
                   <span>
                     Hook {w.processName} ({w.pid})
                   </span>

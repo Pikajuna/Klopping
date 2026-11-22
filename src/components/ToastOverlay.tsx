@@ -1,4 +1,4 @@
-import { CheckCircle2, AlertCircle, Info } from "lucide-react";
+import { PixelAlert, PixelCheckCircle, PixelInfo } from "./PixelIcons";
 import type { ToastMessage } from "../types/klopping";
 
 interface ToastOverlayProps {
@@ -12,12 +12,25 @@ export function ToastOverlay({ toasts }: ToastOverlayProps) {
         <div key={t.id} className="toast-item stl-toast">
           <span className="stl-toast-badge" aria-hidden="true">
             {t.tone === "success" ? (
-              <CheckCircle2 size={16} color="var(--success-text)" />
+              <PixelCheckCircle size={15} style={{ color: "var(--success-text)" }} />
             ) : t.tone === "error" ? (
-              <AlertCircle size={16} color="var(--danger)" />
+              <PixelAlert size={15} style={{ color: "var(--danger)" }} />
             ) : (
-              <Info size={16} color="var(--text-primary)" />
+              <PixelInfo size={15} style={{ color: "var(--text-primary)" }} />
             )}
+          </span>
+          <span
+            className="toast-tag"
+            style={{
+              color:
+                t.tone === "success"
+                  ? "var(--success-text)"
+                  : t.tone === "error"
+                    ? "var(--danger)"
+                    : "var(--text-secondary)",
+            }}
+          >
+            {t.tone === "success" ? "[OK]" : t.tone === "error" ? "[ERR]" : "[SYS]"}
           </span>
           <span>{t.text}</span>
         </div>

@@ -1,5 +1,12 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Minus, Square, X, Sun, Moon } from "lucide-react";
+import {
+  PixelClose,
+  PixelLogo,
+  PixelMinus,
+  PixelMoon,
+  PixelSquare,
+  PixelSun,
+} from "./PixelIcons";
 
 export type StudioView = "clips" | "sources" | "audio" | "settings";
 
@@ -28,14 +35,7 @@ export function TitleBar({
     <header className="titlebar" data-tauri-drag-region>
       <div className="titlebar-brand" data-tauri-drag-region>
         <span className="brand-logo" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 100 100" fill="none" aria-hidden="true">
-            <rect width="100" height="100" fill="#000000" />
-            <g stroke="#FFFFFF" strokeWidth="3.2" strokeLinejoin="miter" strokeLinecap="square">
-              <polygon points="50,26 74,50 50,74 26,50" />
-              <rect x="33.03" y="33.03" width="33.94" height="33.94" />
-              <polygon points="50,42 58,50 50,58 42,50" />
-            </g>
-          </svg>
+          <PixelLogo size={18} />
         </span>
         <span className="brand-title">Klopping</span>
       </div>
@@ -48,7 +48,7 @@ export function TitleBar({
           onClick={() => onChangeView("clips")}
         >
           <span>Clips</span>
-          <span className="nav-count">{clipCount}</span>
+          <span className="nav-count">[{clipCount}]</span>
         </button>
         <button
           type="button"
@@ -65,7 +65,7 @@ export function TitleBar({
           onClick={() => onChangeView("audio")}
         >
           <span>Audio</span>
-          {activeAudioCount > 0 && <span className="nav-count">{activeAudioCount}</span>}
+          {activeAudioCount > 0 && <span className="nav-count">[{activeAudioCount}]</span>}
         </button>
         <button
           type="button"
@@ -88,12 +88,12 @@ export function TitleBar({
         >
           {theme === "dark" ? (
             <>
-              <Sun size={14} aria-hidden="true" />
+              <PixelSun size={14} />
               <span>Light</span>
             </>
           ) : (
             <>
-              <Moon size={14} aria-hidden="true" />
+              <PixelMoon size={14} />
               <span>Dark</span>
             </>
           )}
@@ -105,7 +105,7 @@ export function TitleBar({
           aria-label="Minimize window"
           title="Minimize"
         >
-          <Minus size={15} aria-hidden="true" />
+          <PixelMinus size={14} />
         </button>
         <button
           type="button"
@@ -114,7 +114,7 @@ export function TitleBar({
           aria-label="Maximize or restore window"
           title="Maximize"
         >
-          <Square size={13} aria-hidden="true" />
+          <PixelSquare size={13} />
         </button>
         <button
           type="button"
@@ -123,7 +123,7 @@ export function TitleBar({
           aria-label="Close window"
           title="Close"
         >
-          <X size={15} aria-hidden="true" />
+          <PixelClose size={14} />
         </button>
       </div>
     </header>
