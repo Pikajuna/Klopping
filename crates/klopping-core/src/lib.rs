@@ -1,6 +1,5 @@
 pub mod clip;
 pub mod config;
-pub mod ipc;
 
 use thiserror::Error;
 

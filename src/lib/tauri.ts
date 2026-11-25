@@ -11,6 +11,9 @@ import type {
 
 export const api = {
   getConfig: () => invoke<KloppingConfig>("get_config"),
+  takeStartupWarning: () => invoke<string | null>("take_startup_warning"),
+  estimateBufferMemory: (config: KloppingConfig) =>
+    invoke<number>("estimate_buffer_memory", { config }),
   updateConfig: (newConfig: KloppingConfig) =>
     invoke<KloppingConfig>("update_config", { newConfig }),
   setHotkeyCaptureMode: (capturing: boolean) =>
@@ -35,7 +38,8 @@ export const api = {
   openClipExternal: (filePath: string) => invoke<void>("open_clip_external", { filePath }),
   prepareClipForPlayback: (filePath: string) =>
     invoke<boolean>("prepare_clip_for_playback", { filePath }),
-  attachGameHook: (pid: number) => invoke<string>("attach_game_hook", { pid }),
+  trimClip: (filePath: string, startSecs: number, endSecs: number) =>
+    invoke<ClipMetadata>("trim_clip", { filePath, startSecs, endSecs }),
 
   async pickOutputDirectory(defaultPath?: string): Promise<string | null> {
     const selected = await open({

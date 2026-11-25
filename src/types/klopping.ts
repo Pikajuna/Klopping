@@ -13,8 +13,7 @@ export type VideoContainer = "mp4" | "mkv" | "mov";
 export type CaptureTarget =
   | { kind: "autoFullscreen"; pauseOnAltTab: boolean }
   | { kind: "monitor"; index: number; name: string }
-  | { kind: "window"; hwnd: number; title: string; processName: string }
-  | { kind: "gameHook"; pid: number; exeName: string };
+  | { kind: "window"; hwnd: number; title: string; processName: string };
 
 export type AudioSourceKind = "deviceRender" | "deviceCapture" | "processLoopback";
 
@@ -37,6 +36,7 @@ export interface DiscoveredAudioSource {
 }
 
 export interface KloppingConfig {
+  configVersion: number;
   captureTarget: CaptureTarget;
   qualityPreset: QualityPreset;
   fps: number;
@@ -47,8 +47,16 @@ export interface KloppingConfig {
   outputDir: string;
   clipHotkey: string;
   overlayEnabled: boolean;
-  hookModeEnabled: boolean;
   audioSources: AudioSourceConfig[];
+  /** Empty the replay buffer after each save so clips never repeat footage. */
+  clearBufferAfterSave: boolean;
+  /** Arm Instant Replay automatically when Klopping starts. */
+  autoStartBuffer: boolean;
+  /** Start Klopping (in the tray) when signing in to Windows. */
+  launchOnStartup: boolean;
+  playSaveSound: boolean;
+  /** Delete oldest Klopping clips past this folder size in GB; 0 = off. */
+  maxStorageGb: number;
 }
 
 export interface MonitorInfo {
@@ -83,6 +91,8 @@ export interface BufferTelemetry {
   bufferedSecs: number;
   targetSecs: number;
   memoryBytes: number;
+  /** Estimated RAM once the buffer is full. */
+  estimatedFullBytes: number;
   videoPackets: number;
   audioPackets: number;
 }
@@ -97,6 +107,7 @@ export interface PipelineStatus {
   measuredFps: number;
   buffer: BufferTelemetry;
   lastError: string | null;
+  activeApp: string | null;
 }
 
 export interface ClipMetadata {
@@ -108,6 +119,7 @@ export interface ClipMetadata {
   qualityLabel: string;
   format: string;
   durationHintSecs: number | null;
+  gameName: string | null;
 }
 
 export interface ToastMessage {

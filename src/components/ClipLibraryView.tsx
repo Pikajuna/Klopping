@@ -9,7 +9,7 @@ import {
   PixelRefresh,
   PixelTrash,
 } from "./PixelIcons";
-import { api, formatBytes } from "../lib/tauri";
+import { api, formatBytes, formatDurationCompact } from "../lib/tauri";
 import type { ClipMetadata } from "../types/klopping";
 
 interface ClipLibraryViewProps {
@@ -20,9 +20,57 @@ interface ClipLibraryViewProps {
   onRefresh: () => void;
   onDelete: (clip: ClipMetadata) => void;
   onOpenFolder: () => void;
+  /** Lossless trim into a new file; resolves true on success. */
+  onTrim: (clip: ClipMetadata, startSecs: number, endSecs: number) => Promise<boolean>;
 }
 
 type FormatFilter = "ALL" | "MP4" | "MKV" | "MOV";
+
+/** Clip thumbnail that only starts loading video metadata once it scrolls into view. */
+function ClipThumb({ clip }: { clip: ClipMetadata }) {
+  const boxRef = useRef<HTMLDivElement>(null);
+  const [visible, setVisible] = useState(false);
+
+  useEffect(() => {
+    const el = boxRef.current;
+    if (!el || visible) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisible(true);
+          io.disconnect();
+        }
+      },
+      { rootMargin: "200px" },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [visible]);
+
+  return (
+    <div ref={boxRef} className="clip-thumb-box" aria-hidden="true">
+      {visible && (
+        <video
+          className="clip-thumb-video"
+          muted
+          playsInline
+          preload="metadata"
+          src={`${api.clipMediaUrl(clip.filePath)}#t=0.1`}
+        />
+      )}
+      {clip.durationHintSecs ? (
+        <span className="clip-thumb-dur">{formatDurationCompact(clip.durationHintSecs)}</span>
+      ) : null}
+    </div>
+  );
+}
+
+function formatTimecode(secs: number): string {
+  const safe = Math.max(0, secs);
+  const m = Math.floor(safe / 60);
+  const s = safe - m * 60;
+  return `${m}:${s.toFixed(1).padStart(4, "0")}`;
+}
 
 export function ClipLibraryView({
   clips,
@@ -32,6 +80,7 @@ export function ClipLibraryView({
   onRefresh,
   onDelete,
   onOpenFolder,
+  onTrim,
 }: ClipLibraryViewProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [formatFilter, setFormatFilter] = useState<FormatFilter>("ALL");
@@ -39,6 +88,11 @@ export function ClipLibraryView({
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<ClipMetadata | null>(null);
   const [contextClip, setContextClip] = useState<ClipMetadata | null>(null);
+  const [trimOpen, setTrimOpen] = useState(false);
+  const [trimStart, setTrimStart] = useState(0);
+  const [trimEnd, setTrimEnd] = useState(0);
+  const [trimBusy, setTrimBusy] = useState(false);
+  const videoRef = useRef<HTMLVideoElement>(null);
 
   const deleteDialogRef = useRef<HTMLDialogElement>(null);
   const clipMenuAnchorRef = useRef<HTMLSpanElement>(null);
@@ -61,7 +115,30 @@ export function ClipLibraryView({
     return filteredClips[0] ?? null;
   }, [clips, filteredClips, selectedId]);
 
+  const playheadSecs = () => videoRef.current?.currentTime ?? 0;
+  const clipLengthSecs = (clip: ClipMetadata) => {
+    const d = videoRef.current?.duration;
+    return d && Number.isFinite(d) ? d : clip.durationHintSecs ?? 0;
+  };
+
+  const openTrim = (clip: ClipMetadata) => {
+    setTrimStart(0);
+    setTrimEnd(Math.round(clipLengthSecs(clip) * 10) / 10);
+    setTrimOpen(true);
+  };
+
+  const trimValid = trimEnd - trimStart >= 0.5 && trimStart >= 0;
+
+  const submitTrim = async (clip: ClipMetadata) => {
+    if (!trimValid || trimBusy) return;
+    setTrimBusy(true);
+    const ok = await onTrim(clip, trimStart, trimEnd);
+    setTrimBusy(false);
+    if (ok) setTrimOpen(false);
+  };
+
   const selectClipForPlayback = async (clip: ClipMetadata) => {
+    setTrimOpen(false);
     setSelectedId(clip.id);
     setPlaybackError(null);
     try {
@@ -376,6 +453,7 @@ export function ClipLibraryView({
             </div>
           ) : (
             <video
+              ref={videoRef}
               key={`${selectedClip.filePath}-${playbackVersion}`}
               className="theater-video"
               controls
@@ -398,14 +476,27 @@ export function ClipLibraryView({
                 {selectedClip.fileName}
               </span>
               <span className="theater-specs mono">
+                {selectedClip.gameName ? `[${selectedClip.gameName}] · ` : ""}
                 [{selectedClip.qualityLabel}] · [{(selectedClip.format || "MP4").toUpperCase()}]
-                {selectedClip.durationHintSecs ? ` · ${selectedClip.durationHintSecs}s` : ""} ·{" "}
+                {selectedClip.durationHintSecs
+                  ? ` · ${formatDurationCompact(selectedClip.durationHintSecs)}`
+                  : ""}{" "}
+                ·{" "}
                 {formatBytes(selectedClip.sizeBytes)} ·{" "}
                 {new Date(selectedClip.createdAt).toLocaleString()}
               </span>
             </div>
 
             <div className="theater-actions">
+              <button
+                type="button"
+                className="stl-btn btn-secondary"
+                aria-expanded={trimOpen}
+                aria-controls="trim-panel"
+                onClick={() => (trimOpen ? setTrimOpen(false) : openTrim(selectedClip))}
+              >
+                <span>Trim</span>
+              </button>
               <button
                 type="button"
                 className="stl-btn btn-secondary"
@@ -433,6 +524,78 @@ export function ClipLibraryView({
               </button>
             </div>
           </div>
+        )}
+
+        {selectedClip && trimOpen && (
+          <form
+            id="trim-panel"
+            className="trim-panel"
+            aria-label="Trim clip"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submitTrim(selectedClip);
+            }}
+          >
+            <div className="trim-field">
+              <label htmlFor="trim-start" className="pref-label">
+                Start
+              </label>
+              <input
+                id="trim-start"
+                type="number"
+                min={0}
+                step={0.1}
+                className="studio-input mono trim-input"
+                value={trimStart}
+                onChange={(e) => setTrimStart(Math.max(0, Number(e.target.value) || 0))}
+              />
+              <button
+                type="button"
+                className="stl-btn btn-secondary"
+                onClick={() => setTrimStart(Math.round(playheadSecs() * 10) / 10)}
+              >
+                Set to playhead
+              </button>
+            </div>
+            <div className="trim-field">
+              <label htmlFor="trim-end" className="pref-label">
+                End
+              </label>
+              <input
+                id="trim-end"
+                type="number"
+                min={0}
+                step={0.1}
+                className="studio-input mono trim-input"
+                value={trimEnd}
+                onChange={(e) => setTrimEnd(Math.max(0, Number(e.target.value) || 0))}
+              />
+              <button
+                type="button"
+                className="stl-btn btn-secondary"
+                onClick={() => setTrimEnd(Math.round(playheadSecs() * 10) / 10)}
+              >
+                Set to playhead
+              </button>
+            </div>
+            <span className="pref-hint mono trim-hint" aria-live="polite">
+              {trimValid
+                ? `${formatTimecode(trimStart)} → ${formatTimecode(trimEnd)} · lossless copy, starts on the nearest keyframe`
+                : "End must be at least 0.5s after start"}
+            </span>
+            <div className="trim-actions">
+              <button
+                type="submit"
+                className="stl-btn btn-primary"
+                aria-disabled={!trimValid || trimBusy || undefined}
+              >
+                {trimBusy ? "Saving…" : "Save trimmed copy"}
+              </button>
+              <button type="button" className="stl-btn btn-secondary" onClick={() => setTrimOpen(false)}>
+                Cancel
+              </button>
+            </div>
+          </form>
         )}
       </section>
 
@@ -484,7 +647,6 @@ export function ClipLibraryView({
             filteredClips.map((clip, i) => {
               const active = selectedClip?.id === clip.id;
               const isContextTarget = contextClip?.id === clip.id;
-              const thumbSrc = `${api.clipMediaUrl(clip.filePath)}#t=0.1`;
               return (
                 <button
                   key={clip.id}
@@ -496,24 +658,14 @@ export function ClipLibraryView({
                   onClick={() => void selectClipForPlayback(clip)}
                   onContextMenu={(e) => openClipContextMenu(e, clip)}
                 >
-                  <div className="clip-thumb-box" aria-hidden="true">
-                    <video
-                      className="clip-thumb-video"
-                      muted
-                      playsInline
-                      preload="metadata"
-                      src={thumbSrc}
-                    />
-                    {clip.durationHintSecs && (
-                      <span className="clip-thumb-dur">{clip.durationHintSecs}s</span>
-                    )}
-                  </div>
+                  <ClipThumb clip={clip} />
 
                   <div className="clip-row-info">
                     <span className="clip-row-name" title={clip.fileName}>
                       {clip.fileName.replace(/^Klopping_/, "")}
                     </span>
                     <div className="clip-row-tags">
+                      {clip.gameName && <span className="tag-chip">{clip.gameName}</span>}
                       <span className="tag-chip">{clip.qualityLabel}</span>
                       <span className="tag-chip">{(clip.format || "MP4").toUpperCase()}</span>
                       <span className="clip-row-date mono">{formatBytes(clip.sizeBytes)}</span>
@@ -564,6 +716,18 @@ export function ClipLibraryView({
           >
             <PixelExternal size={13} />
             <span>Open in Player</span>
+          </button>
+          <button
+            type="button"
+            className="clip-menu-item"
+            onPointerMove={handleMenuItemPointerMove}
+            onClick={(e) =>
+              runMenuAction(e, (clip) => {
+                void selectClipForPlayback(clip).then(() => openTrim(clip));
+              })
+            }
+          >
+            <span>Trim…</span>
           </button>
           <button
             type="button"

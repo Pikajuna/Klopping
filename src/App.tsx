@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./lib/tauri";
 import { TitleBar, type StudioView } from "./components/TitleBar";
@@ -55,6 +55,8 @@ export default function App() {
   const [armBusy, setArmBusy] = useState(false);
   const [refreshingSources, setRefreshingSources] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const saveResetTimerRef = useRef<number | null>(null);
+  const lastHandledClipIdRef = useRef<string | null>(null);
 
   const pushToast = useCallback((tone: ToastMessage["tone"], text: string) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -62,6 +64,40 @@ export default function App() {
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3200);
+  }, []);
+
+  const scheduleSaveStateReset = useCallback((delayMs: number) => {
+    if (saveResetTimerRef.current !== null) {
+      window.clearTimeout(saveResetTimerRef.current);
+    }
+    saveResetTimerRef.current = window.setTimeout(() => {
+      saveResetTimerRef.current = null;
+      setSaveState("idle");
+    }, delayMs);
+  }, []);
+
+  const handleClipSavedResult = useCallback(
+    (clip: ClipMetadata) => {
+      if (lastHandledClipIdRef.current === clip.id) {
+        setSaveState("saved");
+        scheduleSaveStateReset(1600);
+        return;
+      }
+      lastHandledClipIdRef.current = clip.id;
+      setClips((prev) => [clip, ...prev.filter((c) => c.id !== clip.id)]);
+      setSaveState("saved");
+      pushToast("success", `Saved ${clip.fileName}`);
+      scheduleSaveStateReset(1600);
+    },
+    [pushToast, scheduleSaveStateReset],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (saveResetTimerRef.current !== null) {
+        window.clearTimeout(saveResetTimerRef.current);
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -97,6 +133,8 @@ export default function App() {
       setSources(cap);
       setAudioDiscovered(aud);
       setClips(clipList);
+      const warning = await api.takeStartupWarning();
+      if (warning) pushToast("error", warning);
     } catch (err) {
       pushToast("error", `Startup load error: ${String(err)}`);
     }
@@ -122,22 +160,31 @@ export default function App() {
       });
       const u3 = await listen<ClipMetadata>("klopping://clip-saved", (ev) => {
         if (!active) return;
-        setClips((prev) => [ev.payload, ...prev.filter((c) => c.id !== ev.payload.id)]);
-        setSaveState("saved");
-        pushToast("success", `Saved ${ev.payload.fileName}`);
-        window.setTimeout(() => setSaveState("idle"), 1600);
+        handleClipSavedResult(ev.payload);
       });
       const u4 = await listen<string>("klopping://error", (ev) => {
-        if (active) pushToast("error", ev.payload);
+        if (!active) return;
+        setSaveState((prev) => (prev === "saving" ? "error" : prev));
+        scheduleSaveStateReset(1200);
+        pushToast("error", ev.payload);
       });
-      unlisteners.push(u1, u2, u3, u4);
+      const u5 = await listen<string[]>("klopping://clips-cleaned", (ev) => {
+        if (!active) return;
+        const removed = new Set(ev.payload);
+        setClips((prev) => prev.filter((c) => !removed.has(c.fileName)));
+        pushToast(
+          "info",
+          `Storage limit: removed ${ev.payload.length} old clip${ev.payload.length === 1 ? "" : "s"}`,
+        );
+      });
+      unlisteners.push(u1, u2, u3, u4, u5);
     })();
 
     return () => {
       active = false;
       for (const u of unlisteners) u();
     };
-  }, [pushToast]);
+  }, [handleClipSavedResult, pushToast, scheduleSaveStateReset]);
 
   const handleUpdateConfig = async (next: KloppingConfig): Promise<boolean> => {
     const prev = config;
@@ -172,13 +219,18 @@ export default function App() {
   };
 
   const handleSaveClip = async () => {
+    if (saveResetTimerRef.current !== null) {
+      window.clearTimeout(saveResetTimerRef.current);
+      saveResetTimerRef.current = null;
+    }
     setSaveState("saving");
     try {
-      await api.saveClip();
+      const clip = await api.saveClip();
+      handleClipSavedResult(clip);
     } catch (err) {
       setSaveState("error");
       pushToast("error", String(err));
-      window.setTimeout(() => setSaveState("idle"), 1200);
+      scheduleSaveStateReset(1200);
     }
   };
 
@@ -197,17 +249,19 @@ export default function App() {
     void handleUpdateConfig({ ...config, captureTarget: target });
   };
 
-  const handleAttachHook = async (pid: number, exeName: string) => {
-    if (!config) return;
+  const handleTrimClip = async (
+    clip: ClipMetadata,
+    startSecs: number,
+    endSecs: number,
+  ): Promise<boolean> => {
     try {
-      const msg = await api.attachGameHook(pid);
-      pushToast("success", msg);
-      await handleUpdateConfig({
-        ...config,
-        captureTarget: { kind: "gameHook", pid, exeName },
-      });
+      const trimmed = await api.trimClip(clip.filePath, startSecs, endSecs);
+      setClips((prev) => [trimmed, ...prev.filter((c) => c.id !== trimmed.id)]);
+      pushToast("success", `Saved ${trimmed.fileName}`);
+      return true;
     } catch (err) {
       pushToast("error", String(err));
+      return false;
     }
   };
 
@@ -290,6 +344,7 @@ export default function App() {
             onRefresh={() => void api.listClips().then(setClips)}
             onDelete={(c) => void handleDeleteClip(c)}
             onOpenFolder={() => void api.openOutputFolder()}
+            onTrim={handleTrimClip}
           />
         )}
 
@@ -303,10 +358,6 @@ export default function App() {
             onToggleOverlay={(enabled) =>
               void handleUpdateConfig({ ...config, overlayEnabled: enabled })
             }
-            onToggleHookMode={(enabled) =>
-              void handleUpdateConfig({ ...config, hookModeEnabled: enabled })
-            }
-            onAttachHook={(pid, exeName) => void handleAttachHook(pid, exeName)}
           />
         )}
 

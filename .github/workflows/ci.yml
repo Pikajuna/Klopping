@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Typecheck and build frontend
+        # `npm run build` runs `tsc` then `vite build`; the Tauri crate embeds ./dist at compile time.
+        run: npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build workspace
+        run: cargo build --workspace --all-targets
+
+      - name: Test core, audio and capture crates
+        run: cargo test -p klopping-core -p klopping-audio -p klopping-capture
+
+      # Encoder tests use the Windows Media Foundation AAC encoder and MP4 sink, which
+      # Windows Server images only ship as an optional feature.
+      - name: Enable Media Foundation
+        continue-on-error: true
+        shell: pwsh
+        run: Install-WindowsFeature Server-Media-Foundation
+
+      - name: Test encoder crate (Media Foundation)
+        continue-on-error: true
+        run: cargo test -p klopping-encoder

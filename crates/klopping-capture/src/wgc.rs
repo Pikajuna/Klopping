@@ -30,6 +30,7 @@ pub struct WgcCaptureSource {
     width: u32,
     height: u32,
     has_initial_frame: bool,
+    app_name: Option<String>,
 }
 
 unsafe impl Send for WgcCaptureSource {}
@@ -113,7 +114,14 @@ impl WgcCaptureSource {
             width,
             height,
             has_initial_frame: false,
+            app_name: None,
         })
+    }
+
+    pub fn with_app_name(mut self, name: String) -> Self {
+        let trimmed = name.trim();
+        self.app_name = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self
     }
 }
 
@@ -227,5 +235,9 @@ impl VideoFrameSource for WgcCaptureSource {
 
     fn backend_name(&self) -> &'static str {
         "Windows Graphics Capture (Safe)"
+    }
+
+    fn active_app_name(&self) -> Option<String> {
+        self.app_name.clone()
     }
 }

@@ -1,26 +1,38 @@
 mod pipeline;
+mod system;
+mod timer;
 
 use klopping_audio::enumerator::{list_all_audio_sources, DiscoveredAudioSource};
 use klopping_capture::enumerator::{list_monitors, list_windows, MonitorInfo, WindowInfo};
-use klopping_capture::hook_receiver::inject_hook_dll;
-use klopping_core::clip::{scan_clips, ClipMetadata};
-use klopping_core::config::{AudioSourceConfig, KloppingConfig};
-use parking_lot::RwLock;
+use klopping_core::clip::{
+    enforce_storage_limit, scan_clips, unique_clip_path, validate_clip_path, ClipMetadata,
+};
+use klopping_core::config::{AudioSourceConfig, KloppingConfig, VideoContainer};
+use parking_lot::{Mutex, RwLock};
 use pipeline::{KloppingPipeline, PipelineStatus};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::SystemTime;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tracing_subscriber::EnvFilter;
 
+const GB: u64 = 1024 * 1024 * 1024;
+
+/// Real clip durations keyed by path, invalidated when the file's size or mtime changes.
+type DurationCache = HashMap<PathBuf, (u64, SystemTime, f64)>;
+
 pub struct AppState {
     config: RwLock<KloppingConfig>,
     pipeline: Arc<KloppingPipeline>,
     hotkey_paused: AtomicBool,
+    startup_warning: Mutex<Option<String>>,
+    duration_cache: Mutex<DurationCache>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -30,9 +42,28 @@ pub struct CaptureSourcesPayload {
     pub windows: Vec<WindowInfo>,
 }
 
+/// Resolve a UI-supplied clip path, refusing anything outside the clips folder or that is
+/// not a video file. Every command that touches a clip on disk goes through this.
+fn checked_clip_path(state: &AppState, file_path: &str) -> Result<PathBuf, String> {
+    let dir = state.config.read().output_dir.clone();
+    validate_clip_path(&dir, Path::new(file_path)).map_err(|e| e.to_string())
+}
+
+/// Let the webview load media only from the clips folder (not the whole disk).
+fn allow_clip_folder_in_asset_scope(app: &AppHandle, dir: &Path) {
+    if let Err(e) = app.asset_protocol_scope().allow_directory(dir, false) {
+        tracing::warn!("Could not add clips folder to asset scope: {e}");
+    }
+}
+
 #[tauri::command]
 fn get_config(state: State<'_, AppState>) -> KloppingConfig {
     state.config.read().clone()
+}
+
+#[tauri::command]
+fn take_startup_warning(state: State<'_, AppState>) -> Option<String> {
+    state.startup_warning.lock().take()
 }
 
 #[tauri::command]
@@ -55,13 +86,16 @@ async fn update_config(
         }
     }
 
+    if prev.launch_on_startup != new_config.launch_on_startup {
+        system::set_launch_on_startup(new_config.launch_on_startup)?;
+    }
+
     let video_restart_needed = state.pipeline.is_running()
         && (prev.capture_target != new_config.capture_target
             || prev.quality_preset != new_config.quality_preset
             || prev.fps != new_config.fps
             || prev.codec != new_config.codec
-            || prev.custom_bitrate_kbps != new_config.custom_bitrate_kbps
-            || prev.hook_mode_enabled != new_config.hook_mode_enabled);
+            || prev.custom_bitrate_kbps != new_config.custom_bitrate_kbps);
 
     state.pipeline.set_overlay_enabled(new_config.overlay_enabled);
     state
@@ -72,13 +106,31 @@ async fn update_config(
     new_config.save().map_err(|e| e.to_string())?;
     *state.config.write() = new_config.clone();
 
+    if prev.output_dir != new_config.output_dir {
+        let _ = new_config.ensure_output_dir();
+        allow_clip_folder_in_asset_scope(&app, &new_config.output_dir);
+    }
+    if new_config.max_storage_gb > 0
+        && (prev.max_storage_gb != new_config.max_storage_gb
+            || prev.output_dir != new_config.output_dir)
+    {
+        run_storage_cleanup(&app, &new_config, None);
+    }
+
     if video_restart_needed {
         let pl = state.pipeline.clone();
         let cfg_clone = new_config.clone();
-        if let Ok(Ok(status)) =
-            tauri::async_runtime::spawn_blocking(move || pl.start(&cfg_clone)).await
-        {
-            let _ = app.emit("klopping://pipeline-status", status);
+        match tauri::async_runtime::spawn_blocking(move || pl.start(&cfg_clone)).await {
+            Ok(Ok(status)) => {
+                let _ = app.emit("klopping://pipeline-status", status);
+            }
+            Ok(Err(e)) => {
+                let _ = app.emit("klopping://error", format!("Replay restart failed: {e}"));
+                let _ = app.emit("klopping://pipeline-status", state.pipeline.status());
+            }
+            Err(e) => {
+                let _ = app.emit("klopping://error", format!("Replay restart failed: {e}"));
+            }
         }
     }
 
@@ -191,33 +243,108 @@ fn get_pipeline_status(state: State<'_, AppState>) -> PipelineStatus {
     state.pipeline.status()
 }
 
+/// Estimated replay-buffer RAM for a (possibly unsaved) config, using the primary display
+/// size for the "Native" preset.
 #[tauri::command]
-async fn save_clip(app: AppHandle, state: State<'_, AppState>) -> Result<ClipMetadata, String> {
+fn estimate_buffer_memory(config: KloppingConfig) -> u64 {
+    let (w, h) = list_monitors()
+        .ok()
+        .and_then(|m| {
+            m.iter()
+                .find(|x| x.is_primary)
+                .or_else(|| m.first())
+                .map(|x| (x.width, x.height))
+        })
+        .unwrap_or((1920, 1080));
+    let mut cfg = config;
+    cfg.normalize();
+    pipeline::estimate_buffer_memory(&cfg, w, h)
+}
+
+fn run_storage_cleanup(app: &AppHandle, cfg: &KloppingConfig, keep: Option<&Path>) {
+    if cfg.max_storage_gb == 0 {
+        return;
+    }
+    let deleted = enforce_storage_limit(&cfg.output_dir, cfg.max_storage_gb as u64 * GB, keep);
+    if !deleted.is_empty() {
+        tracing::info!("Storage limit: deleted {} old clip(s)", deleted.len());
+        let names: Vec<String> = deleted
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .collect();
+        let _ = app.emit("klopping://clips-cleaned", names);
+    }
+}
+
+/// Shared clip-save path for the UI button, the global hotkey and the tray menu.
+async fn perform_save(app: &AppHandle) -> Result<ClipMetadata, String> {
+    let state = app.state::<AppState>();
     let cfg = state.config.read().clone();
     let pipeline = state.pipeline.clone();
-    let clip = tauri::async_runtime::spawn_blocking(move || pipeline.save_clip(&cfg))
+    let save_cfg = cfg.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || pipeline.save_clip(&save_cfg))
         .await
-        .map_err(|e| format!("Clip save task failed: {e}"))?
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("Clip save task failed: {e}"))
+        .and_then(|r| r.map_err(|e| e.to_string()));
 
-    let _ = app.emit("klopping://clip-saved", clip.clone());
-    let _ = app.emit("klopping://pipeline-status", state.pipeline.status());
-    Ok(clip)
-}
-
-#[tauri::command]
-fn list_clips(state: State<'_, AppState>) -> Result<Vec<ClipMetadata>, String> {
-    let dir = state.config.read().output_dir.clone();
-    scan_clips(&dir).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn delete_clip(file_path: String) -> Result<(), String> {
-    let path = PathBuf::from(&file_path);
-    if path.exists() {
-        std::fs::remove_file(&path).map_err(|e| format!("Failed deleting clip: {e}"))?;
+    match &result {
+        Ok(clip) => {
+            if cfg.play_save_sound {
+                system::play_save_sound();
+            }
+            let _ = app.emit("klopping://clip-saved", clip.clone());
+            run_storage_cleanup(app, &cfg, Some(Path::new(&clip.file_path)));
+        }
+        Err(e) => {
+            let _ = app.emit("klopping://error", e.clone());
+        }
     }
-    Ok(())
+    let _ = app.emit("klopping://pipeline-status", state.pipeline.status());
+    result
+}
+
+#[tauri::command]
+async fn save_clip(app: AppHandle) -> Result<ClipMetadata, String> {
+    perform_save(&app).await
+}
+
+fn clip_duration_cached(state: &AppState, path: &Path) -> Option<f64> {
+    let meta = std::fs::metadata(path).ok()?;
+    let (len, modified) = (meta.len(), meta.modified().ok()?);
+    if let Some((l, m, d)) = state.duration_cache.lock().get(path) {
+        if *l == len && *m == modified {
+            return Some(*d);
+        }
+    }
+    let secs = klopping_encoder::clip_reader::probe_duration_secs(path).ok()?;
+    state
+        .duration_cache
+        .lock()
+        .insert(path.to_path_buf(), (len, modified, secs));
+    Some(secs)
+}
+
+#[tauri::command]
+async fn list_clips(app: AppHandle) -> Result<Vec<ClipMetadata>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let dir = state.config.read().output_dir.clone();
+        let mut clips = scan_clips(&dir).map_err(|e| e.to_string())?;
+        for clip in &mut clips {
+            if let Some(secs) = clip_duration_cached(&state, Path::new(&clip.file_path)) {
+                clip.duration_hint_secs = Some(secs.round().max(1.0) as u32);
+            }
+        }
+        Ok(clips)
+    })
+    .await
+    .map_err(|e| format!("Clip scan failed: {e}"))?
+}
+
+#[tauri::command]
+fn delete_clip(state: State<'_, AppState>, file_path: String) -> Result<(), String> {
+    let path = checked_clip_path(&state, &file_path)?;
+    std::fs::remove_file(&path).map_err(|e| format!("Failed deleting clip: {e}"))
 }
 
 #[tauri::command]
@@ -231,21 +358,20 @@ fn open_output_folder(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn reveal_clip_in_explorer(file_path: String) -> Result<(), String> {
+fn reveal_clip_in_explorer(state: State<'_, AppState>, file_path: String) -> Result<(), String> {
+    let path = checked_clip_path(&state, &file_path)?;
     let _ = std::process::Command::new("explorer")
         .arg("/select,")
-        .arg(&file_path)
+        .arg(&path)
         .spawn();
     Ok(())
 }
 
 #[tauri::command]
-fn open_clip_external(file_path: String) -> Result<(), String> {
-    let path = PathBuf::from(&file_path);
-    if !path.exists() {
-        return Err("Clip file not found on disk.".into());
-    }
-    let _ = std::process::Command::new("explorer")
+fn open_clip_external(state: State<'_, AppState>, file_path: String) -> Result<(), String> {
+    // Validation guarantees this is a video in the clips folder, never an executable.
+    let path = checked_clip_path(&state, &file_path)?;
+    std::process::Command::new("explorer")
         .arg(&path)
         .spawn()
         .map_err(|e| format!("Failed opening clip in default player: {e}"))?;
@@ -253,11 +379,8 @@ fn open_clip_external(file_path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn prepare_clip_for_playback(file_path: String) -> Result<bool, String> {
-    let path = PathBuf::from(&file_path);
-    if !path.exists() {
-        return Err("Clip file not found on disk.".into());
-    }
+fn prepare_clip_for_playback(state: State<'_, AppState>, file_path: String) -> Result<bool, String> {
+    let path = checked_clip_path(&state, &file_path)?;
     let is_isobmff = path
         .extension()
         .and_then(|e| e.to_str())
@@ -269,34 +392,51 @@ fn prepare_clip_for_playback(file_path: String) -> Result<bool, String> {
     klopping_encoder::mp4_writer::repair_mf_gap_if_needed(&path).map_err(|e| e.to_string())
 }
 
+/// Lossless keyframe-aligned trim of a saved clip into a new file next to it.
 #[tauri::command]
-fn attach_game_hook(state: State<'_, AppState>, pid: u32) -> Result<String, String> {
-    if !state.config.read().hook_mode_enabled {
-        return Err("Enable Exclusive Fullscreen Hook Mode first.".into());
-    }
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
+async fn trim_clip(
+    app: AppHandle,
+    file_path: String,
+    start_secs: f64,
+    end_secs: f64,
+) -> Result<ClipMetadata, String> {
+    let state = app.state::<AppState>();
+    let input = checked_clip_path(&state, &file_path)?;
+    let dir = state.config.read().output_dir.clone();
 
-    let candidates = [
-        exe_dir.join("klopping_hook.dll"),
-        exe_dir.join("../release/klopping_hook.dll"),
-        exe_dir.join("../debug/klopping_hook.dll"),
-        PathBuf::from("target/release/klopping_hook.dll"),
-        PathBuf::from("target/debug/klopping_hook.dll"),
-    ];
+    let ext = input
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_else(|| "mp4".into());
+    let container = match ext.as_str() {
+        "mkv" => VideoContainer::Mkv,
+        "mov" => VideoContainer::Mov,
+        _ => VideoContainer::Mp4,
+    };
+    let stem = input
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Klopping_clip".into());
+    let approx = (end_secs - start_secs).round().max(1.0) as u32;
+    let output = unique_clip_path(&dir, &format!("{stem}_trim_{approx}s.{ext}"));
 
-    let dll_path = candidates
+    let out_clone = output.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        klopping_encoder::clip_reader::trim_clip(&input, &out_clone, start_secs, end_secs, container)
+    })
+    .await
+    .map_err(|e| format!("Trim task failed: {e}"))?
+    .map_err(|e| e.to_string())?;
+
+    let clip = scan_clips(&dir)
+        .map_err(|e| e.to_string())?
         .into_iter()
-        .find(|p| p.exists())
-        .ok_or_else(|| {
-            "klopping_hook.dll was not found beside the executable. Build it with `cargo build --release -p klopping-hook`."
-                .to_string()
-        })?;
-
-    inject_hook_dll(pid, &dll_path).map_err(|e| e.to_string())?;
-    Ok(format!("Attached klopping_hook.dll to PID {pid}"))
+        .find(|c| Path::new(&c.file_path) == output)
+        .ok_or_else(|| "Trimmed clip was written but could not be found.".to_string())?;
+    let cfg = state.config.read().clone();
+    run_storage_cleanup(&app, &cfg, Some(&output));
+    Ok(clip)
 }
 
 fn register_clip_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
@@ -318,22 +458,7 @@ fn register_clip_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
                 tracing::info!("Global clip hotkey '{}' pressed", hotkey_label);
                 let h = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
-                    let state = h.state::<AppState>();
-                    let cfg = state.config.read().clone();
-                    let pipeline = state.pipeline.clone();
-                    match tauri::async_runtime::spawn_blocking(move || pipeline.save_clip(&cfg))
-                        .await
-                    {
-                        Ok(Ok(clip)) => {
-                            let _ = h.emit("klopping://clip-saved", clip);
-                        }
-                        Ok(Err(e)) => {
-                            let _ = h.emit("klopping://error", e.to_string());
-                        }
-                        Err(e) => {
-                            let _ = h.emit("klopping://error", e.to_string());
-                        }
-                    }
+                    let _ = perform_save(&h).await;
                 });
             }
         })
@@ -383,7 +508,10 @@ pub fn run() {
         .with_env_filter(EnvFilter::from_default_env().add_directive("klopping=info".parse().unwrap()))
         .try_init();
 
-    let mut initial_config = KloppingConfig::load_or_default();
+    let (mut initial_config, startup_warning) = KloppingConfig::load_with_report();
+    if let Some(w) = &startup_warning {
+        tracing::warn!("{w}");
+    }
     seed_default_audio_sources(&mut initial_config);
     let _ = initial_config.ensure_output_dir();
 
@@ -392,6 +520,8 @@ pub fn run() {
         config: RwLock::new(initial_config.clone()),
         pipeline: pipeline.clone(),
         hotkey_paused: AtomicBool::new(false),
+        startup_warning: Mutex::new(startup_warning),
+        duration_cache: Mutex::new(HashMap::new()),
     };
 
     tauri::Builder::default()
@@ -414,9 +544,48 @@ pub fn run() {
             }
         })
         .setup(move |app| {
+            allow_clip_folder_in_asset_scope(app.handle(), &initial_config.output_dir);
+
+            // Keep the startup entry pointing at the current exe (it moves on updates).
+            if initial_config.launch_on_startup {
+                if let Err(e) = system::set_launch_on_startup(true) {
+                    tracing::warn!("{e}");
+                }
+            }
+
+            // The window starts hidden (tauri.conf.json) so a startup launch never flashes.
+            if !system::launched_minimized() {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
+
             // Register Clip Save global hotkey
             if let Err(err) = register_clip_hotkey(app.handle(), &initial_config.clip_hotkey) {
                 tracing::warn!("Initial clip hotkey registration failed: {err}");
+            }
+
+            // Arm Instant Replay right away so the first moment worth clipping isn't missed.
+            if initial_config.auto_start_buffer {
+                let handle = app.handle().clone();
+                let pl = pipeline.clone();
+                let cfg = initial_config.clone();
+                tauri::async_runtime::spawn(async move {
+                    match tauri::async_runtime::spawn_blocking(move || pl.start(&cfg)).await {
+                        Ok(Ok(status)) => {
+                            let _ = handle.emit("klopping://pipeline-status", status);
+                        }
+                        Ok(Err(e)) => {
+                            tracing::warn!("Auto-start of replay buffer failed: {e}");
+                            let _ = handle.emit(
+                                "klopping://error",
+                                format!("Could not auto-start Instant Replay: {e}"),
+                            );
+                        }
+                        Err(e) => tracing::warn!("Auto-start task failed: {e}"),
+                    }
+                });
             }
 
             // System Tray icon & menu
@@ -438,22 +607,7 @@ pub fn run() {
                         "clip" => {
                             let h = app.clone();
                             tauri::async_runtime::spawn(async move {
-                                let st = h.state::<AppState>();
-                                let cfg = st.config.read().clone();
-                                let pl = st.pipeline.clone();
-                                match tauri::async_runtime::spawn_blocking(move || pl.save_clip(&cfg))
-                                    .await
-                                {
-                                    Ok(Ok(clip)) => {
-                                        let _ = h.emit("klopping://clip-saved", clip);
-                                    }
-                                    Ok(Err(e)) => {
-                                        let _ = h.emit("klopping://error", e.to_string());
-                                    }
-                                    Err(e) => {
-                                        let _ = h.emit("klopping://error", e.to_string());
-                                    }
-                                }
+                                let _ = perform_save(&h).await;
                             });
                         }
                         "quit" => {
@@ -505,6 +659,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
+            take_startup_warning,
             update_config,
             set_hotkey_capture_mode,
             list_capture_sources,
@@ -515,6 +670,7 @@ pub fn run() {
             start_replay_buffer,
             stop_replay_buffer,
             get_pipeline_status,
+            estimate_buffer_memory,
             save_clip,
             list_clips,
             delete_clip,
@@ -522,7 +678,7 @@ pub fn run() {
             reveal_clip_in_explorer,
             open_clip_external,
             prepare_clip_for_playback,
-            attach_game_hook,
+            trim_clip,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Klopping");

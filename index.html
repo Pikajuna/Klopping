@@ -11,15 +11,7 @@
       href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Silkscreen:wght@400;700&display=swap"
       rel="stylesheet"
     />
-    <script>
-      try {
-        var stored = localStorage.getItem("color-scheme");
-        var scheme = stored === "light" || stored === "dark" ? stored : "dark";
-        var meta = document.querySelector('meta[name="color-scheme"]');
-        if (meta) meta.content = scheme;
-        document.documentElement.dataset.theme = scheme;
-      } catch (e) {}
-    </script>
+    <script src="/theme-init.js"></script>
     <title>Klopping</title>
   </head>
   <body>

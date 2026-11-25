@@ -1,13 +1,15 @@
-use klopping_audio::mixer::{AudioMeterLevel, AudioMixer};
+use crate::system::{format_bytes, free_disk_bytes};
+use crate::timer::PreciseSleeper;
+use klopping_audio::mixer::{AudioMeterLevel, AudioMixer, MASTER_TRACK_ID, MASTER_TRACK_NAME};
 use klopping_audio::{MIX_CHANNELS, MIX_CHUNK_FRAMES, MIX_SAMPLE_RATE};
 use klopping_capture::create_capture_source;
 use klopping_capture::d3d::{D3DContext, GpuScalerNv12};
-use klopping_core::clip::{generate_clip_filename, ClipMetadata};
+use klopping_core::clip::{generate_clip_filename, sanitize_app_tag, unique_clip_path, ClipMetadata};
 use klopping_core::config::KloppingConfig;
 use klopping_core::{KloppingError, Result};
 use klopping_encoder::mf_encoder::{AacAudioEncoder, HardwareVideoEncoder};
 use klopping_encoder::replay_buffer::{
-    AudioTrackInfo, BufferTelemetry, ReplayBuffer, StreamHeaderInfo,
+    estimate_buffer_bytes, AudioTrackInfo, BufferTelemetry, ReplayBuffer, StreamHeaderInfo,
 };
 use klopping_encoder::{write_replay_clip, HNS_PER_SEC};
 use klopping_overlay::HudOverlay;
@@ -17,6 +19,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// Consecutive capture errors before the capture source is torn down and rebuilt.
+const CAPTURE_ERRORS_BEFORE_REBUILD: u32 = 30;
+/// Minimum delay between capture source rebuild attempts.
+const CAPTURE_REBUILD_INTERVAL: Duration = Duration::from_secs(2);
+/// Consecutive encode errors before the hardware encoder is rebuilt.
+const ENCODE_ERRORS_BEFORE_REBUILD: u32 = 15;
+/// Free space kept in reserve on the clips drive, on top of the clip itself.
+const DISK_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +41,8 @@ pub struct PipelineStatus {
     pub measured_fps: f32,
     pub buffer: BufferTelemetry,
     pub last_error: Option<String>,
+    /// Game / app currently being captured, when known.
+    pub active_app: Option<String>,
 }
 
 struct RunningWorkers {
@@ -55,7 +68,44 @@ pub struct KloppingPipeline {
     replay_buffer: Arc<ReplayBuffer>,
     overlay: Arc<HudOverlay>,
     status: Arc<Mutex<PipelineStatus>>,
+    active_app: Arc<Mutex<Option<String>>>,
     workers: Mutex<Option<RunningWorkers>>,
+}
+
+fn new_aac_track(id: &str, name: &str) -> Result<(AacAudioEncoder, AudioTrackInfo)> {
+    let enc = AacAudioEncoder::new()?;
+    let info = AudioTrackInfo {
+        id: id.to_string(),
+        name: name.to_string(),
+        user_data: enc.user_data().to_vec(),
+        sample_rate: MIX_SAMPLE_RATE,
+        channels: MIX_CHANNELS as u32,
+        avg_bytes_per_sec: enc.avg_bytes_per_sec(),
+    };
+    Ok((enc, info))
+}
+
+/// Bitrate (bps) the pipeline will use for `config` given the source size.
+pub fn resolve_bitrate_bps(config: &KloppingConfig, src_w: u32, src_h: u32) -> u32 {
+    let kbps = config.custom_bitrate_kbps.unwrap_or_else(|| {
+        config
+            .quality_preset
+            .recommended_bitrate_kbps(config.fps, src_w, src_h)
+    });
+    kbps * 1000
+}
+
+/// Estimated replay-buffer RAM for `config`, before the buffer is armed.
+pub fn estimate_buffer_memory(config: &KloppingConfig, src_w: u32, src_h: u32) -> u64 {
+    let enabled = config.audio_sources.iter().filter(|s| s.enabled).count() as u64;
+    // Master mix track + one track per source when more than one source is enabled.
+    let audio_tracks = 1 + if enabled > 1 { enabled } else { 0 };
+    let audio_rate = audio_tracks * 24_000;
+    estimate_buffer_bytes(
+        resolve_bitrate_bps(config, src_w, src_h),
+        audio_rate,
+        config.replay_duration_secs,
+    )
 }
 
 impl KloppingPipeline {
@@ -69,13 +119,14 @@ impl KloppingPipeline {
         let status = Arc::new(Mutex::new(PipelineStatus {
             running: false,
             backend_name: "Idle".into(),
-            encoder_name: "Ready (Media Foundation NVENC)".into(),
-            output_width: 2560,
-            output_height: 1440,
+            encoder_name: "Ready (Media Foundation hardware encoder)".into(),
+            output_width: 0,
+            output_height: 0,
             target_fps: initial_config.fps,
             measured_fps: 0.0,
             buffer: replay_buffer.telemetry(),
             last_error: None,
+            active_app: None,
         }));
 
         Self {
@@ -83,6 +134,7 @@ impl KloppingPipeline {
             replay_buffer,
             overlay,
             status,
+            active_app: Arc::new(Mutex::new(None)),
             workers: Mutex::new(None),
         }
     }
@@ -98,6 +150,7 @@ impl KloppingPipeline {
     pub fn status(&self) -> PipelineStatus {
         let mut s = self.status.lock().clone();
         s.buffer = self.replay_buffer.telemetry();
+        s.active_app = self.active_app.lock().clone();
         s
     }
 
@@ -124,40 +177,40 @@ impl KloppingPipeline {
         self.overlay.set_enabled(config.overlay_enabled);
 
         let d3d = D3DContext::new()?;
-        let mut source = create_capture_source(&d3d, &config.capture_target, config.hook_mode_enabled)?;
+        let source = create_capture_source(&d3d, &config.capture_target)?;
         let (src_w, src_h) = source.dimensions();
         let (out_w, out_h) = config.quality_preset.resolve_dimensions(src_w, src_h);
-        let bitrate_kbps = config.custom_bitrate_kbps.unwrap_or_else(|| {
-            config
-                .quality_preset
-                .recommended_bitrate_kbps(config.fps, src_w, src_h)
-        });
-        let bitrate_bps = bitrate_kbps * 1000;
+        let bitrate_bps = resolve_bitrate_bps(config, src_w, src_h);
+        let fps = config.fps.max(15);
+        let codec = config.codec;
 
-        let scaler = GpuScalerNv12::new(&d3d, src_w, src_h, out_w, out_h, config.fps)?;
-        let mut video_encoder = HardwareVideoEncoder::new(
+        let scaler = GpuScalerNv12::new(&d3d, src_w, src_h, out_w, out_h, fps)?;
+        let video_encoder = HardwareVideoEncoder::new(
             &d3d.device,
             &d3d.context,
             out_w,
             out_h,
-            config.fps,
+            fps,
             bitrate_bps,
-            config.codec,
+            codec,
         )?;
+
+        // Track 0 is always the mixed-down master so players that only play the first audio
+        // track (browsers, Discord, phones) hear every source. With 2+ sources, each source
+        // additionally gets its own track for editing software.
+        let enabled_sources: Vec<_> = config.audio_sources.iter().filter(|s| s.enabled).collect();
         let mut initial_audio_encoders: Vec<(String, usize, AacAudioEncoder)> = Vec::new();
         let mut initial_audio_tracks: Vec<AudioTrackInfo> = Vec::new();
-        for src in config.audio_sources.iter().filter(|s| s.enabled) {
-            let enc = AacAudioEncoder::new()?;
-            let track_index = initial_audio_tracks.len();
-            initial_audio_tracks.push(AudioTrackInfo {
-                id: src.id.clone(),
-                name: src.name.clone(),
-                user_data: enc.user_data().to_vec(),
-                sample_rate: MIX_SAMPLE_RATE,
-                channels: MIX_CHANNELS as u32,
-                avg_bytes_per_sec: enc.avg_bytes_per_sec(),
-            });
-            initial_audio_encoders.push((src.id.clone(), track_index, enc));
+        let (master_enc, master_info) = new_aac_track(MASTER_TRACK_ID, MASTER_TRACK_NAME)?;
+        initial_audio_tracks.push(master_info);
+        initial_audio_encoders.push((MASTER_TRACK_ID.to_string(), 0, master_enc));
+        if enabled_sources.len() > 1 {
+            for src in enabled_sources {
+                let (enc, info) = new_aac_track(&src.id, &src.name)?;
+                let track_index = initial_audio_tracks.len();
+                initial_audio_tracks.push(info);
+                initial_audio_encoders.push((src.id.clone(), track_index, enc));
+            }
         }
 
         let backend_name = source.backend_name().to_string();
@@ -166,9 +219,9 @@ impl KloppingPipeline {
         let header = StreamHeaderInfo {
             width: out_w,
             height: out_h,
-            fps: config.fps,
+            fps,
             bitrate_bps,
-            codec: config.codec,
+            codec,
             video_seq_header: video_encoder.seq_header().to_vec(),
             audio_tracks: initial_audio_tracks,
         };
@@ -177,58 +230,83 @@ impl KloppingPipeline {
         {
             let mut st = self.status.lock();
             st.running = true;
-            st.backend_name = backend_name.clone();
-            st.encoder_name = encoder_name.clone();
+            st.backend_name = backend_name;
+            st.encoder_name = encoder_name;
             st.output_width = out_w;
             st.output_height = out_h;
-            st.target_fps = config.fps;
-            st.measured_fps = config.fps as f32;
+            st.target_fps = fps;
+            st.measured_fps = fps as f32;
             st.last_error = None;
         }
+        *self.active_app.lock() = None;
 
         let stop = Arc::new(AtomicBool::new(false));
         // Flush any pre-arm queued audio so audio and video start in exact lockstep.
         self.audio_mixer.flush_rings();
         let start_epoch = Instant::now();
 
-        // Video capture + GPU scale/NV12 + Hardware encode thread
+        // Video capture + GPU scale/NV12 + hardware encode thread
         let v_stop = stop.clone();
         let v_rb = self.replay_buffer.clone();
         let v_status = self.status.clone();
-        let fps = config.fps.max(15);
+        let v_app = self.active_app.clone();
+        let v_target = config.capture_target.clone();
         let d3d_clone = d3d.clone();
 
         let video_thread = std::thread::Builder::new()
             .name("klopping-video-pipeline".into())
             .spawn(move || {
+                let sleeper = PreciseSleeper::new();
                 let frame_interval = Duration::from_secs_f64(1.0 / (fps as f64));
+                let mut source = source;
                 let mut scaler = scaler;
-                let mut next_tick = Instant::now();
+                let mut video_encoder = video_encoder;
+                let mut next_tick = start_epoch;
                 let mut frames_in_window = 0u32;
                 let mut window_start = Instant::now();
                 let mut last_texture = None;
+                let mut capture_failures = 0u32;
+                let mut encode_failures = 0u32;
+                let mut error_shown = false;
+                let mut last_source_rebuild = Instant::now();
+                let mut last_app_poll = Instant::now() - Duration::from_secs(1);
+
+                let report_error = |msg: String, shown: &mut bool| {
+                    v_status.lock().last_error = Some(msg);
+                    *shown = true;
+                };
 
                 while !v_stop.load(Ordering::Relaxed) {
-                    let now = Instant::now();
-                    if now < next_tick {
-                        let rem = next_tick - now;
-                        if rem > Duration::from_millis(2) {
-                            std::thread::sleep(rem - Duration::from_millis(1));
-                        } else {
-                            std::hint::spin_loop();
-                        }
-                        continue;
+                    sleeper.sleep_until(next_tick);
+                    if v_stop.load(Ordering::Relaxed) {
+                        break;
                     }
+
+                    // Stamp frames with their scheduled tick, not "whenever capture returned":
+                    // the output is constant-frame-rate, so this removes capture-latency jitter
+                    // and keeps audio/video locked to the same wall clock.
+                    let tick = next_tick;
                     next_tick += frame_interval;
+                    let now = Instant::now();
                     if next_tick + frame_interval * 3 < now {
+                        // Fell far behind (system stall): skip ahead instead of bursting frames.
                         next_tick = now + frame_interval;
+                    }
+                    let pts_100ns = (tick.saturating_duration_since(start_epoch).as_nanos() / 100) as i64;
+
+                    if last_app_poll.elapsed() >= Duration::from_secs(1) {
+                        last_app_poll = Instant::now();
+                        *v_app.lock() = source.active_app_name();
                     }
 
                     match source.next_frame(4) {
                         Ok(Some(frame)) => {
+                            capture_failures = 0;
                             let (in_w, in_h, cur_out_w, cur_out_h) = scaler.dimensions();
                             if frame.width != in_w || frame.height != in_h {
-                                if let Ok(new_scaler) = GpuScalerNv12::new(
+                                // Output size is fixed for the session, so only the scaler needs
+                                // rebuilding; the new source is aspect-fit into the same frame.
+                                match GpuScalerNv12::new(
                                     &d3d_clone,
                                     frame.width,
                                     frame.height,
@@ -236,26 +314,55 @@ impl KloppingPipeline {
                                     cur_out_h,
                                     fps,
                                 ) {
-                                    scaler = new_scaler;
+                                    Ok(new_scaler) => scaler = new_scaler,
+                                    Err(e) => {
+                                        tracing::warn!("Scaler rebuild for {}x{} failed: {e}", frame.width, frame.height);
+                                        report_error(
+                                            format!("Resolution change to {}x{} failed: {e}", frame.width, frame.height),
+                                            &mut error_shown,
+                                        );
+                                        // Don't feed a mismatched texture into the old scaler.
+                                        continue;
+                                    }
                                 }
                             }
                             last_texture = Some(frame.texture);
                         }
                         Ok(None) => {}
                         Err(e) => {
-                            tracing::warn!("Capture frame error: {e}");
-                            v_status.lock().last_error = Some(e.to_string());
-                            std::thread::sleep(Duration::from_millis(16));
+                            capture_failures += 1;
+                            tracing::warn!("Capture frame error ({capture_failures}x): {e}");
+                            report_error(e.to_string(), &mut error_shown);
+                            if capture_failures >= CAPTURE_ERRORS_BEFORE_REBUILD
+                                && last_source_rebuild.elapsed() >= CAPTURE_REBUILD_INTERVAL
+                            {
+                                last_source_rebuild = Instant::now();
+                                match create_capture_source(&d3d_clone, &v_target) {
+                                    Ok(new_source) => {
+                                        tracing::info!("Capture source rebuilt after repeated errors");
+                                        v_status.lock().backend_name =
+                                            new_source.backend_name().to_string();
+                                        source = new_source;
+                                        capture_failures = 0;
+                                    }
+                                    Err(e) => {
+                                        report_error(
+                                            format!("Capture lost and could not restart: {e}"),
+                                            &mut error_shown,
+                                        );
+                                    }
+                                }
+                            }
                             continue;
                         }
                     }
 
                     if let Some(bgra_tex) = &last_texture {
-                        let pts_100ns = (start_epoch.elapsed().as_nanos() / 100) as i64;
                         match scaler.convert(bgra_tex) {
                             Ok(nv12_tex) => {
                                 match video_encoder.encode_nv12_frame(&nv12_tex, pts_100ns) {
                                     Ok(packets) => {
+                                        encode_failures = 0;
                                         let seq = video_encoder.seq_header();
                                         if !seq.is_empty() {
                                             v_rb.update_video_seq_header(seq);
@@ -264,15 +371,45 @@ impl KloppingPipeline {
                                             v_rb.push_video(pkt);
                                         }
                                         frames_in_window += 1;
+                                        if error_shown && capture_failures == 0 {
+                                            v_status.lock().last_error = None;
+                                            error_shown = false;
+                                        }
                                     }
                                     Err(e) => {
-                                        tracing::warn!("Video encode error: {e}");
-                                        v_status.lock().last_error = Some(e.to_string());
+                                        encode_failures += 1;
+                                        tracing::warn!("Video encode error ({encode_failures}x): {e}");
+                                        report_error(e.to_string(), &mut error_shown);
+                                        if encode_failures >= ENCODE_ERRORS_BEFORE_REBUILD {
+                                            encode_failures = 0;
+                                            match HardwareVideoEncoder::new(
+                                                &d3d_clone.device,
+                                                &d3d_clone.context,
+                                                out_w,
+                                                out_h,
+                                                fps,
+                                                bitrate_bps,
+                                                codec,
+                                            ) {
+                                                Ok(new_enc) => {
+                                                    tracing::warn!("Hardware encoder rebuilt; replay buffer restarted");
+                                                    v_rb.restart_video_stream(new_enc.seq_header().to_vec());
+                                                    v_status.lock().encoder_name =
+                                                        new_enc.encoder_name().to_string();
+                                                    video_encoder = new_enc;
+                                                }
+                                                Err(e) => report_error(
+                                                    format!("Encoder failed and could not restart: {e}"),
+                                                    &mut error_shown,
+                                                ),
+                                            }
+                                        }
                                     }
                                 }
                             }
                             Err(e) => {
                                 tracing::warn!("GPU NV12 convert error: {e}");
+                                report_error(format!("GPU color conversion failed: {e}"), &mut error_shown);
                             }
                         }
                     }
@@ -289,8 +426,6 @@ impl KloppingPipeline {
 
         // Multi-track audio capture + per-track AAC encode thread (10ms chunks = 480 frames @ 48kHz),
         // strictly wall-clock locked to `start_epoch` so Alt-Tab stalls never desync audio from video.
-        // Each enabled audio source gets its own independent AAC encoder and output track so editing
-        // software (DaVinci Resolve, Premiere, etc.) imports every enabled source on its own track.
         let a_stop = stop.clone();
         let a_rb = self.replay_buffer.clone();
         let a_mixer = self.audio_mixer.clone();
@@ -298,6 +433,7 @@ impl KloppingPipeline {
         let audio_thread = std::thread::Builder::new()
             .name("klopping-audio-pipeline".into())
             .spawn(move || {
+                let sleeper = PreciseSleeper::new();
                 let mut encoders = initial_audio_encoders;
                 let mut total_samples: i64 = 0;
                 let chunk_frames = MIX_CHUNK_FRAMES as i64;
@@ -310,7 +446,7 @@ impl KloppingPipeline {
                     if total_samples + chunk_frames > target_samples {
                         let remaining_frames = (total_samples + chunk_frames) - target_samples;
                         let sleep_us = ((remaining_frames * 1_000_000) / sample_rate).clamp(500, 10_000) as u64;
-                        std::thread::sleep(Duration::from_micros(sleep_us));
+                        sleeper.sleep(Duration::from_micros(sleep_us));
                         continue;
                     }
 
@@ -318,33 +454,37 @@ impl KloppingPipeline {
                     // audio sample timestamps stay permanently aligned with video wall-clock PTS.
                     let mut chunks_this_wake = 0u32;
                     while total_samples + chunk_frames <= target_samples && chunks_this_wake < 50 {
-                        let track_chunks = a_mixer.pull_track_chunks_i16();
+                        let pulled = a_mixer.pull_chunks();
                         let pts_100ns = (total_samples * HNS_PER_SEC) / sample_rate;
                         total_samples += chunk_frames;
                         chunks_this_wake += 1;
 
-                        for chunk in track_chunks {
+                        let mut chunks: Vec<(&str, &str, &[i16])> =
+                            vec![(MASTER_TRACK_ID, MASTER_TRACK_NAME, &pulled.master_i16)];
+                        if pulled.tracks.len() > 1 {
+                            chunks.extend(
+                                pulled
+                                    .tracks
+                                    .iter()
+                                    .map(|t| (t.id.as_str(), t.name.as_str(), t.pcm_i16.as_slice())),
+                            );
+                        }
+
+                        for (id, name, pcm) in chunks {
                             let enc_pos = if let Some(pos) =
-                                encoders.iter().position(|(id, _, _)| id == &chunk.id)
+                                encoders.iter().position(|(eid, _, _)| eid == id)
                             {
                                 pos
-                            } else if let Ok(new_enc) = AacAudioEncoder::new() {
-                                let track_index = a_rb.ensure_audio_track(AudioTrackInfo {
-                                    id: chunk.id.clone(),
-                                    name: chunk.name.clone(),
-                                    user_data: new_enc.user_data().to_vec(),
-                                    sample_rate: MIX_SAMPLE_RATE,
-                                    channels: MIX_CHANNELS as u32,
-                                    avg_bytes_per_sec: new_enc.avg_bytes_per_sec(),
-                                });
-                                encoders.push((chunk.id.clone(), track_index, new_enc));
+                            } else if let Ok((new_enc, info)) = new_aac_track(id, name) {
+                                let track_index = a_rb.ensure_audio_track(info);
+                                encoders.push((id.to_string(), track_index, new_enc));
                                 encoders.len() - 1
                             } else {
                                 continue;
                             };
 
                             let (_, track_index, encoder) = &mut encoders[enc_pos];
-                            if let Ok(packets) = encoder.encode_pcm_i16(&chunk.pcm_i16, pts_100ns) {
+                            if let Ok(packets) = encoder.encode_pcm_i16(pcm, pts_100ns) {
                                 for mut pkt in packets {
                                     pkt.track_index = *track_index;
                                     a_rb.push_audio(pkt);
@@ -373,45 +513,75 @@ impl KloppingPipeline {
             st.running = false;
             st.measured_fps = 0.0;
         }
+        *self.active_app.lock() = None;
     }
 
-    /// Snapshot the GOP-aligned replay buffer, reset it for non-overlapping future clips,
-    /// and remux directly to disk in < 250ms.
+    /// Snapshot the GOP-aligned replay buffer and remux it straight to disk (no re-encode).
+    /// Depending on `clear_buffer_after_save`, the buffer is emptied afterwards so the next
+    /// clip never repeats footage, or kept so back-to-back saves may overlap.
     pub fn save_clip(&self, config: &KloppingConfig) -> Result<ClipMetadata> {
-        let snapshot = self
-            .replay_buffer
-            .snapshot_and_reset(Some(config.replay_duration_secs))
-            .ok_or_else(|| {
-                KloppingError::Encoder(
-                    "Replay buffer has no video frames yet — arm Instant Replay for a couple seconds first."
-                        .into(),
-                )
-            })?;
+        let telemetry = self.replay_buffer.telemetry();
+        if telemetry.video_packets == 0 {
+            return Err(KloppingError::Encoder(
+                "Replay buffer has no video frames yet — arm Instant Replay for a couple seconds first."
+                    .into(),
+            ));
+        }
 
         config.ensure_output_dir()?;
+        // MP4/MOV are written to a temp file and then rewritten with the index up front,
+        // so budget roughly twice the clip size plus a reserve.
+        let needed = (telemetry.memory_bytes as u64) * 2 + DISK_RESERVE_BYTES;
+        if let Some(free) = free_disk_bytes(&config.output_dir) {
+            if free < needed {
+                return Err(KloppingError::Encoder(format!(
+                    "Not enough disk space to save the clip: about {} needed, {} free on the clips drive.",
+                    format_bytes(needed),
+                    format_bytes(free)
+                )));
+            }
+        }
+
+        let snapshot = if config.clear_buffer_after_save {
+            self.replay_buffer
+                .snapshot_and_reset(Some(config.replay_duration_secs))
+        } else {
+            self.replay_buffer.snapshot(Some(config.replay_duration_secs))
+        }
+        .ok_or_else(|| {
+            KloppingError::Encoder("Replay buffer has no keyframe yet — try again in a second.".into())
+        })?;
+
+        let app_name = self.active_app.lock().clone();
         let rounded_secs = snapshot.duration_secs.round().max(1.0) as u32;
         let filename = generate_clip_filename(
             &config.quality_preset,
             config.fps,
             rounded_secs,
             config.container,
+            app_name.as_deref(),
         );
-        let full_path = config.output_dir.join(&filename);
+        let full_path = unique_clip_path(&config.output_dir, &filename);
+        let file_name = full_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or(filename);
 
         write_replay_clip(&snapshot, &full_path, config.container)?;
 
         let size_bytes = std::fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0);
-        self.overlay.show_clip_saved(format!("Saved {filename}"));
+        self.overlay.show_clip_saved(format!("Saved {file_name}"));
 
         Ok(ClipMetadata {
-            id: filename.clone(),
-            file_name: filename,
+            id: file_name.clone(),
+            file_name,
             file_path: full_path.to_string_lossy().to_string(),
             size_bytes,
             created_at: chrono::Utc::now(),
             quality_label: config.quality_preset.short_label().to_string(),
             format: config.container.label().to_string(),
             duration_hint_secs: Some(rounded_secs),
+            game_name: app_name.as_deref().and_then(sanitize_app_tag),
         })
     }
 }

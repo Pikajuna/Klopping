@@ -2145,16 +2145,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "klopping-hook"
-version = "0.1.0"
-dependencies = [
- "klopping-core",
- "parking_lot",
- "windows 0.58.0",
- "windows-core 0.58.0",
-]
-
-[[package]]
 name = "klopping-overlay"
 version = "0.1.0"
 dependencies = [

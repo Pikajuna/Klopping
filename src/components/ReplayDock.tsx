@@ -20,8 +20,6 @@ function targetLabel(config: KloppingConfig): string {
       return `Display ${config.captureTarget.index + 1}`;
     case "window":
       return config.captureTarget.processName;
-    case "gameHook":
-      return `${config.captureTarget.exeName} [HOOK]`;
   }
 }
 
@@ -78,13 +76,22 @@ export function ReplayDock({
         <div className="dock-status-text">
           <span className="dock-status-primary">
             {armed
-              ? `${targetLabel(config)} · ${Math.round(status?.measuredFps ?? config.fps)} FPS`
+              ? `${status?.activeApp ?? targetLabel(config)} · ${Math.round(status?.measuredFps ?? config.fps)} FPS`
               : targetLabel(config)}
           </span>
           <span className="dock-status-specs mono">
             {presetDimensions(config, status)} · {config.fps}fps · {codecLabel}/{containerLabel}
-            {armed ? ` · ${formatBytes(status?.buffer.memoryBytes ?? 0)}` : ""}
+            {armed && status ? (
+              <span
+                title="Replay buffer RAM now / estimated when the buffer is full"
+              >{` · RAM ${formatBytes(status.buffer.memoryBytes)} / ~${formatBytes(status.buffer.estimatedFullBytes)}`}</span>
+            ) : null}
           </span>
+          {armed && status?.lastError ? (
+            <span className="dock-status-error mono" role="status" title={status.lastError}>
+              ! {status.lastError}
+            </span>
+          ) : null}
         </div>
       </div>
 

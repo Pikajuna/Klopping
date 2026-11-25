@@ -36,6 +36,7 @@ pub struct AutoFullscreenSource {
     target_monitor_index: u32,
     active_source: Option<(u32, Box<dyn VideoFrameSource>)>,
     is_game_focused: bool,
+    focused_process: Option<String>,
     last_poll: Instant,
     width: u32,
     height: u32,
@@ -62,6 +63,7 @@ impl AutoFullscreenSource {
             target_monitor_index: primary_idx,
             active_source: None,
             is_game_focused: false,
+            focused_process: None,
             last_poll: Instant::now() - POLL_INTERVAL,
             width: init_w.max(320),
             height: init_h.max(240),
@@ -117,6 +119,7 @@ impl AutoFullscreenSource {
             }
             self.is_game_focused = true;
             self.target_monitor_index = detected.monitor_index;
+            self.focused_process = Some(detected.process_name);
         } else {
             if self.is_game_focused {
                 tracing::info!(
@@ -130,6 +133,7 @@ impl AutoFullscreenSource {
             }
             self.is_game_focused = false;
             if !self.pause_on_alt_tab {
+                self.focused_process = None;
                 self.target_monitor_index =
                     foreground_monitor_index().unwrap_or(self.primary_monitor_index);
             }
@@ -169,6 +173,10 @@ impl VideoFrameSource for AutoFullscreenSource {
         } else {
             Ok(None)
         }
+    }
+
+    fn active_app_name(&self) -> Option<String> {
+        self.focused_process.clone()
     }
 
     fn backend_name(&self) -> &'static str {

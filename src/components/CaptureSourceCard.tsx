@@ -1,4 +1,3 @@
-import { useRef } from "react";
 import { DitherCanvas } from "./DitherCanvas";
 import { SettingsBackdrop } from "./SettingsBackdrop";
 import {
@@ -17,8 +16,6 @@ interface CaptureSourceCardProps {
   onRefresh: () => void;
   onSelectTarget: (target: CaptureTarget) => void;
   onToggleOverlay: (enabled: boolean) => void;
-  onToggleHookMode: (enabled: boolean) => void;
-  onAttachHook: (pid: number, exeName: string) => void;
 }
 
 export function CaptureSourceCard({
@@ -28,41 +25,17 @@ export function CaptureSourceCard({
   onRefresh,
   onSelectTarget,
   onToggleOverlay,
-  onToggleHookMode,
-  onAttachHook,
 }: CaptureSourceCardProps) {
-  const hookDialogRef = useRef<HTMLDialogElement>(null);
-
-  const openHookConfirm = () => {
-    if (config.hookModeEnabled) {
-      onToggleHookMode(false);
-    } else {
-      hookDialogRef.current?.showModal();
-    }
-  };
-
-  const handleDialogClose = () => {
-    const dlg = hookDialogRef.current;
-    if (!dlg) return;
-    const val = dlg.returnValue;
-    dlg.returnValue = "";
-    if (val === "enable") {
-      onToggleHookMode(true);
-    }
-  };
-
   const isAutoFullscreen = config.captureTarget.kind === "autoFullscreen";
   const pauseOnAltTab =
     config.captureTarget.kind === "autoFullscreen" ? config.captureTarget.pauseOnAltTab : false;
 
   const activeTargetSummary =
     config.captureTarget.kind === "autoFullscreen"
-      ? `AUTO FULLSCREEN · WGC SAFE${config.captureTarget.pauseOnAltTab ? " · PAUSE ON ALT-TAB" : " · DESKTOP FALLBACK"}`
+      ? `AUTO FULLSCREEN · DXGI SAFE${config.captureTarget.pauseOnAltTab ? " · PAUSE ON ALT-TAB" : " · DESKTOP FALLBACK"}`
       : config.captureTarget.kind === "monitor"
         ? `DISPLAY ${config.captureTarget.index + 1} · DXGI + AUTO FULLSCREEN`
-        : config.captureTarget.kind === "window"
-          ? `WINDOW · ${config.captureTarget.processName}`
-          : `GAME HOOK · ${config.captureTarget.exeName}`;
+        : `WINDOW · ${config.captureTarget.processName}`;
 
   return (
     <div className="prefs-stage">
@@ -253,68 +226,9 @@ export function CaptureSourceCard({
               </button>
             </div>
 
-            <div className="pref-row">
-              <div className="pref-label-group">
-                <span className="pref-label">DX11 Exclusive Fullscreen Hook</span>
-                <span className="pref-hint">
-                  Non-anti-cheat titles only · Auto-blocked if Vanguard/EAC/BattlEye detected
-                </span>
-              </div>
-              <button
-                type="button"
-                className={`stl-btn ${config.hookModeEnabled ? "btn-warning" : "btn-secondary"}`}
-                aria-pressed={config.hookModeEnabled}
-                onClick={openHookConfirm}
-              >
-                {config.hookModeEnabled ? "[ENABLED]" : "[OFF]"}
-              </button>
-            </div>
           </div>
-
-          {config.hookModeEnabled && (
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12 }}>
-              {sources.windows.slice(0, 6).map((w) => (
-                <button
-                  key={`hook-${w.pid}-${w.hwnd}`}
-                  type="button"
-                  className="stl-btn btn-secondary"
-                  onClick={() => onAttachHook(w.pid, w.processName)}
-                >
-                  <PixelZap size={14} />
-                  <span>
-                    Hook {w.processName} ({w.pid})
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
         </section>
 
-        <dialog
-          ref={hookDialogRef}
-          className="studio-dialog"
-          aria-labelledby="hook-dialog-title"
-          onClose={handleDialogClose}
-        >
-          <div className="dialog-inner">
-            <h2 id="hook-dialog-title" className="dialog-title">
-              Enable DX11 Hook Mode?
-            </h2>
-            <p className="dialog-body">
-              Injects <code>klopping_hook.dll</code> for legacy exclusive-fullscreen DX11 games.
-              Keep disabled for kernel anti-cheat games (Vanguard, EAC, BattlEye).
-            </p>
-            <form method="dialog" className="dialog-actions">
-              <button type="submit" value="cancel" className="stl-btn btn-secondary" autoFocus>
-                Cancel
-              </button>
-              <span className="spacer" />
-              <button type="submit" value="enable" className="stl-btn btn-primary">
-                Enable
-              </button>
-            </form>
-          </div>
-        </dialog>
       </div>
       </div>
     </div>

@@ -1,3 +1,4 @@
+pub mod clip_reader;
 pub mod mf_encoder;
 pub mod mkv_writer;
 pub mod mp4_writer;

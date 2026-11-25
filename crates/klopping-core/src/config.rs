@@ -128,11 +128,6 @@ pub enum CaptureTarget {
         #[serde(rename = "processName")]
         process_name: String,
     },
-    GameHook {
-        pid: u32,
-        #[serde(rename = "exeName")]
-        exe_name: String,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,9 +161,14 @@ impl AudioSourceConfig {
     }
 }
 
+/// Bump when the on-disk config format changes and add a step to `migrate_config_json`.
+pub const CURRENT_CONFIG_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KloppingConfig {
+    #[serde(default)]
+    pub config_version: u32,
     pub capture_target: CaptureTarget,
     pub quality_preset: QualityPreset,
     pub fps: u32,
@@ -180,13 +180,34 @@ pub struct KloppingConfig {
     pub output_dir: PathBuf,
     pub clip_hotkey: String,
     pub overlay_enabled: bool,
-    pub hook_mode_enabled: bool,
     pub audio_sources: Vec<AudioSourceConfig>,
+    /// When true, saving a clip empties the replay buffer so the next clip never repeats
+    /// footage. When false, back-to-back saves may overlap.
+    #[serde(default = "default_true")]
+    pub clear_buffer_after_save: bool,
+    /// Arm the replay buffer automatically when Klopping starts.
+    #[serde(default = "default_true")]
+    pub auto_start_buffer: bool,
+    /// Launch Klopping (minimized to tray) when the user signs in to Windows.
+    #[serde(default)]
+    pub launch_on_startup: bool,
+    /// Play a short confirmation sound when a clip is saved.
+    #[serde(default = "default_true")]
+    pub play_save_sound: bool,
+    /// Auto-delete the oldest Klopping clips once the clips folder exceeds this many GB.
+    /// `0` disables automatic cleanup.
+    #[serde(default)]
+    pub max_storage_gb: u32,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for KloppingConfig {
     fn default() -> Self {
         Self {
+            config_version: CURRENT_CONFIG_VERSION,
             capture_target: CaptureTarget::Monitor {
                 index: 0,
                 name: "Primary Display".to_string(),
@@ -200,8 +221,12 @@ impl Default for KloppingConfig {
             output_dir: default_output_dir(),
             clip_hotkey: "Alt+F10".to_string(),
             overlay_enabled: true,
-            hook_mode_enabled: false,
             audio_sources: Vec::new(),
+            clear_buffer_after_save: true,
+            auto_start_buffer: true,
+            launch_on_startup: false,
+            play_save_sound: true,
+            max_storage_gb: 0,
         }
     }
 }
@@ -212,6 +237,8 @@ pub const MAX_REPLAY_DURATION_SECS: u32 = 1800;
 impl KloppingConfig {
     /// Postel's Law normalization: forgive noisy/out-of-range user inputs before persisting.
     pub fn normalize(&mut self) {
+        self.config_version = CURRENT_CONFIG_VERSION;
+        self.max_storage_gb = self.max_storage_gb.min(MAX_STORAGE_LIMIT_GB);
         self.fps = match self.fps {
             0..=45 => 30,
             46..=90 => 60,
@@ -242,14 +269,42 @@ impl KloppingConfig {
     }
 
     pub fn load_or_default() -> Self {
+        Self::load_with_report().0
+    }
+
+    /// Load the config from disk. Returns a user-facing warning when the existing file
+    /// could not be read; the broken file is preserved as a timestamped `.bak` so the next
+    /// save never silently destroys the user's settings.
+    pub fn load_with_report() -> (Self, Option<String>) {
         let path = config_file_path();
-        if let Ok(bytes) = std::fs::read(&path) {
-            if let Ok(mut cfg) = serde_json::from_slice::<KloppingConfig>(&bytes) {
-                cfg.normalize();
-                return cfg;
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) => {
+                return (
+                    Self::default(),
+                    Some(format!("Could not read settings ({e}); using defaults.")),
+                )
+            }
+        };
+        match parse_config_bytes(&bytes) {
+            Ok(cfg) => (cfg, None),
+            Err(err) => {
+                let backup = path.with_extension(format!(
+                    "json.bak-{}",
+                    chrono::Local::now().format("%Y%m%d-%H%M%S")
+                ));
+                let note = if std::fs::copy(&path, &backup).is_ok() {
+                    format!(
+                        "Settings file was unreadable ({err}). Backed it up to {} and loaded defaults.",
+                        backup.display()
+                    )
+                } else {
+                    format!("Settings file was unreadable ({err}); loaded defaults.")
+                };
+                (Self::default(), Some(note))
             }
         }
-        Self::default()
     }
 
     pub fn save(&self) -> Result<()> {
@@ -270,6 +325,49 @@ impl KloppingConfig {
         std::fs::create_dir_all(&self.output_dir)?;
         Ok(&self.output_dir)
     }
+}
+
+pub const MAX_STORAGE_LIMIT_GB: u32 = 10_000;
+
+/// Parse config JSON, migrating older on-disk formats first.
+pub fn parse_config_bytes(bytes: &[u8]) -> std::result::Result<KloppingConfig, serde_json::Error> {
+    let mut value: serde_json::Value = serde_json::from_slice(bytes)?;
+    migrate_config_json(&mut value);
+    let mut cfg: KloppingConfig = serde_json::from_value(value)?;
+    cfg.normalize();
+    Ok(cfg)
+}
+
+/// Upgrade an older config JSON document in place to `CURRENT_CONFIG_VERSION`.
+pub fn migrate_config_json(value: &mut serde_json::Value) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    let version = obj
+        .get("configVersion")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    if version < 2 {
+        // v2 removed the injected-DLL "game hook" capture mode.
+        obj.remove("hookModeEnabled");
+        let is_hook_target = obj
+            .get("captureTarget")
+            .and_then(|t| t.get("kind"))
+            .and_then(|k| k.as_str())
+            == Some("gameHook");
+        if is_hook_target {
+            obj.insert(
+                "captureTarget".into(),
+                serde_json::json!({ "kind": "autoFullscreen", "pauseOnAltTab": false }),
+            );
+        }
+    }
+
+    obj.insert(
+        "configVersion".into(),
+        serde_json::Value::from(CURRENT_CONFIG_VERSION),
+    );
 }
 
 pub fn default_output_dir() -> PathBuf {
@@ -330,5 +428,54 @@ mod tests {
         assert_eq!(cfg.replay_duration_secs, MAX_REPLAY_DURATION_SECS);
         assert_eq!(cfg.clip_hotkey, "Alt+F10");
         assert_eq!(cfg.audio_sources[0].volume, 2.0);
+    }
+
+    #[test]
+    fn migrates_v1_game_hook_config_to_auto_fullscreen() {
+        let v1 = serde_json::json!({
+            "captureTarget": { "kind": "gameHook", "pid": 1234, "exeName": "game.exe" },
+            "qualityPreset": { "type": "qhd2k" },
+            "fps": 60,
+            "codec": "h264",
+            "customBitrateKbps": null,
+            "replayDurationSecs": 45,
+            "outputDir": "C:/Clips",
+            "clipHotkey": "Alt+F10",
+            "overlayEnabled": true,
+            "hookModeEnabled": true,
+            "audioSources": []
+        });
+        let cfg = parse_config_bytes(&serde_json::to_vec(&v1).unwrap()).expect("v1 parses");
+        assert_eq!(
+            cfg.capture_target,
+            CaptureTarget::AutoFullscreen {
+                pause_on_alt_tab: false
+            }
+        );
+        assert_eq!(cfg.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(cfg.replay_duration_secs, 45);
+        assert!(cfg.clear_buffer_after_save);
+        assert!(cfg.auto_start_buffer);
+        assert!(!cfg.launch_on_startup);
+        assert_eq!(cfg.max_storage_gb, 0);
+    }
+
+    #[test]
+    fn config_roundtrips_through_json() {
+        let mut cfg = KloppingConfig {
+            max_storage_gb: 50,
+            clear_buffer_after_save: false,
+            ..Default::default()
+        };
+        cfg.normalize();
+        let bytes = serde_json::to_vec(&cfg).unwrap();
+        let back = parse_config_bytes(&bytes).unwrap();
+        assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn garbage_config_is_an_error_not_a_panic() {
+        assert!(parse_config_bytes(b"{ not json").is_err());
+        assert!(parse_config_bytes(br#"{"fps": "sixty"}"#).is_err());
     }
 }

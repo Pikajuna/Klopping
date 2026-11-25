@@ -21,7 +21,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO,
     MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_USER_DATA, MF_MT_VIDEO_NOMINAL_RANGE,
     MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_OPENMODE_DELETE_IF_EXIST,
-    MF_TRANSCODE_CONTAINERTYPE,
+    MF_SINK_WRITER_DISABLE_THROTTLING, MF_TRANSCODE_CONTAINERTYPE,
 };
 
 fn pack_u64(hi: u32, lo: u32) -> u64 {
@@ -96,9 +96,11 @@ fn write_to_path_rw(snapshot: &ReplaySnapshot, file_path: &Path) -> Result<()> {
         .map_err(|e| map_step("MFCreateFile(READWRITE)", e))?;
 
         let mut attrs: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut attrs, 1).map_err(|e| map_step("MFCreateAttributes", e))?;
+        MFCreateAttributes(&mut attrs, 2).map_err(|e| map_step("MFCreateAttributes", e))?;
         let attrs = attrs.ok_or_else(|| KloppingError::Encoder("Attrs None".into()))?;
         let _ = attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4);
+        // Never block WriteSample on MF's real-time pacing/throttling when remuxing a full replay buffer.
+        let _ = attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
 
         let writer: IMFSinkWriter =
             MFCreateSinkWriterFromURL(PCWSTR::null(), &byte_stream, &attrs)
@@ -200,6 +202,8 @@ fn write_to_path_rw(snapshot: &ReplaySnapshot, file_path: &Path) -> Result<()> {
         let mut a_indices = vec![0usize; snapshot.audio_tracks.len()];
         let mut last_v_pts: i64 = -1;
         let mut last_a_pts = vec![-1i64; snapshot.audio_tracks.len()];
+        let mut v_eos_sent = false;
+        let mut a_eos_sent = vec![false; snapshot.audio_tracks.len()];
 
         // Interleave video and all audio tracks in timestamp order for optimal MP4 chunk layout
         loop {
@@ -232,37 +236,56 @@ fn write_to_path_rw(snapshot: &ReplaySnapshot, file_path: &Path) -> Result<()> {
                 Some(NextStream::Video(_)) => {
                     let pkt = &snapshot.video_packets[v_idx];
                     v_idx += 1;
-                    if pkt.data.is_empty() {
-                        continue;
+                    if !pkt.data.is_empty() {
+                        let mut pts = (pkt.pts_100ns - base_pts).max(0);
+                        if pts <= last_v_pts {
+                            pts = last_v_pts + 1;
+                        }
+                        last_v_pts = pts;
+                        let sample = build_sample(
+                            &pkt.data,
+                            pts,
+                            pkt.duration_100ns.max(1),
+                            pkt.is_keyframe,
+                        )?;
+                        writer
+                            .WriteSample(video_stream_idx, &sample)
+                            .map_err(|e| map_step("WriteSample(video)", e))?;
                     }
-                    let mut pts = (pkt.pts_100ns - base_pts).max(0);
-                    if pts <= last_v_pts {
-                        pts = last_v_pts + 1;
+                    if v_idx == snapshot.video_packets.len() && !v_eos_sent {
+                        let _ = writer.NotifyEndOfSegment(video_stream_idx);
+                        v_eos_sent = true;
                     }
-                    last_v_pts = pts;
-                    let sample =
-                        build_sample(&pkt.data, pts, pkt.duration_100ns.max(1), pkt.is_keyframe)?;
-                    writer
-                        .WriteSample(video_stream_idx, &sample)
-                        .map_err(|e| map_step("WriteSample(video)", e))?;
                 }
                 Some(NextStream::Audio(t, _)) => {
                     let pkt = &snapshot.audio_tracks[t].packets[a_indices[t]];
                     a_indices[t] += 1;
-                    if pkt.data.is_empty() {
-                        continue;
+                    if !pkt.data.is_empty() {
+                        let mut pts = (pkt.pts_100ns - base_pts).max(0);
+                        if pts <= last_a_pts[t] {
+                            pts = last_a_pts[t] + 1;
+                        }
+                        last_a_pts[t] = pts;
+                        // Every AAC frame is a clean sync point
+                        let sample = build_sample(&pkt.data, pts, pkt.duration_100ns.max(1), true)?;
+                        writer
+                            .WriteSample(audio_stream_indices[t], &sample)
+                            .map_err(|e| map_step(&format!("WriteSample(audio #{t})"), e))?;
                     }
-                    let mut pts = (pkt.pts_100ns - base_pts).max(0);
-                    if pts <= last_a_pts[t] {
-                        pts = last_a_pts[t] + 1;
+                    if a_indices[t] == snapshot.audio_tracks[t].packets.len() && !a_eos_sent[t] {
+                        let _ = writer.NotifyEndOfSegment(audio_stream_indices[t]);
+                        a_eos_sent[t] = true;
                     }
-                    last_a_pts[t] = pts;
-                    // Every AAC frame is a clean sync point
-                    let sample = build_sample(&pkt.data, pts, pkt.duration_100ns.max(1), true)?;
-                    writer
-                        .WriteSample(audio_stream_indices[t], &sample)
-                        .map_err(|e| map_step(&format!("WriteSample(audio #{t})"), e))?;
                 }
+            }
+        }
+
+        if !v_eos_sent {
+            let _ = writer.NotifyEndOfSegment(video_stream_idx);
+        }
+        for (t, &idx) in audio_stream_indices.iter().enumerate() {
+            if !a_eos_sent[t] {
+                let _ = writer.NotifyEndOfSegment(idx);
             }
         }
 
@@ -878,5 +901,111 @@ mod tests {
         assert_eq!(&ftyp_hdr[8..12], b"qt  ");
         drop(mf);
         let _ = std::fs::remove_file(&mov_path);
+    }
+
+    #[test]
+    fn writes_full_50s_custom_buffer_with_unbalanced_audio_tracks_without_hanging() {
+        use crate::replay_buffer::{EncodedAudioPacket, ReplayBuffer};
+        use crate::HNS_PER_SEC;
+
+        let mut aac = AacAudioEncoder::new().expect("AAC encoder should init on Windows");
+        let silence = vec![0i16; 480 * 2];
+        let mut sample_aac = Vec::new();
+        for i in 0..100i64 {
+            sample_aac.extend(aac.encode_pcm_i16(&silence, i * 100_000).unwrap());
+        }
+        let aac_payload = sample_aac.last().unwrap().data.clone();
+        let aac_dur = sample_aac.last().unwrap().duration_100ns;
+
+        let sps_pps: Vec<u8> = vec![
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x32, 0xD9, 0x00, 0xA0, 0x47, 0xFE, 0xB8,
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+        ];
+        let mut idr = Vec::with_capacity(4 * 1024);
+        idr.extend_from_slice(&sps_pps);
+        idr.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x33]);
+        idr.resize(4 * 1024, 0xAA);
+        let idr_bytes = Bytes::from(idr);
+
+        let mut p_frame = vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x24, 0x6C];
+        p_frame.resize(2 * 1024, 0xBB);
+        let p_bytes = Bytes::from(p_frame);
+
+        let t1 = AudioTrackInfo {
+            id: "sys".into(),
+            name: "Desktop Audio".into(),
+            user_data: aac.user_data().to_vec(),
+            sample_rate: 48_000,
+            channels: 2,
+            avg_bytes_per_sec: aac.avg_bytes_per_sec(),
+        };
+        let t2 = AudioTrackInfo {
+            id: "mic".into(),
+            name: "Microphone".into(),
+            user_data: aac.user_data().to_vec(),
+            sample_rate: 48_000,
+            channels: 2,
+            avg_bytes_per_sec: aac.avg_bytes_per_sec(),
+        };
+
+        let rb = ReplayBuffer::new(50);
+        rb.configure(
+            StreamHeaderInfo {
+                width: 1920,
+                height: 1080,
+                fps: 120,
+                bitrate_bps: 29_000_000,
+                codec: VideoCodec::H264,
+                video_seq_header: sps_pps,
+                audio_tracks: vec![t1, t2],
+            },
+            50,
+        );
+
+        // Fill 55 seconds @ 120fps so the 50s custom buffer fills and evicts; track 1 ends at 10s.
+        let frame_dur = HNS_PER_SEC / 120;
+        let mut a_pts = 0i64;
+        for f in 0..(55 * 120i64) {
+            let v_pts = f * frame_dur;
+            let is_kf = f % 120 == 0;
+            rb.push_video(EncodedVideoPacket {
+                pts_100ns: v_pts,
+                duration_100ns: frame_dur,
+                is_keyframe: is_kf,
+                data: if is_kf { idr_bytes.clone() } else { p_bytes.clone() },
+            });
+            while a_pts <= v_pts {
+                rb.push_audio(EncodedAudioPacket {
+                    track_index: 0,
+                    pts_100ns: a_pts,
+                    duration_100ns: aac_dur,
+                    data: aac_payload.clone(),
+                });
+                if a_pts < 10 * HNS_PER_SEC {
+                    rb.push_audio(EncodedAudioPacket {
+                        track_index: 1,
+                        pts_100ns: a_pts,
+                        duration_100ns: aac_dur,
+                        data: aac_payload.clone(),
+                    });
+                }
+                a_pts += aac_dur;
+            }
+        }
+
+        let snap = rb.snapshot_and_reset(Some(50)).expect("50s snapshot must exist");
+        assert!(snap.duration_secs >= 49.5 && snap.duration_secs <= 52.5);
+        assert_eq!(snap.audio_tracks.len(), 2);
+
+        let out_path = std::env::temp_dir().join("klopping_full_50s_unbalanced_test.mp4");
+        let _ = std::fs::remove_file(&out_path);
+        write_replay_mp4(&snap, &out_path).expect("50s MP4 remux must complete without hanging");
+
+        let mut f = File::open(&out_path).unwrap();
+        let len = f.metadata().unwrap().len();
+        let boxes = read_top_level_boxes(&mut f, len).expect("valid MP4 boxes");
+        assert!(boxes.iter().position(|b| &b.kind == b"moov") < boxes.iter().position(|b| &b.kind == b"mdat"));
+        drop(f);
+        let _ = std::fs::remove_file(&out_path);
     }
 }

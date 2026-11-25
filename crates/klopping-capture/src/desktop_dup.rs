@@ -284,6 +284,10 @@ impl VideoFrameSource for DesktopDuplicationSource {
         }
     }
 
+    fn active_app_name(&self) -> Option<String> {
+        crate::auto_fullscreen::detect_foreground_fullscreen().map(|d| d.process_name)
+    }
+
     fn backend_name(&self) -> &'static str {
         if self.wgc_fallback.is_some() {
             "Windows Graphics Capture (Safe Fallback)"
