@@ -492,6 +492,22 @@ fn seed_default_audio_sources(cfg: &mut KloppingConfig) {
     }
 }
 
+static LAUNCH_REVEALED: AtomicBool = AtomicBool::new(false);
+
+/// Show the window once at launch (unless started minimized to the tray).
+fn reveal_on_launch(app: &AppHandle) {
+    if system::launched_minimized() || LAUNCH_REVEALED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    show_main_window(app);
+}
+
+/// Called by the UI after its first render.
+#[tauri::command]
+fn app_ready(app: AppHandle) {
+    reveal_on_launch(&app);
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -525,6 +541,12 @@ pub fn run() {
     };
 
     tauri::Builder::default()
+        // Must be registered first: a second launch (e.g. double-clicking the shortcut while
+        // Klopping sits in the tray) focuses the running copy and exits, instead of starting a
+        // second capture pipeline that fights over the clip hotkey.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            show_main_window(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -553,12 +575,15 @@ pub fn run() {
                 }
             }
 
-            // The window starts hidden (tauri.conf.json) so a startup launch never flashes.
+            // The window starts hidden (tauri.conf.json). The UI calls `app_ready` after its
+            // first render so the window appears fully drawn; this fallback shows it anyway if
+            // the UI never reports in. Startup launches (`--minimized`) stay in the tray.
             if !system::launched_minimized() {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                    reveal_on_launch(&handle);
+                });
             }
 
             // Register Clip Save global hotkey
@@ -659,6 +684,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
+            app_ready,
             take_startup_warning,
             update_config,
             set_hotkey_capture_mode,
