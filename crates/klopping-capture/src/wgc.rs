@@ -3,7 +3,8 @@ use crate::{CapturedFrame, VideoFrameSource};
 use klopping_core::{KloppingError, Result};
 use windows::core::Interface;
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFramePool, GraphicsCaptureAccess, GraphicsCaptureAccessKind,
+    GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -18,6 +19,20 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+
+/// Ask Windows (once per process) to allow capture without the yellow highlight border.
+/// Unpackaged desktop apps are granted this without a prompt on Windows 11.
+fn request_borderless_access() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let result = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
+            .and_then(|op| op.get());
+        match result {
+            Ok(status) => tracing::debug!("WGC borderless access: {status:?}"),
+            Err(e) => tracing::warn!("WGC borderless access request failed: {e}"),
+        }
+    });
+}
 
 pub struct WgcCaptureSource {
     d3d: D3DContext,
@@ -95,7 +110,11 @@ impl WgcCaptureSource {
         let session = frame_pool
             .CreateCaptureSession(&item)
             .map_err(|e| KloppingError::Capture(format!("CreateCaptureSession failed: {e}")))?;
-        let _ = session.SetIsBorderRequired(false);
+        // Windows ignores IsBorderRequired=false unless borderless access was granted first.
+        request_borderless_access();
+        if let Err(e) = session.SetIsBorderRequired(false) {
+            tracing::warn!("WGC SetIsBorderRequired(false) failed: {e}");
+        }
         let _ = session.SetIsCursorCaptureEnabled(true);
         session
             .StartCapture()
