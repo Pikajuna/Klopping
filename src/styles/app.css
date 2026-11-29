@@ -87,16 +87,19 @@ body,
 .brand-logo {
   width: 26px;
   height: 26px;
-  border-radius: var(--stl-radius-xs);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: var(--accent);
-  color: var(--accent-contrast);
-  border: 1px solid var(--border-strong);
-  box-shadow: 2px 2px 0 var(--pixel-shadow);
+  color: var(--accent);
+  filter: drop-shadow(2px 2px 0 var(--pixel-shadow));
   flex-shrink: 0;
-  overflow: hidden;
+}
+
+@media (forced-colors: active) {
+  .brand-logo {
+    color: CanvasText;
+    filter: none;
+  }
 }
 
 .visually-hidden:where(:not(:focus-within, :active)) {

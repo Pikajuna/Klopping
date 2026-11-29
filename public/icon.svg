@@ -1,53 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges">
-  <rect width="16" height="16" fill="#060606" />
-  <!-- Subtle 1-bit Bayer corner dither accents -->
-  <g fill="#2C2C2C">
-    <rect x="0" y="0" width="1" height="1" />
-    <rect x="2" y="0" width="1" height="1" />
-    <rect x="1" y="1" width="1" height="1" />
-    <rect x="0" y="2" width="1" height="1" />
-    <rect x="15" y="0" width="1" height="1" />
-    <rect x="13" y="0" width="1" height="1" />
-    <rect x="14" y="1" width="1" height="1" />
-    <rect x="15" y="2" width="1" height="1" />
-    <rect x="0" y="15" width="1" height="1" />
-    <rect x="2" y="15" width="1" height="1" />
-    <rect x="1" y="14" width="1" height="1" />
-    <rect x="0" y="13" width="1" height="1" />
-    <rect x="15" y="15" width="1" height="1" />
-    <rect x="13" y="15" width="1" height="1" />
-    <rect x="14" y="14" width="1" height="1" />
-    <rect x="15" y="13" width="1" height="1" />
-  </g>
-  <!-- Crisp 1-bit Klopping pixel diamond-in-square mark -->
-  <g fill="#F4F4F4">
-    <rect x="7" y="1" width="2" height="1" />
-    <rect x="6" y="2" width="1" height="1" />
-    <rect x="9" y="2" width="1" height="1" />
-    <rect x="5" y="3" width="1" height="1" />
-    <rect x="10" y="3" width="1" height="1" />
-    <rect x="4" y="4" width="8" height="1" />
-    <rect x="3" y="5" width="2" height="1" />
-    <rect x="11" y="5" width="2" height="1" />
-    <rect x="2" y="6" width="1" height="1" />
-    <rect x="4" y="6" width="1" height="4" />
-    <rect x="11" y="6" width="1" height="4" />
-    <rect x="13" y="6" width="1" height="1" />
-    <rect x="1" y="7" width="1" height="2" />
-    <rect x="14" y="7" width="1" height="2" />
-    <rect x="2" y="9" width="1" height="1" />
-    <rect x="13" y="9" width="1" height="1" />
-    <rect x="3" y="10" width="2" height="1" />
-    <rect x="11" y="10" width="2" height="1" />
-    <rect x="4" y="11" width="8" height="1" />
-    <rect x="5" y="12" width="1" height="1" />
-    <rect x="10" y="12" width="1" height="1" />
-    <rect x="6" y="13" width="1" height="1" />
-    <rect x="9" y="13" width="1" height="1" />
-    <rect x="7" y="14" width="2" height="1" />
-    <!-- Center pixel diamond -->
-    <rect x="7" y="6" width="2" height="1" />
-    <rect x="6" y="7" width="4" height="2" />
-    <rect x="7" y="9" width="2" height="1" />
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <style>
+    .rim { fill: #0c0c0c; }
+    .block { fill: #f4f4f4; }
+    .cut { fill: #060606; }
+    @media (prefers-color-scheme: light) {
+      .rim { fill: #0c0c0c; }
+      .block { fill: #0c0c0c; }
+      .cut { fill: #f4f4ef; }
+    }
+  </style>
+  <path class="rim" d="M16 5H59V48L48 59H5V16Z" />
+  <path class="block" d="M16.5 6H58V47.5L47.5 58H6V16.5Z" />
+  <path class="cut" d="M16.5 16.5H27V28.75L39.25 16.5H47.5V22.25L37.75 32L47.5 41.75V47.5H39.25L27 35.25V47.5H16.5Z" />
 </svg>

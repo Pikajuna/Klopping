@@ -1,5 +1,7 @@
 # Klopping
 
+![Klopping — Instant RAM-replay game clipper for Windows](.github/assets/banner.jpg)
+
 Instant-replay game clipper for Windows. Klopping keeps the last few seconds to 30
 minutes of gameplay in memory and writes a clip to disk the moment you press the hotkey
 (default `Alt+F10`), without re-encoding.
