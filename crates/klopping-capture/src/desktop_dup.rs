@@ -1,5 +1,4 @@
 use crate::d3d::D3DContext;
-use crate::wgc::WgcCaptureSource;
 use crate::{CapturedFrame, VideoFrameSource};
 use klopping_core::{KloppingError, Result};
 use std::collections::VecDeque;
@@ -13,24 +12,30 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic};
 
-const RECOVER_RETRY_INTERVAL: Duration = Duration::from_millis(50);
-// Allow up to ~3 seconds (60 * 50ms) for exclusive-fullscreen Alt-Tab mode switches
-// before ever considering a WGC fallback.
-const MAX_RECOVER_FAILURES_BEFORE_WGC_FALLBACK: u32 = 60;
+// Re-creating the duplication (DuplicateOutput) while an exclusive-fullscreen game is still
+// switching display modes after Alt-Tab can leave the game stuck on a black screen. So after
+// the duplication is lost, re-creation waits until the foreground window has stayed the same
+// (and not minimized) for FOREGROUND_SETTLE, and is tried at most once per RECOVER_RETRY_INTERVAL.
+const RECOVER_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+const FOREGROUND_SETTLE: Duration = Duration::from_millis(1500);
 // Games in exclusive fullscreen (Minecraft: Java Edition with OpenGL or Vulkan, and other
 // Vulkan/OpenGL titles that are not presented through DXGI flip) can invalidate the
 // duplication over and over even though re-creating it succeeds. Every DuplicateOutput call
 // forces a display mode / composition change on the game, so a tight lose-recreate loop
 // shows up as heavy in-game stutter. When the duplication is lost this many times inside
-// the window below, capture switches to WGC for a while.
+// the window below, re-creation pauses for a cooldown instead.
+//
+// Capture never switches to Windows Graphics Capture here: for monitor capture Windows
+// draws its yellow capture border even when borderless access is granted.
 const ACCESS_LOST_CHURN_LIMIT: usize = 4;
 const ACCESS_LOST_CHURN_WINDOW: Duration = Duration::from_secs(10);
-// How long the WGC fallback stays before DXGI duplication is tried again. It doubles each
-// time duplication fails again, so a game that always breaks it is only disturbed rarely,
-// while a one-off burst (a few quick Alt-Tabs) does not leave WGC on for the whole session.
-const WGC_FALLBACK_FIRST_RETRY: Duration = Duration::from_secs(30);
-const WGC_FALLBACK_MAX_RETRY: Duration = Duration::from_secs(600);
+// Cooldown before re-creating the duplication after churn. It doubles each time churn comes
+// back, and resets once the duplication has stayed alive for CHURN_RESET_AFTER.
+const CHURN_FIRST_COOLDOWN: Duration = Duration::from_secs(1);
+const CHURN_MAX_COOLDOWN: Duration = Duration::from_secs(8);
+const CHURN_RESET_AFTER: Duration = Duration::from_secs(30);
 
 pub struct DesktopDuplicationSource {
     d3d: D3DContext,
@@ -51,9 +56,14 @@ pub struct DesktopDuplicationSource {
     consecutive_recover_failures: u32,
     last_recover_attempt: Instant,
     access_lost_times: VecDeque<Instant>,
-    wgc_fallback: Option<WgcCaptureSource>,
-    wgc_retry_at: Instant,
-    wgc_retry_backoff: Duration,
+    /// No re-creation before this instant (set after churn).
+    cooldown_until: Instant,
+    churn_cooldown: Duration,
+    /// When the current duplication was created, to reset the churn backoff once stable.
+    duplication_since: Instant,
+    /// Foreground window seen while waiting to re-create, and since when it has been there.
+    settle_hwnd: isize,
+    settle_since: Instant,
 }
 
 unsafe impl Send for DesktopDuplicationSource {}
@@ -82,9 +92,11 @@ impl DesktopDuplicationSource {
             consecutive_recover_failures: 0,
             last_recover_attempt: Instant::now() - RECOVER_RETRY_INTERVAL,
             access_lost_times: VecDeque::new(),
-            wgc_fallback: None,
-            wgc_retry_at: Instant::now(),
-            wgc_retry_backoff: WGC_FALLBACK_FIRST_RETRY,
+            cooldown_until: Instant::now(),
+            churn_cooldown: CHURN_FIRST_COOLDOWN,
+            duplication_since: Instant::now(),
+            settle_hwnd: 0,
+            settle_since: Instant::now(),
         })
     }
 
@@ -154,6 +166,29 @@ impl DesktopDuplicationSource {
         self.frame_held = false;
     }
 
+    /// True once the foreground window has stayed the same, and not minimized, for
+    /// FOREGROUND_SETTLE: an Alt-Tab into an exclusive-fullscreen game has then finished.
+    fn foreground_settled(&mut self) -> bool {
+        let (hwnd, minimized) = unsafe {
+            let hwnd = GetForegroundWindow();
+            (hwnd.0 as isize, !hwnd.0.is_null() && IsIconic(hwnd).as_bool())
+        };
+        let now = Instant::now();
+        if hwnd != self.settle_hwnd || minimized || hwnd == 0 {
+            self.settle_hwnd = hwnd;
+            self.settle_since = now;
+            return false;
+        }
+        now.duration_since(self.settle_since) >= FOREGROUND_SETTLE
+    }
+
+    /// Release the duplication after it was lost and start waiting for things to settle.
+    fn on_duplication_lost(&mut self) {
+        self.release_duplication();
+        self.settle_hwnd = 0;
+        self.settle_since = Instant::now();
+    }
+
     fn recover(&mut self) -> Result<()> {
         // CRITICAL: Drop the old IDXGIOutputDuplication COM object and flush the D3D11 context
         // BEFORE calling DuplicateOutput1 again, otherwise DXGI fails with
@@ -169,60 +204,9 @@ impl DesktopDuplicationSource {
         self.height = height;
         self.hmonitor = hmonitor;
         self.duplication = Some(duplication);
+        self.duplication_since = Instant::now();
         self.consecutive_recover_failures = 0;
         Ok(())
-    }
-
-    fn try_activate_wgc_fallback(&mut self, reason: &str) -> bool {
-        self.release_duplication();
-        match WgcCaptureSource::for_monitor(&self.d3d, self.monitor_index) {
-            Ok(wgc) => {
-                let (w, h) = wgc.dimensions();
-                self.width = w;
-                self.height = h;
-                self.wgc_fallback = Some(wgc);
-                self.wgc_retry_at = Instant::now() + self.wgc_retry_backoff;
-                tracing::warn!(
-                    "{reason}; using WGC monitor capture, retrying DXGI duplication in {:?}",
-                    self.wgc_retry_backoff
-                );
-                self.wgc_retry_backoff = (self.wgc_retry_backoff * 2).min(WGC_FALLBACK_MAX_RETRY);
-                true
-            }
-            Err(e) => {
-                tracing::warn!("WGC monitor fallback failed: {e}");
-                false
-            }
-        }
-    }
-
-    /// While on the WGC fallback, periodically try to go back to DXGI duplication.
-    fn maybe_leave_wgc_fallback(&mut self) {
-        if self.wgc_fallback.is_none() || Instant::now() < self.wgc_retry_at {
-            return;
-        }
-        match Self::init_duplication(&self.d3d, self.monitor_index) {
-            Ok((duplication, hmonitor, width, height)) => {
-                tracing::info!("DXGI duplication available again; leaving WGC fallback");
-                self.wgc_fallback = None;
-                self.duplication = Some(duplication);
-                self.hmonitor = hmonitor;
-                self.width = width;
-                self.height = height;
-                self.has_initial_frame = false;
-                self.current_tex = None;
-                self.access_lost_times.clear();
-                self.consecutive_recover_failures = 0;
-            }
-            Err(e) => {
-                self.wgc_retry_at = Instant::now() + self.wgc_retry_backoff;
-                tracing::debug!(
-                    "DXGI duplication still unavailable ({e}); next retry in {:?}",
-                    self.wgc_retry_backoff
-                );
-                self.wgc_retry_backoff = (self.wgc_retry_backoff * 2).min(WGC_FALLBACK_MAX_RETRY);
-            }
-        }
     }
 
     fn current_frame(&self, updated: bool) -> Option<CapturedFrame> {
@@ -278,36 +262,34 @@ impl DesktopDuplicationSource {
 
 impl VideoFrameSource for DesktopDuplicationSource {
     fn dimensions(&self) -> (u32, u32) {
-        if let Some(wgc) = &self.wgc_fallback {
-            wgc.dimensions()
-        } else {
-            (self.width, self.height)
-        }
+        (self.width, self.height)
     }
 
     fn next_frame(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
-        self.maybe_leave_wgc_fallback();
-        if let Some(wgc) = &mut self.wgc_fallback {
-            return wgc.next_frame(timeout_ms);
-        }
-
         // If duplication was released due to Alt-Tab / display mode switch, retry cleanly.
         if self.duplication.is_none() {
-            if self.last_recover_attempt.elapsed() < RECOVER_RETRY_INTERVAL {
+            // Always track the foreground window, so the settle time counts from the moment
+            // the Alt-Tab really ended.
+            let settled = self.foreground_settled();
+            if !settled
+                || Instant::now() < self.cooldown_until
+                || self.last_recover_attempt.elapsed() < RECOVER_RETRY_INTERVAL
+            {
                 return Ok(None);
             }
             self.last_recover_attempt = Instant::now();
             if let Err(err) = self.recover() {
-                self.consecutive_recover_failures += 1;
-                if self.consecutive_recover_failures >= MAX_RECOVER_FAILURES_BEFORE_WGC_FALLBACK {
-                    let reason = format!("DXGI Desktop Duplication recovery timed out ({err})");
-                    if self.try_activate_wgc_fallback(&reason) {
-                        return Ok(None);
-                    }
-                    self.consecutive_recover_failures = 0;
+                self.consecutive_recover_failures =
+                    self.consecutive_recover_failures.saturating_add(1);
+                if self.consecutive_recover_failures == 5 {
+                    tracing::warn!("DXGI Desktop Duplication recovery still failing ({err})");
                 }
             }
             return Ok(None);
+        }
+
+        if self.duplication_since.elapsed() >= CHURN_RESET_AFTER {
+            self.churn_cooldown = CHURN_FIRST_COOLDOWN;
         }
 
         let dup = self.duplication.clone().unwrap();
@@ -351,7 +333,7 @@ impl VideoFrameSource for DesktopDuplicationSource {
                     || e.code() == DXGI_ERROR_SESSION_DISCONNECTED =>
             {
                 tracing::info!(
-                    "DXGI desktop duplication invalidated ({}); releasing and recovering...",
+                    "DXGI desktop duplication invalidated ({}); releasing, re-creating once settled",
                     e.code()
                 );
                 let now = Instant::now();
@@ -364,22 +346,19 @@ impl VideoFrameSource for DesktopDuplicationSource {
                     self.access_lost_times.pop_front();
                 }
                 if self.access_lost_times.len() >= ACCESS_LOST_CHURN_LIMIT {
-                    let reason = format!(
+                    tracing::warn!(
                         "DXGI duplication lost {} times in {:?} (the game keeps invalidating it, \
-                         e.g. Vulkan/OpenGL exclusive fullscreen)",
+                         e.g. Vulkan/OpenGL exclusive fullscreen); pausing re-creation for {:?}",
                         self.access_lost_times.len(),
-                        ACCESS_LOST_CHURN_WINDOW
+                        ACCESS_LOST_CHURN_WINDOW,
+                        self.churn_cooldown
                     );
                     self.access_lost_times.clear();
-                    if self.try_activate_wgc_fallback(&reason) {
-                        return Ok(None);
-                    }
+                    self.cooldown_until = now + self.churn_cooldown;
+                    self.churn_cooldown = (self.churn_cooldown * 2).min(CHURN_MAX_COOLDOWN);
                 }
-                self.last_recover_attempt = now;
-                if let Err(rec_err) = self.recover() {
-                    tracing::debug!("DXGI immediate recover deferred (mode switch in progress): {rec_err}");
-                    self.consecutive_recover_failures += 1;
-                }
+                // No immediate re-creation: wait until the mode switch has settled.
+                self.on_duplication_lost();
                 Ok(None)
             }
             Err(e) => Err(KloppingError::Capture(format!("AcquireNextFrame error: {e}"))),
@@ -391,10 +370,6 @@ impl VideoFrameSource for DesktopDuplicationSource {
     }
 
     fn backend_name(&self) -> &'static str {
-        if self.wgc_fallback.is_some() {
-            "Windows Graphics Capture (Safe Fallback)"
-        } else {
-            "DXGI Desktop Duplication (HDR-Safe)"
-        }
+        "DXGI Desktop Duplication (HDR-Safe)"
     }
 }
