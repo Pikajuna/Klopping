@@ -29,6 +29,46 @@ const ENCODE_ERRORS_BEFORE_REBUILD: u32 = 15;
 /// Free space kept in reserve on the clips drive, on top of the clip itself.
 const DISK_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Lowers the calling thread's priority until dropped. Clip saving runs on a shared
+/// blocking-pool thread, so the old priority is restored afterwards.
+struct BelowNormalPriority(i32);
+
+impl BelowNormalPriority {
+    fn enter() -> Self {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        unsafe {
+            let previous = GetThreadPriority(GetCurrentThread());
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            Self(previous)
+        }
+    }
+}
+
+impl Drop for BelowNormalPriority {
+    fn drop(&mut self) {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY,
+        };
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(self.0));
+        }
+    }
+}
+
+/// Run the calling capture/encode thread slightly above normal priority. Each wake-up does
+/// well under a millisecond of CPU work, so this costs the game nothing, but it keeps frame
+/// pacing steady while a CPU-heavy game (e.g. Minecraft) keeps every core busy.
+fn raise_current_thread_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PipelineStatus {
@@ -256,6 +296,7 @@ impl KloppingPipeline {
         let video_thread = std::thread::Builder::new()
             .name("klopping-video-pipeline".into())
             .spawn(move || {
+                raise_current_thread_priority();
                 let sleeper = PreciseSleeper::new();
                 let frame_interval = Duration::from_secs_f64(1.0 / (fps as f64));
                 let mut source = source;
@@ -265,6 +306,11 @@ impl KloppingPipeline {
                 let mut frames_in_window = 0u32;
                 let mut window_start = Instant::now();
                 let mut last_texture = None;
+                // Last converted NV12 frame and whether the captured image changed since.
+                // A static screen (menus, paused game, idle desktop) re-encodes the previous
+                // NV12 frame instead of running the GPU scaler again on identical pixels.
+                let mut last_nv12 = None;
+                let mut needs_convert = true;
                 let mut capture_failures = 0u32;
                 let mut encode_failures = 0u32;
                 let mut error_shown = false;
@@ -314,7 +360,10 @@ impl KloppingPipeline {
                                     cur_out_h,
                                     fps,
                                 ) {
-                                    Ok(new_scaler) => scaler = new_scaler,
+                                    Ok(new_scaler) => {
+                                        scaler = new_scaler;
+                                        needs_convert = true;
+                                    }
                                     Err(e) => {
                                         tracing::warn!("Scaler rebuild for {}x{} failed: {e}", frame.width, frame.height);
                                         report_error(
@@ -325,6 +374,9 @@ impl KloppingPipeline {
                                         continue;
                                     }
                                 }
+                            }
+                            if frame.updated || last_texture.is_none() {
+                                needs_convert = true;
                             }
                             last_texture = Some(frame.texture);
                         }
@@ -358,9 +410,16 @@ impl KloppingPipeline {
                     }
 
                     if let Some(bgra_tex) = &last_texture {
-                        match scaler.convert(bgra_tex) {
+                        let converted = match (&last_nv12, needs_convert) {
+                            (Some(nv12), false) => Ok(nv12),
+                            _ => scaler.convert(bgra_tex).map(|nv12| {
+                                needs_convert = false;
+                                &*last_nv12.insert(nv12)
+                            }),
+                        };
+                        match converted {
                             Ok(nv12_tex) => {
-                                match video_encoder.encode_nv12_frame(&nv12_tex, pts_100ns) {
+                                match video_encoder.encode_nv12_frame(nv12_tex, pts_100ns) {
                                     Ok(packets) => {
                                         encode_failures = 0;
                                         let seq = video_encoder.seq_header();
@@ -433,6 +492,7 @@ impl KloppingPipeline {
         let audio_thread = std::thread::Builder::new()
             .name("klopping-audio-pipeline".into())
             .spawn(move || {
+                raise_current_thread_priority();
                 let sleeper = PreciseSleeper::new();
                 let mut encoders = initial_audio_encoders;
                 let mut total_samples: i64 = 0;
@@ -567,7 +627,12 @@ impl KloppingPipeline {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or(filename);
 
-        write_replay_clip(&snapshot, &full_path, config.container)?;
+        {
+            // Writing (and the MP4 fast-start rewrite) is a burst of CPU and disk work.
+            // Below-normal priority lets the game keep its frame times while it runs.
+            let _priority = BelowNormalPriority::enter();
+            write_replay_clip(&snapshot, &full_path, config.container)?;
+        }
 
         let size_bytes = std::fs::metadata(&full_path).map(|m| m.len()).unwrap_or(0);
         self.overlay.show_clip_saved(format!("Saved {file_name}"));

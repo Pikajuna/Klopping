@@ -8,15 +8,18 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
     D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::{
-    ICodecAPI, IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator,
+    ICodecAPI, IMFActivate, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator,
     IMFMediaType, IMFSample, IMFTransform, MFAudioFormat_AAC, MFAudioFormat_PCM,
-    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFStartup, MFTEnum2, MFTEnumEx, MEError, MFT_ENUM_ADAPTER_LUID,
+    MFT_ENUM_FLAG, MF_EVENT_FLAG_NO_WAIT, MF_E_NO_EVENTS_AVAILABLE, MFVideoFormat_H264, MFVideoFormat_HEVC,
     MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
     MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, MFNominalRange_16_235,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NONE,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
     MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
     MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
@@ -87,9 +90,25 @@ pub struct HardwareVideoEncoder {
     provides_samples: bool,
     output_buf_size: u32,
     seq_header: Vec<u8>,
+    /// Async MFTs only: METransformNeedInput events received but not yet answered with
+    /// ProcessInput. Each one is a slot the encoder has free for another frame.
+    input_credits: u32,
 }
 
 unsafe impl Send for HardwareVideoEncoder {}
+
+/// How long `encode_nv12_frame` waits for a backpressured async encoder to accept a frame
+/// before reporting an error (which eventually triggers an encoder rebuild).
+const ASYNC_INPUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// LUID of the GPU that owns `device`, so the encoder can be picked from the same GPU.
+fn adapter_luid(device: &ID3D11Device) -> Option<LUID> {
+    unsafe {
+        let dxgi: IDXGIDevice = device.cast().ok()?;
+        let adapter = dxgi.GetAdapter().ok()?;
+        adapter.GetDesc().ok().map(|d| d.AdapterLuid)
+    }
+}
 
 impl HardwareVideoEncoder {
     pub fn new(
@@ -108,7 +127,8 @@ impl HardwareVideoEncoder {
             VideoCodec::Hevc => MFVideoFormat_HEVC,
         };
 
-        let (mft, encoder_name, is_async) = Self::activate_encoder(subtype)?;
+        let (mft, encoder_name, is_async) =
+            Self::activate_encoder(subtype, adapter_luid(d3d_device))?;
 
         let mut event_gen = None;
         if is_async {
@@ -213,7 +233,9 @@ impl HardwareVideoEncoder {
                 let _ = codec_api.SetValue(&CODECAPI_AVENC_COMMON_MAX_BITRATE, &max_br);
                 let quality = VARIANT::from(90u32);
                 let _ = codec_api.SetValue(&CODECAPI_AVENC_COMMON_QUALITY, &quality);
-                let q_vs_s = VARIANT::from(85u32);
+                // Balanced preset. The slow presets (> 66) cost noticeably more encoder time
+                // and, on Intel/AMD, run partly on the shader cores the game is using.
+                let q_vs_s = VARIANT::from(50u32);
                 let _ = codec_api.SetValue(&CODECAPI_AVENC_COMMON_QUALITY_VS_SPEED, &q_vs_s);
                 let b_frames = VARIANT::from(0u32);
                 let _ = codec_api.SetValue(&CODECAPI_AVENC_MPV_DEFAULT_BPICTURE_COUNT, &b_frames);
@@ -286,6 +308,7 @@ impl HardwareVideoEncoder {
             provides_samples,
             output_buf_size,
             seq_header,
+            input_credits: 0,
         })
     }
 
@@ -305,88 +328,142 @@ impl HardwareVideoEncoder {
         self.codec
     }
 
-    fn activate_encoder(subtype: GUID) -> Result<(IMFTransform, String, bool)> {
+    fn activate_encoder(
+        subtype: GUID,
+        luid: Option<LUID>,
+    ) -> Result<(IMFTransform, String, bool)> {
         let out_info = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
             guidSubtype: subtype,
         };
+        let hw_flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
 
-        // Try hardware encoders first (NVENC / AMF / QSV), then fallback to sync software MFT
+        // 1. A hardware encoder on the same GPU as the capture device. On laptops / multi-GPU
+        //    systems the first hardware encoder can belong to the other GPU, which forces every
+        //    frame across the PCIe bus (or onto the CPU path) and slows the game down.
+        if let Some(luid) = luid {
+            let attrs = unsafe {
+                let mut attrs: Option<IMFAttributes> = None;
+                MFCreateAttributes(&mut attrs, 1).ok().and(attrs)
+            };
+            if let Some(attrs) = attrs {
+                let mut blob = [0u8; 8];
+                blob[..4].copy_from_slice(&luid.LowPart.to_le_bytes());
+                blob[4..].copy_from_slice(&luid.HighPart.to_le_bytes());
+                if unsafe { attrs.SetBlob(&MFT_ENUM_ADAPTER_LUID, &blob) }.is_ok() {
+                    if let Some(found) = Self::enum_and_activate(
+                        hw_flags,
+                        &out_info,
+                        Some(&attrs),
+                        "Hardware GPU encoder",
+                    ) {
+                        return Ok(found);
+                    }
+                }
+            }
+        }
+
+        // 2. Any hardware encoder, then 3. the software encoder.
         let passes = [
-            (
-                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-                "Hardware NVENC/GPU MFT",
-            ),
+            (hw_flags, "Hardware NVENC/GPU MFT"),
             (
                 MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
                 "Windows Media Foundation Software MFT",
             ),
         ];
-
         for (flags, label) in passes {
-            let mut activates_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
-            let mut count = 0u32;
-            let enum_res = unsafe {
-                MFTEnumEx(
-                    MFT_CATEGORY_VIDEO_ENCODER,
-                    flags,
-                    None,
-                    Some(&out_info),
-                    &mut activates_ptr,
-                    &mut count,
-                )
-            };
-
-            if enum_res.is_ok() && count > 0 && !activates_ptr.is_null() {
-                let slice = unsafe { std::slice::from_raw_parts(activates_ptr, count as usize) };
-                for act_opt in slice {
-                    if let Some(act) = act_opt {
-                        if let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() } {
-                            let friendly = unsafe {
-                                act.GetStringLength(&MFT_FRIENDLY_NAME_Attribute)
-                                    .ok()
-                                    .and_then(|len| {
-                                        let mut buf = vec![0u16; (len as usize) + 1];
-                                        act.GetString(
-                                            &MFT_FRIENDLY_NAME_Attribute,
-                                            &mut buf,
-                                            None,
-                                        )
-                                        .ok()
-                                        .map(|_| {
-                                            let nul = buf
-                                                .iter()
-                                                .position(|&c| c == 0)
-                                                .unwrap_or(buf.len());
-                                            String::from_utf16_lossy(&buf[..nul])
-                                        })
-                                    })
-                                    .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or_else(|| label.to_string())
-                            };
-                            let is_async = unsafe {
-                                mft.GetAttributes()
-                                    .ok()
-                                    .and_then(|a| a.GetUINT32(&MF_TRANSFORM_ASYNC).ok())
-                                    .unwrap_or(0)
-                                    != 0
-                            };
-                            unsafe {
-                                CoTaskMemFree(Some(activates_ptr as *const core::ffi::c_void));
-                            }
-                            return Ok((mft, friendly, is_async));
-                        }
-                    }
+            if let Some(found) = Self::enum_and_activate(flags, &out_info, None, label) {
+                if flags == passes[1].0 {
+                    tracing::warn!(
+                        "No hardware video encoder available; using the CPU software encoder, which can slow games down"
+                    );
                 }
-                unsafe {
-                    CoTaskMemFree(Some(activates_ptr as *const core::ffi::c_void));
-                }
+                return Ok(found);
             }
         }
 
         Err(KloppingError::Encoder(
             "No compatible Windows Media Foundation H.264/HEVC encoder found".into(),
         ))
+    }
+
+    /// Enumerate encoders matching `flags` (and `attrs`, through MFTEnum2) and activate the
+    /// first one that works.
+    fn enum_and_activate(
+        flags: MFT_ENUM_FLAG,
+        out_info: &MFT_REGISTER_TYPE_INFO,
+        attrs: Option<&IMFAttributes>,
+        label: &str,
+    ) -> Option<(IMFTransform, String, bool)> {
+        let mut activates_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count = 0u32;
+        let enum_res = unsafe {
+            match attrs {
+                Some(a) => MFTEnum2(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    flags,
+                    None,
+                    Some(out_info),
+                    a,
+                    &mut activates_ptr,
+                    &mut count,
+                ),
+                None => MFTEnumEx(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    flags,
+                    None,
+                    Some(out_info),
+                    &mut activates_ptr,
+                    &mut count,
+                ),
+            }
+        };
+        if enum_res.is_err() || activates_ptr.is_null() {
+            return None;
+        }
+
+        let mut found = None;
+        if count > 0 {
+            // Take ownership of every entry so each IMFActivate is released.
+            let slice = unsafe { std::slice::from_raw_parts_mut(activates_ptr, count as usize) };
+            for act_opt in slice.iter_mut() {
+                let Some(act) = act_opt.take() else { continue };
+                if found.is_some() {
+                    continue;
+                }
+                let Ok(mft) = (unsafe { act.ActivateObject::<IMFTransform>() }) else {
+                    continue;
+                };
+                let friendly = unsafe {
+                    act.GetStringLength(&MFT_FRIENDLY_NAME_Attribute)
+                        .ok()
+                        .and_then(|len| {
+                            let mut buf = vec![0u16; (len as usize) + 1];
+                            act.GetString(&MFT_FRIENDLY_NAME_Attribute, &mut buf, None)
+                                .ok()
+                                .map(|_| {
+                                    let nul =
+                                        buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                                    String::from_utf16_lossy(&buf[..nul])
+                                })
+                        })
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| label.to_string())
+                };
+                let is_async = unsafe {
+                    mft.GetAttributes()
+                        .ok()
+                        .and_then(|a| a.GetUINT32(&MF_TRANSFORM_ASYNC).ok())
+                        .unwrap_or(0)
+                        != 0
+                };
+                found = Some((mft, friendly, is_async));
+            }
+        }
+        unsafe {
+            CoTaskMemFree(Some(activates_ptr as *const core::ffi::c_void));
+        }
+        found
     }
 
     fn read_seq_header(mft: &IMFTransform) -> Vec<u8> {
@@ -418,31 +495,30 @@ impl HardwareVideoEncoder {
             let Some(gen) = self.event_gen.clone() else {
                 return Err(KloppingError::Encoder("Async MFT missing event generator".into()));
             };
-            let mut input_sent = false;
-            // Poll MFT events until input is accepted and available outputs are drained
-            for _ in 0..16 {
-                let evt = unsafe { gen.GetEvent(MF_EVENT_FLAG_NONE) };
-                let Ok(evt) = evt else { break };
-                let evt_type = unsafe { evt.GetType().unwrap_or(0) };
-                if evt_type == METransformNeedInput.0 as u32 && !input_sent {
-                    unsafe {
-                        self.mft
-                            .ProcessInput(0, &sample, 0)
-                            .map_err(|e| KloppingError::Encoder(format!("Async ProcessInput: {e}")))?;
+            // Pipelined: collect whatever finished since the last frame, hand this frame over
+            // as soon as the encoder has a free input slot, and return without waiting for it
+            // to be encoded. Its packet is collected on a later call. Waiting for every frame
+            // to finish (the old behavior) stalled capture whenever the GPU was busy with a game.
+            self.pump_async_events(&gen, frame_dur, &mut produced)?;
+            if self.input_credits == 0 {
+                let deadline = std::time::Instant::now() + ASYNC_INPUT_TIMEOUT;
+                while self.input_credits == 0 {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(KloppingError::Encoder(
+                            "Hardware encoder stopped accepting frames".into(),
+                        ));
                     }
-                    input_sent = true;
-                } else if evt_type == METransformHaveOutput.0 as u32 {
-                    if let Some(pkt) = self.pull_one_output(frame_dur)? {
-                        produced.push(pkt);
-                    }
-                    if input_sent {
-                        break;
-                    }
-                }
-                if input_sent && !produced.is_empty() {
-                    break;
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    self.pump_async_events(&gen, frame_dur, &mut produced)?;
                 }
             }
+            unsafe {
+                self.mft
+                    .ProcessInput(0, &sample, 0)
+                    .map_err(|e| KloppingError::Encoder(format!("Async ProcessInput: {e}")))?;
+            }
+            self.input_credits -= 1;
+            self.pump_async_events(&gen, frame_dur, &mut produced)?;
         } else {
             unsafe {
                 self.mft
@@ -459,6 +535,36 @@ impl HardwareVideoEncoder {
         }
 
         Ok(produced)
+    }
+
+    /// Handle every event the async MFT has queued, without blocking: count input requests
+    /// and pull finished packets.
+    fn pump_async_events(
+        &mut self,
+        gen: &IMFMediaEventGenerator,
+        frame_dur: i64,
+        produced: &mut Vec<EncodedVideoPacket>,
+    ) -> Result<()> {
+        loop {
+            let evt = match unsafe { gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                Ok(evt) => evt,
+                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
+                Err(e) => return Err(KloppingError::Encoder(format!("Encoder GetEvent: {e}"))),
+            };
+            let evt_type = unsafe { evt.GetType().unwrap_or(0) };
+            if evt_type == METransformNeedInput.0 as u32 {
+                self.input_credits += 1;
+            } else if evt_type == METransformHaveOutput.0 as u32 {
+                if let Some(pkt) = self.pull_one_output(frame_dur)? {
+                    produced.push(pkt);
+                }
+            } else if evt_type == MEError.0 as u32 {
+                let status = unsafe { evt.GetStatus() }.unwrap_or_default();
+                return Err(KloppingError::Encoder(format!(
+                    "Hardware encoder reported an error: {status:?}"
+                )));
+            }
+        }
     }
 
     fn build_input_sample(

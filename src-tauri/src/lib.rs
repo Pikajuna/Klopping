@@ -662,9 +662,13 @@ pub fn run() {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
                     tick += 1;
+                    // Skip the UI updates while the window is hidden or minimized: a game is
+                    // usually in front, and re-rendering the meters would only cost it CPU.
                     let window_visible = handle
                         .get_webview_window("main")
-                        .and_then(|w| w.is_visible().ok())
+                        .map(|w| {
+                            w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false)
+                        })
                         .unwrap_or(false);
                     if !window_visible {
                         continue;
