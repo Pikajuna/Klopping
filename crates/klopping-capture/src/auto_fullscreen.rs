@@ -1,7 +1,6 @@
 use crate::d3d::D3DContext;
 use crate::desktop_dup::DesktopDuplicationSource;
 use crate::enumerator::{list_monitors, resolve_process_name};
-use crate::wgc::WgcCaptureSource;
 use crate::{CapturedFrame, VideoFrameSource};
 use klopping_core::Result;
 use std::time::{Duration, Instant};
@@ -19,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Wait this long before re-creating a capture source that failed to open or errored.
 /// Without it a failing source is rebuilt on every frame tick, and each DuplicateOutput /
-/// WGC session creation disturbs the game's presentation (visible as stutter).
+/// re-creation disturbs the game's presentation (visible as stutter).
 const SOURCE_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const FULLSCREEN_TOLERANCE_PX: i32 = 8;
 /// In record-only-in-game mode, release the desktop duplication after this long without a
@@ -103,13 +102,13 @@ impl AutoFullscreenSource {
             let src: Option<Box<dyn VideoFrameSource>> =
                 match DesktopDuplicationSource::new_raw(&self.d3d, monitor_index) {
                     Ok(dxgi) => Some(Box::new(dxgi)),
+                    // No WGC fallback: Windows draws its yellow border on WGC monitor
+                    // capture even when borderless access is granted. Retry after backoff.
                     Err(err) => {
                         tracing::warn!(
-                            "AutoFullscreen: DXGI duplication failed on monitor {monitor_index} ({err}); falling back to WGC"
+                            "AutoFullscreen: DXGI duplication failed on monitor {monitor_index} ({err}); retrying"
                         );
-                        WgcCaptureSource::for_monitor(&self.d3d, monitor_index)
-                            .ok()
-                            .map(|wgc| Box::new(wgc) as Box<dyn VideoFrameSource>)
+                        None
                     }
                 };
             if let Some(s) = src {
