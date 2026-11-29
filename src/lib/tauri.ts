@@ -5,8 +5,10 @@ import type {
   CaptureSourcesPayload,
   ClipMetadata,
   DiscoveredAudioSource,
+  EncoderSupport,
   KloppingConfig,
   PipelineStatus,
+  UpdateInfo,
 } from "../types/klopping";
 
 export const api = {
@@ -40,6 +42,12 @@ export const api = {
     invoke<boolean>("prepare_clip_for_playback", { filePath }),
   trimClip: (filePath: string, startSecs: number, endSecs: number) =>
     invoke<ClipMetadata>("trim_clip", { filePath, startSecs, endSecs }),
+  getEncoderSupport: () => invoke<EncoderSupport>("get_encoder_support"),
+  /** Cached JPEG thumbnail path, or null when the clip cannot be decoded on this PC. */
+  getClipThumbnail: (filePath: string) =>
+    invoke<string | null>("get_clip_thumbnail", { filePath }),
+  checkForUpdate: () => invoke<UpdateInfo | null>("check_for_update"),
+  installUpdate: () => invoke<void>("install_update"),
 
   async pickOutputDirectory(defaultPath?: string): Promise<string | null> {
     const selected = await open({

@@ -82,6 +82,52 @@ impl QualityPreset {
 pub enum VideoCodec {
     H264,
     Hevc,
+    /// AV1 needs a hardware encoder (NVIDIA RTX 40+, AMD RX 7000+, Intel Arc).
+    Av1,
+}
+
+impl VideoCodec {
+    /// Bitrate relative to H.264 for the same visual quality. AV1 needs noticeably less,
+    /// which also shrinks the replay buffer and saved clips.
+    pub fn bitrate_factor(&self) -> f64 {
+        match self {
+            VideoCodec::H264 | VideoCodec::Hevc => 1.0,
+            VideoCodec::Av1 => 0.7,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "H.264",
+            VideoCodec::Hevc => "HEVC",
+            VideoCodec::Av1 => "AV1",
+        }
+    }
+}
+
+/// Where the replay buffer keeps encoded video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum BufferStorage {
+    /// RAM for small buffers, temporary files on disk once the buffer would exceed
+    /// [`AUTO_DISK_BUFFER_BYTES`].
+    #[default]
+    Auto,
+    Memory,
+    Disk,
+}
+
+/// Buffers estimated above this size go to disk in [`BufferStorage::Auto`] mode.
+pub const AUTO_DISK_BUFFER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+impl BufferStorage {
+    pub fn use_disk(&self, estimated_buffer_bytes: u64) -> bool {
+        match self {
+            BufferStorage::Auto => estimated_buffer_bytes > AUTO_DISK_BUFFER_BYTES,
+            BufferStorage::Memory => false,
+            BufferStorage::Disk => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -117,6 +163,11 @@ pub enum CaptureTarget {
     AutoFullscreen {
         #[serde(rename = "pauseOnAltTab", default)]
         pause_on_alt_tab: bool,
+        /// Stop capturing and encoding entirely while no fullscreen game is focused. The
+        /// buffer keeps the game footage, and recording continues seamlessly when the game
+        /// is back in front.
+        #[serde(rename = "recordOnlyInGame", default)]
+        record_only_in_game: bool,
     },
     Monitor {
         index: u32,
@@ -162,7 +213,7 @@ impl AudioSourceConfig {
 }
 
 /// Bump when the on-disk config format changes and add a step to `migrate_config_json`.
-pub const CURRENT_CONFIG_VERSION: u32 = 2;
+pub const CURRENT_CONFIG_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -198,6 +249,17 @@ pub struct KloppingConfig {
     /// `0` disables automatic cleanup.
     #[serde(default)]
     pub max_storage_gb: u32,
+    /// Seconds between keyframes (1 or 2). Longer intervals save some bitrate, but clips
+    /// and trims start on coarser boundaries.
+    #[serde(default = "default_keyframe_interval")]
+    pub keyframe_interval_secs: u32,
+    /// Keep the replay buffer in RAM, on disk, or decide from its size.
+    #[serde(default)]
+    pub buffer_storage: BufferStorage,
+}
+
+fn default_keyframe_interval() -> u32 {
+    1
 }
 
 fn default_true() -> bool {
@@ -227,6 +289,8 @@ impl Default for KloppingConfig {
             launch_on_startup: false,
             play_save_sound: true,
             max_storage_gb: 0,
+            keyframe_interval_secs: 1,
+            buffer_storage: BufferStorage::Auto,
         }
     }
 }
@@ -239,6 +303,7 @@ impl KloppingConfig {
     pub fn normalize(&mut self) {
         self.config_version = CURRENT_CONFIG_VERSION;
         self.max_storage_gb = self.max_storage_gb.min(MAX_STORAGE_LIMIT_GB);
+        self.keyframe_interval_secs = self.keyframe_interval_secs.clamp(1, 2);
         self.fps = match self.fps {
             0..=45 => 30,
             46..=90 => 60,
@@ -359,10 +424,17 @@ pub fn migrate_config_json(value: &mut serde_json::Value) {
         if is_hook_target {
             obj.insert(
                 "captureTarget".into(),
-                serde_json::json!({ "kind": "autoFullscreen", "pauseOnAltTab": false }),
+                serde_json::json!({
+                    "kind": "autoFullscreen",
+                    "pauseOnAltTab": false,
+                    "recordOnlyInGame": false
+                }),
             );
         }
     }
+
+    // v3 added AV1, keyframe interval, buffer storage and record-only-in-game; all of them
+    // have serde defaults, so older files need no rewriting.
 
     obj.insert(
         "configVersion".into(),
@@ -449,7 +521,8 @@ mod tests {
         assert_eq!(
             cfg.capture_target,
             CaptureTarget::AutoFullscreen {
-                pause_on_alt_tab: false
+                pause_on_alt_tab: false,
+                record_only_in_game: false,
             }
         );
         assert_eq!(cfg.config_version, CURRENT_CONFIG_VERSION);
@@ -458,6 +531,41 @@ mod tests {
         assert!(cfg.auto_start_buffer);
         assert!(!cfg.launch_on_startup);
         assert_eq!(cfg.max_storage_gb, 0);
+        assert_eq!(cfg.keyframe_interval_secs, 1);
+        assert_eq!(cfg.buffer_storage, BufferStorage::Auto);
+    }
+
+    #[test]
+    fn buffer_storage_picks_disk_for_large_buffers_in_auto_mode() {
+        assert!(!BufferStorage::Auto.use_disk(500 * 1024 * 1024));
+        assert!(BufferStorage::Auto.use_disk(AUTO_DISK_BUFFER_BYTES + 1));
+        assert!(BufferStorage::Disk.use_disk(1));
+        assert!(!BufferStorage::Memory.use_disk(u64::MAX));
+    }
+
+    #[test]
+    fn av1_codec_parses_and_keyframe_interval_is_clamped() {
+        let mut cfg: KloppingConfig = serde_json::from_value(serde_json::json!({
+            "captureTarget": { "kind": "autoFullscreen", "pauseOnAltTab": false },
+            "qualityPreset": { "type": "fullHd1080" },
+            "fps": 60,
+            "codec": "av1",
+            "customBitrateKbps": null,
+            "replayDurationSecs": 30,
+            "outputDir": "C:/Clips",
+            "clipHotkey": "Alt+F10",
+            "overlayEnabled": true,
+            "audioSources": [],
+            "keyframeIntervalSecs": 9
+        }))
+        .unwrap();
+        cfg.normalize();
+        assert_eq!(cfg.codec, VideoCodec::Av1);
+        assert_eq!(cfg.keyframe_interval_secs, 2);
+        assert!(matches!(
+            cfg.capture_target,
+            CaptureTarget::AutoFullscreen { record_only_in_game: false, .. }
+        ));
     }
 
     #[test]

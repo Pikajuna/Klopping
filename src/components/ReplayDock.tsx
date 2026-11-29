@@ -43,6 +43,10 @@ function presetDimensions(config: KloppingConfig, status: PipelineStatus | null)
   }
 }
 
+function codecName(codec: KloppingConfig["codec"]): string {
+  return codec === "hevc" ? "HEVC" : codec === "av1" ? "AV1" : "H.264";
+}
+
 export function ReplayDock({
   config,
   status,
@@ -58,7 +62,8 @@ export function ReplayDock({
   const fillPct = Math.round(fillFraction * 100);
   const asciiBuffer = buildAsciiMeter(fillFraction, 12);
   const containerLabel = (config.container ?? "mp4").toUpperCase();
-  const codecLabel = config.codec === "hevc" ? "HEVC" : "H.264";
+  const codecLabel = codecName(config.codec);
+  const storageLabel = status?.buffer.onDisk ? "DISK" : "RAM";
   const canSave = armed && saveState !== "saving";
 
   return (
@@ -76,15 +81,17 @@ export function ReplayDock({
         <div className="dock-status-text">
           <span className="dock-status-primary">
             {armed
-              ? `${status?.activeApp ?? targetLabel(config)} · ${Math.round(status?.measuredFps ?? config.fps)} FPS`
+              ? status?.idle
+                ? "Waiting for a game · recording paused"
+                : `${status?.activeApp ?? targetLabel(config)} · ${Math.round(status?.measuredFps ?? config.fps)} FPS`
               : targetLabel(config)}
           </span>
           <span className="dock-status-specs mono">
             {presetDimensions(config, status)} · {config.fps}fps · {codecLabel}/{containerLabel}
             {armed && status ? (
               <span
-                title="Replay buffer RAM now / estimated when the buffer is full"
-              >{` · RAM ${formatBytes(status.buffer.memoryBytes)} / ~${formatBytes(status.buffer.estimatedFullBytes)}`}</span>
+                title={`Replay buffer ${status.buffer.onDisk ? "on disk" : "in RAM"} now / estimated when the buffer is full`}
+              >{` · ${storageLabel} ${formatBytes(status.buffer.memoryBytes)} / ~${formatBytes(status.buffer.estimatedFullBytes)}`}</span>
             ) : null}
           </span>
           {armed && status?.lastError ? (

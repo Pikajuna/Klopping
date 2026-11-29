@@ -23,6 +23,11 @@ pub trait VideoFrameSource: Send {
     fn active_app_name(&self) -> Option<String> {
         None
     }
+    /// True while the source deliberately records nothing (e.g. no game is focused and the
+    /// user chose to record only in game). The pipeline then skips encoding entirely.
+    fn is_idle(&self) -> bool {
+        false
+    }
 }
 
 /// Build a capture source for `target`. Every backend is a read-only OS capture API
@@ -33,8 +38,15 @@ pub fn create_capture_source(
     target: &CaptureTarget,
 ) -> Result<Box<dyn VideoFrameSource>> {
     match target {
-        CaptureTarget::AutoFullscreen { pause_on_alt_tab } => {
-            let auto_src = auto_fullscreen::AutoFullscreenSource::new(d3d, *pause_on_alt_tab)?;
+        CaptureTarget::AutoFullscreen {
+            pause_on_alt_tab,
+            record_only_in_game,
+        } => {
+            let auto_src = auto_fullscreen::AutoFullscreenSource::new(
+                d3d,
+                *pause_on_alt_tab,
+                *record_only_in_game,
+            )?;
             Ok(Box::new(auto_src))
         }
         CaptureTarget::Monitor { index, .. } => {

@@ -1,0 +1,94 @@
+name: Release
+
+# Builds signed installers and updater artifacts for a version tag and attaches them to a
+# draft GitHub release. Publish the draft to make the update visible to installed copies.
+#
+# Repository settings this needs (Settings > Secrets and variables > Actions):
+#   Secrets:   TAURI_SIGNING_PRIVATE_KEY           updater signing key (npx tauri signer generate)
+#              TAURI_SIGNING_PRIVATE_KEY_PASSWORD  its password (may be empty)
+#   Variables: TAURI_UPDATER_PUBKEY                the matching public key
+#   Optional Authenticode signing of the installers:
+#   Secrets:   WINDOWS_CERTIFICATE                 base64 of a code-signing .pfx
+#              WINDOWS_CERTIFICATE_PASSWORD        its password
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check the tag matches the app version
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ("v$version" -ne "${{ github.ref_name }}") {
+            throw "Tag ${{ github.ref_name }} does not match tauri.conf.json version $version"
+          }
+
+      - name: Prepare release config
+        shell: pwsh
+        env:
+          UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          if (-not $env:UPDATER_PUBKEY -or -not $env:SIGNING_KEY) {
+            throw "Set the TAURI_UPDATER_PUBKEY variable and TAURI_SIGNING_PRIVATE_KEY secret first (see README, Releases)."
+          }
+          $cfg = Get-Content src-tauri/tauri.release.conf.json -Raw | ConvertFrom-Json
+          $cfg.plugins.updater.pubkey = $env:UPDATER_PUBKEY
+
+          if ($env:WINDOWS_CERTIFICATE) {
+            # Import the code-signing certificate so Tauri signs the exe and installers with it.
+            $pfx = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+            $password = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
+            Remove-Item $pfx
+            $windows = [ordered]@{
+              certificateThumbprint = $cert.Thumbprint
+              digestAlgorithm = "sha256"
+              timestampUrl = "http://timestamp.digicert.com"
+            }
+            $cfg.bundle | Add-Member -NotePropertyName windows -NotePropertyValue $windows
+            Write-Host "Installers will be Authenticode-signed."
+          } else {
+            Write-Host "::warning::No WINDOWS_CERTIFICATE secret: installers are not Authenticode-signed (SmartScreen will warn). Updates are still signed."
+          }
+
+          $cfg | ConvertTo-Json -Depth 10 | Set-Content (Join-Path $env:RUNNER_TEMP "release.conf.json")
+
+      - name: Build and draft the release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: Klopping ${{ github.ref_name }}
+          releaseBody: See the commits since the previous release for what changed.
+          releaseDraft: true
+          includeUpdaterJson: true
+          updaterJsonPreferNsis: true
+          args: --config ${{ runner.temp }}/release.conf.json

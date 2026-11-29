@@ -1,5 +1,7 @@
 # Klopping
 
+![Klopping — Instant RAM-replay game clipper for Windows](.github/assets/banner.jpg)
+
 Instant-replay game clipper for Windows. Klopping keeps the last few seconds to 30
 minutes of gameplay in memory and writes a clip to disk the moment you press the hotkey
 (default `Alt+F10`), without re-encoding.
@@ -11,25 +13,35 @@ minutes of gameplay in memory and writes a clip to disk the moment you press the
   with Windows Graphics Capture as a fallback.
 - **Safe with anti-cheat.** Klopping only uses read-only Windows capture APIs and never
   injects anything into a game process.
-- **Hardware encoding.** H.264 or HEVC through Media Foundation (NVENC / AMF / QuickSync),
-  with presets from 720p to 4K at 30–144 fps.
+- **Hardware encoding.** H.264, HEVC or AV1 through Media Foundation (NVENC / AMF /
+  QuickSync), with presets from 720p to 4K at 30–144 fps. AV1 needs an NVIDIA RTX 40,
+  AMD RX 7000 or Intel Arc GPU (or newer) and uses about 30% less bitrate for the same
+  quality. Settings only offers codecs your GPU can encode.
 - **Multi-track audio.** Track 1 is a mix of every source, so browsers, Discord and phones
   play everything. With two or more sources, each one also gets its own track for video
   editors.
-- **MP4, MKV or MOV output.** MP4 and MOV files are written fast-start, so they play
-  while still downloading.
-- **Clip library.** Thumbnails, real clip durations, game names in file names, and
-  lossless keyframe-aligned trimming.
+- **MP4, MKV or MOV output.** Clips are written in a single pass straight from the replay
+  buffer. MP4 and MOV files are fast-start, so they play while still downloading.
+- **Long buffers without the RAM.** Buffers that would pass 2 GB (or any buffer, if you
+  choose Disk) keep their video in temporary files that Windows pages in and out as
+  needed, instead of holding gigabytes in memory.
+- **Record only in game.** With auto fullscreen capture, Klopping can stop capturing and
+  encoding while no game is focused. The buffer keeps your game footage and carries on
+  seamlessly when you return.
+- **Clip library.** Cached JPEG thumbnails (hover to preview), real clip durations, game
+  names in file names, and lossless keyframe-aligned trimming.
 - **Quality of life.** Arm on launch, start with Windows (minimized to the tray), a save
   sound, an in-game HUD toast, an optional storage limit that deletes the oldest clips,
   and a disk-space check before every save.
-- **Memory display.** Settings estimates how much RAM the replay buffer will use, and the
-  dock shows current and full-buffer RAM while recording.
+- **Memory display.** Settings estimates how big the replay buffer will get and where it
+  will live (RAM or disk), and the dock shows its current and full size while recording.
+- **Signed auto-updates.** Release builds check for updates at launch and install them
+  from Settings › Updates after verifying their signature.
 
 ## Requirements
 
 - Windows 10 1903 or later (Windows 11 recommended)
-- A GPU with a hardware H.264/HEVC encoder
+- A GPU with a hardware H.264/HEVC (or AV1) encoder
 - [Rust](https://rustup.rs) (stable) and Node.js 20+
 - WebView2 (preinstalled on Windows 11)
 
@@ -72,10 +84,41 @@ npx tsc --noEmit
 | `crates/klopping-core` | Config (with versioned migrations), clip naming and scanning, path validation, storage limit |
 | `crates/klopping-capture` | D3D11 device, GPU scaler/NV12 converter, DXGI duplication, WGC, auto-fullscreen tracking |
 | `crates/klopping-audio` | WASAPI device and per-process loopback capture, resampler, mixer with master track |
-| `crates/klopping-encoder` | Media Foundation encoders, replay ring buffer, MP4/MOV/MKV muxers, clip reader and trimmer |
+| `crates/klopping-encoder` | Media Foundation encoders, GOP-chunked replay buffer (RAM or disk), single-pass MP4/MOV/MKV muxers, clip reader, trimmer and thumbnails |
 | `crates/klopping-overlay` | Native in-game HUD toast window |
 | `src-tauri` | Tauri app: pipeline threads, commands, tray, hotkey, Windows integrations |
 | `src` | React UI |
+
+## Releases
+
+Pushing a version tag (for example `v0.3.0`, matching `version` in
+`src-tauri/tauri.conf.json`) runs `.github/workflows/release.yml`, which builds the
+installers and signed updater files and attaches them to a **draft** GitHub release.
+Installed copies only see the update once you publish the draft.
+
+One-time setup:
+
+1. Generate an updater signing key on your own machine. Keep the private key and its
+   password out of the repository:
+
+   ```powershell
+   npx tauri signer generate -w "$env:USERPROFILE\.tauri\klopping.key"
+   ```
+
+2. In the GitHub repository, under Settings › Secrets and variables › Actions, add:
+   - secret `TAURI_SIGNING_PRIVATE_KEY`: the contents of `klopping.key`
+   - secret `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`: its password
+   - variable `TAURI_UPDATER_PUBKEY`: the contents of `klopping.key.pub`
+3. Optional, to stop the Windows SmartScreen warning: add a code-signing certificate as
+   secret `WINDOWS_CERTIFICATE` (the `.pfx` file, base64-encoded) and
+   `WINDOWS_CERTIFICATE_PASSWORD`. Without it, installers are unsigned but updates are
+   still signature-checked.
+
+If you lose the private key, installed copies can no longer verify new updates, so back
+it up.
+
+Local and CI development builds have no updater configuration; their Updates section says
+updates are not set up.
 
 ## Settings file
 

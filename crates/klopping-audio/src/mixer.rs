@@ -34,12 +34,15 @@ pub struct AudioTrackChunk {
 pub const MASTER_TRACK_ID: &str = "__master__";
 pub const MASTER_TRACK_NAME: &str = "Mix (All Sources)";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PulledAudio {
     /// All enabled, unmuted sources mixed together and soft-limited.
     pub master_i16: Vec<i16>,
     /// One chunk per enabled source.
     pub tracks: Vec<AudioTrackChunk>,
+    /// Scratch buffers reused across pulls so the 100 Hz audio loop does not allocate.
+    mix: Vec<f32>,
+    pulled: Vec<f32>,
 }
 
 struct MixerChannel {
@@ -169,19 +172,29 @@ impl AudioMixer {
     /// chat apps — which only play the first audio track — still hear everything).
     /// Live VU meters are updated for all configured sources.
     pub fn pull_chunks(&self) -> PulledAudio {
+        let mut out = PulledAudio::default();
+        self.pull_chunks_into(&mut out);
+        out
+    }
+
+    /// [`Self::pull_chunks`] into an existing `PulledAudio`, reusing its buffers (and track
+    /// id/name strings while the source list is unchanged).
+    pub fn pull_chunks_into(&self, out: &mut PulledAudio) {
         let sample_count = MIX_CHUNK_FRAMES * 2;
         // Never allow more than ~150ms of stale buffered audio to accumulate in a channel ring.
         let max_lag_samples = sample_count * 15;
-        let channels: Vec<Arc<MixerChannel>> = self.channels.lock().clone();
-        let mut tracks = Vec::with_capacity(channels.len());
-        let mut master = vec![0.0f32; sample_count];
+        out.mix.clear();
+        out.mix.resize(sample_count, 0.0);
+        let mut used_tracks = 0usize;
 
-        for ch in channels {
+        let channels = self.channels.lock();
+        for ch in channels.iter() {
             let enabled = ch.enabled.load(Ordering::Relaxed);
             let muted = ch.muted.load(Ordering::Relaxed);
             let gain = ch.volume();
 
-            let mut pulled = vec![0.0f32; sample_count];
+            out.pulled.clear();
+            out.pulled.resize(sample_count, 0.0);
             {
                 let mut ring = ch.ring.lock();
                 if ring.len() > max_lag_samples {
@@ -189,24 +202,45 @@ impl AudioMixer {
                     ring.drain(..drop_count);
                 }
                 let avail = ring.len().min(sample_count);
-                for (slot, v) in pulled.iter_mut().zip(ring.drain(..avail)) {
+                for (slot, v) in out.pulled.iter_mut().zip(ring.drain(..avail)) {
                     *slot = v;
                 }
             }
 
-            let mut raw_peak = 0.0f32;
-            let mut pcm_i16 = if enabled {
-                Vec::with_capacity(sample_count)
+            let track = if enabled {
+                if used_tracks == out.tracks.len() {
+                    out.tracks.push(AudioTrackChunk {
+                        id: ch.id.clone(),
+                        name: ch.name.clone(),
+                        pcm_i16: Vec::with_capacity(sample_count),
+                    });
+                } else if out.tracks[used_tracks].id != ch.id || out.tracks[used_tracks].name != ch.name {
+                    out.tracks[used_tracks].id = ch.id.clone();
+                    out.tracks[used_tracks].name = ch.name.clone();
+                }
+                let t = &mut out.tracks[used_tracks];
+                t.pcm_i16.clear();
+                used_tracks += 1;
+                Some(t)
             } else {
-                Vec::new()
+                None
             };
 
-            for (i, &sample) in pulled.iter().enumerate() {
-                let scaled = if muted { 0.0 } else { sample * gain };
-                raw_peak = raw_peak.max(scaled.abs());
-                if enabled {
-                    master[i] += scaled;
-                    pcm_i16.push(soft_limit_to_i16(scaled));
+            let mut raw_peak = 0.0f32;
+            match track {
+                Some(t) => {
+                    for (i, &sample) in out.pulled.iter().enumerate() {
+                        let scaled = if muted { 0.0 } else { sample * gain };
+                        raw_peak = raw_peak.max(scaled.abs());
+                        out.mix[i] += scaled;
+                        t.pcm_i16.push(soft_limit_to_i16(scaled));
+                    }
+                }
+                None => {
+                    for &sample in out.pulled.iter() {
+                        let scaled = if muted { 0.0 } else { sample * gain };
+                        raw_peak = raw_peak.max(scaled.abs());
+                    }
                 }
             }
 
@@ -220,20 +254,13 @@ impl AudioMixer {
             };
             ch.peak_bits.store(smoothed.to_bits(), Ordering::Relaxed);
             ch.clipping.store(raw_peak > 0.99, Ordering::Relaxed);
-
-            if enabled {
-                tracks.push(AudioTrackChunk {
-                    id: ch.id.clone(),
-                    name: ch.name.clone(),
-                    pcm_i16,
-                });
-            }
         }
+        drop(channels);
 
-        PulledAudio {
-            master_i16: master.into_iter().map(soft_limit_to_i16).collect(),
-            tracks,
-        }
+        out.tracks.truncate(used_tracks);
+        out.master_i16.clear();
+        out.master_i16
+            .extend(out.mix.iter().map(|&s| soft_limit_to_i16(s)));
     }
 
     pub fn meter_snapshot(&self) -> Vec<AudioMeterLevel> {

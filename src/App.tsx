@@ -18,6 +18,7 @@ import type {
   KloppingConfig,
   PipelineStatus,
   ToastMessage,
+  UpdateInfo,
 } from "./types/klopping";
 
 type ThemeMode = "dark" | "light";
@@ -177,7 +178,11 @@ export default function App() {
           `Storage limit: removed ${ev.payload.length} old clip${ev.payload.length === 1 ? "" : "s"}`,
         );
       });
-      unlisteners.push(u1, u2, u3, u4, u5);
+      const u6 = await listen<UpdateInfo>("klopping://update-available", (ev) => {
+        if (!active) return;
+        pushToast("info", `Klopping ${ev.payload.version} is available. Install it from Settings › Updates.`);
+      });
+      unlisteners.push(u1, u2, u3, u4, u5, u6);
     })();
 
     return () => {

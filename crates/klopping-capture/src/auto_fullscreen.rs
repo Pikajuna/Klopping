@@ -22,6 +22,9 @@ pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// WGC session creation disturbs the game's presentation (visible as stutter).
 const SOURCE_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const FULLSCREEN_TOLERANCE_PX: i32 = 8;
+/// In record-only-in-game mode, release the desktop duplication after this long without a
+/// game, so an idle Klopping adds no capture work to the desktop compositor.
+const IDLE_RELEASE_AFTER: Duration = Duration::from_secs(5);
 
 pub(crate) struct DetectedFullscreen {
     pub monitor_index: u32,
@@ -36,6 +39,9 @@ pub(crate) struct DetectedFullscreen {
 pub struct AutoFullscreenSource {
     d3d: D3DContext,
     pause_on_alt_tab: bool,
+    record_only_in_game: bool,
+    /// When the source went idle (no game focused, record-only-in-game on).
+    idle_since: Option<Instant>,
     primary_monitor_index: u32,
     target_monitor_index: u32,
     active_source: Option<(u32, Box<dyn VideoFrameSource>)>,
@@ -50,7 +56,7 @@ pub struct AutoFullscreenSource {
 unsafe impl Send for AutoFullscreenSource {}
 
 impl AutoFullscreenSource {
-    pub fn new(d3d: &D3DContext, pause_on_alt_tab: bool) -> Result<Self> {
+    pub fn new(d3d: &D3DContext, pause_on_alt_tab: bool, record_only_in_game: bool) -> Result<Self> {
         let (primary_idx, init_w, init_h) = list_monitors()
             .ok()
             .and_then(|m| {
@@ -64,6 +70,8 @@ impl AutoFullscreenSource {
         let mut this = Self {
             d3d: d3d.clone(),
             pause_on_alt_tab,
+            record_only_in_game,
+            idle_since: None,
             primary_monitor_index: primary_idx,
             target_monitor_index: primary_idx,
             active_source: None,
@@ -162,6 +170,16 @@ impl VideoFrameSource for AutoFullscreenSource {
             self.poll_foreground();
         }
 
+        if self.is_idle() {
+            let since = *self.idle_since.get_or_insert_with(Instant::now);
+            if self.active_source.is_some() && since.elapsed() >= IDLE_RELEASE_AFTER {
+                tracing::info!("AutoFullscreen: no game for a while; releasing desktop capture");
+                self.active_source = None;
+            }
+            return Ok(None);
+        }
+        self.idle_since = None;
+
         if !self.is_game_focused && self.pause_on_alt_tab {
             return Ok(None);
         }
@@ -189,6 +207,10 @@ impl VideoFrameSource for AutoFullscreenSource {
 
     fn active_app_name(&self) -> Option<String> {
         self.focused_process.clone()
+    }
+
+    fn is_idle(&self) -> bool {
+        self.record_only_in_game && !self.is_game_focused
     }
 
     fn backend_name(&self) -> &'static str {

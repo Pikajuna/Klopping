@@ -35,7 +35,7 @@ export function TitleBar({
     <header className="titlebar" data-tauri-drag-region>
       <div className="titlebar-brand" data-tauri-drag-region>
         <span className="brand-logo" aria-hidden="true">
-          <PixelLogo size={18} />
+          <PixelLogo size={24} />
         </span>
         <span className="brand-title">Klopping</span>
       </div>
