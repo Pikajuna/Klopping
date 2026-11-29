@@ -90,3 +90,7 @@ are migrated automatically.
   clips folder. Any other path is rejected by the backend.
 - The webview runs under a strict Content Security Policy, and its media access is limited
   to the clips folder.
+
+## License
+
+[MIT](LICENSE)

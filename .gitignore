@@ -4,3 +4,12 @@
 *.log
 .DS_Store
 Thumbs.db
+
+# Local secrets and machine-specific files; this repository is public
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+.claude/
+*.dmp

@@ -68,3 +68,7 @@ klopping-capture = { path = "crates/klopping-capture" }
 klopping-audio = { path = "crates/klopping-audio" }
 klopping-encoder = { path = "crates/klopping-encoder" }
 klopping-overlay = { path = "crates/klopping-overlay" }
+
+[profile.release]
+# Symbol names can embed local build paths, so keep them out of shipped binaries.
+strip = "symbols"
