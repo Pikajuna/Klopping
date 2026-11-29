@@ -1,10 +1,13 @@
+use crate::spill::SpillWriter;
 use crate::HNS_PER_SEC;
 use bytes::Bytes;
 use klopping_core::config::VideoCodec;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct EncodedVideoPacket {
@@ -64,16 +67,21 @@ pub struct BufferTelemetry {
     pub buffered_secs: f64,
     pub target_secs: u32,
     pub memory_bytes: usize,
-    /// Estimated RAM the buffer will hold once it is full (target duration + keyframe margin).
+    /// Estimated size the buffer will reach once it is full (target duration + keyframe margin).
     pub estimated_full_bytes: u64,
     pub video_packets: usize,
     pub audio_packets: usize,
+    /// True when video payloads are kept in temporary files on disk instead of RAM.
+    pub on_disk: bool,
 }
 
 /// Extra footage kept beyond the target so a snapshot can always start on a keyframe.
 const KEYFRAME_MARGIN_100NS: i64 = 25_000_000;
 /// Audio kept before the oldest video packet.
 const AUDIO_LEAD_100NS: i64 = 2_000_000;
+/// Audio packets are grouped into chunks of this span so snapshots copy a handful of
+/// pointers instead of every packet while holding the lock.
+const AUDIO_CHUNK_100NS: i64 = HNS_PER_SEC;
 
 /// Estimate how many bytes of encoded media a full replay buffer of `target_secs` holds.
 pub fn estimate_buffer_bytes(
@@ -86,20 +94,98 @@ pub fn estimate_buffer_bytes(
     (per_sec * secs).round() as u64
 }
 
-/// In-memory ring of encoded packets covering the last `target_secs` of gameplay.
+/// A closed group of pictures: a keyframe and every packet up to the next keyframe.
+#[derive(Debug)]
+struct Gop {
+    packets: Vec<EncodedVideoPacket>,
+    bytes: usize,
+}
+
+impl Gop {
+    fn start_pts(&self) -> i64 {
+        self.packets.first().map(|p| p.pts_100ns).unwrap_or(i64::MIN)
+    }
+    fn starts_with_keyframe(&self) -> bool {
+        self.packets.first().is_some_and(|p| p.is_keyframe)
+    }
+}
+
+#[derive(Default)]
+struct VideoState {
+    closed: VecDeque<Arc<Gop>>,
+    open: Vec<EncodedVideoPacket>,
+    open_bytes: usize,
+    spill: Option<SpillWriter>,
+}
+
+impl VideoState {
+    fn latest_pts(&self) -> Option<i64> {
+        self.open
+            .last()
+            .or_else(|| self.closed.back().and_then(|g| g.packets.last()))
+            .map(|p| p.pts_100ns)
+    }
+    fn oldest_pts(&self) -> Option<i64> {
+        self.closed
+            .front()
+            .and_then(|g| g.packets.first())
+            .or_else(|| self.open.first())
+            .map(|p| p.pts_100ns)
+    }
+    /// Start of the GOP after `closed[idx]` (the next closed one, or the open one).
+    fn next_gop_start(&self, idx: usize) -> Option<i64> {
+        match self.closed.get(idx + 1) {
+            Some(g) => Some(g.start_pts()),
+            None => self.open.first().map(|p| p.pts_100ns),
+        }
+    }
+}
+
+struct AudioChunk {
+    packets: Vec<EncodedAudioPacket>,
+    bytes: usize,
+    last_pts: i64,
+}
+
+#[derive(Default)]
+struct AudioState {
+    closed: VecDeque<Arc<AudioChunk>>,
+    open: Vec<EncodedAudioPacket>,
+    open_bytes: usize,
+}
+
+/// In-memory (or disk-spilled) ring of encoded packets covering the last `target_secs` of
+/// gameplay.
 ///
-/// Video and audio live behind separate locks so the video encoder thread and the audio
-/// encoder thread never contend with each other on the hot push path.
-/// Lock order whenever both are held: `video` then `audio`.
+/// Video is stored as whole GOPs and audio as one-second chunks behind `Arc`s, so eviction
+/// pops whole groups and a snapshot only clones a few hundred pointers under the lock; the
+/// per-packet copy happens after the lock is released, so saving a long clip never blocks the
+/// encoder threads.
+///
+/// Video and audio live behind separate locks so the video and audio encoder threads never
+/// contend with each other on the hot push path. Lock order whenever both are held:
+/// `video` then `audio`.
 pub struct ReplayBuffer {
     header: RwLock<Option<StreamHeaderInfo>>,
     target_secs: AtomicU32,
-    video: Mutex<VecDeque<EncodedVideoPacket>>,
-    audio: Mutex<VecDeque<EncodedAudioPacket>>,
+    video: Mutex<VideoState>,
+    audio: Mutex<AudioState>,
+    spill_dir: Mutex<Option<PathBuf>>,
     video_bytes: AtomicUsize,
     audio_bytes: AtomicUsize,
+    video_packets: AtomicUsize,
+    audio_packets: AtomicUsize,
+    on_disk: AtomicBool,
     /// PTS of the oldest buffered video packet, or `i64::MIN` when empty.
     oldest_video_pts: AtomicI64,
+}
+
+/// Packets cloned out of the buffer under the lock; flattened into a snapshot afterwards.
+struct RawSnapshot {
+    gops: Vec<Arc<Gop>>,
+    open_video: Vec<EncodedVideoPacket>,
+    audio_chunks: Vec<Arc<AudioChunk>>,
+    open_audio: Vec<EncodedAudioPacket>,
 }
 
 impl ReplayBuffer {
@@ -107,12 +193,22 @@ impl ReplayBuffer {
         Self {
             header: RwLock::new(None),
             target_secs: AtomicU32::new(target_secs.clamp(5, 1800)),
-            video: Mutex::new(VecDeque::with_capacity(4096)),
-            audio: Mutex::new(VecDeque::with_capacity(4096)),
+            video: Mutex::new(VideoState::default()),
+            audio: Mutex::new(AudioState::default()),
+            spill_dir: Mutex::new(None),
             video_bytes: AtomicUsize::new(0),
             audio_bytes: AtomicUsize::new(0),
+            video_packets: AtomicUsize::new(0),
+            audio_packets: AtomicUsize::new(0),
+            on_disk: AtomicBool::new(false),
             oldest_video_pts: AtomicI64::new(i64::MIN),
         }
+    }
+
+    /// Keep video payloads in temporary files under `dir` (or in RAM with `None`).
+    /// Takes effect at the next `configure` / `restart_video_stream`.
+    pub fn set_spill_dir(&self, dir: Option<PathBuf>) {
+        *self.spill_dir.lock() = dir;
     }
 
     pub fn configure(&self, header: StreamHeaderInfo, target_secs: u32) {
@@ -124,15 +220,18 @@ impl ReplayBuffer {
         self.clear_locked(&mut v, &mut a);
     }
 
-    fn clear_locked(
-        &self,
-        v: &mut VecDeque<EncodedVideoPacket>,
-        a: &mut VecDeque<EncodedAudioPacket>,
-    ) {
-        v.clear();
-        a.clear();
+    fn clear_locked(&self, v: &mut VideoState, a: &mut AudioState) {
+        // Dropping the old state releases its packets (and deletes spilled segment files)
+        // once no snapshot references them any more.
+        *v = VideoState::default();
+        *a = AudioState::default();
+        let spill_dir = self.spill_dir.lock().clone();
+        self.on_disk.store(spill_dir.is_some(), Ordering::Relaxed);
+        v.spill = spill_dir.map(SpillWriter::new);
         self.video_bytes.store(0, Ordering::Relaxed);
         self.audio_bytes.store(0, Ordering::Relaxed);
+        self.video_packets.store(0, Ordering::Relaxed);
+        self.audio_packets.store(0, Ordering::Relaxed);
         self.oldest_video_pts.store(i64::MIN, Ordering::Relaxed);
     }
 
@@ -192,11 +291,28 @@ impl ReplayBuffer {
         idx
     }
 
-    pub fn push_video(&self, pkt: EncodedVideoPacket) {
+    pub fn push_video(&self, mut pkt: EncodedVideoPacket) {
         let evicted = {
             let mut v = self.video.lock();
-            self.video_bytes.fetch_add(pkt.data.len(), Ordering::Relaxed);
-            v.push_back(pkt);
+            if let Some(spill) = v.spill.as_mut() {
+                match spill.store(&pkt.data) {
+                    Ok(stored) => pkt.data = stored,
+                    Err(e) => {
+                        // Keep the packet in RAM rather than dropping footage.
+                        tracing::warn!("Replay buffer disk spill failed, keeping frame in RAM: {e}");
+                    }
+                }
+            }
+            let len = pkt.data.len();
+            if pkt.is_keyframe && !v.open.is_empty() {
+                let packets = std::mem::take(&mut v.open);
+                let bytes = std::mem::take(&mut v.open_bytes);
+                v.closed.push_back(Arc::new(Gop { packets, bytes }));
+            }
+            v.open.push(pkt);
+            v.open_bytes += len;
+            self.video_bytes.fetch_add(len, Ordering::Relaxed);
+            self.video_packets.fetch_add(1, Ordering::Relaxed);
             self.evict_video_locked(&mut v)
         };
         if evicted {
@@ -207,116 +323,168 @@ impl ReplayBuffer {
 
     pub fn push_audio(&self, pkt: EncodedAudioPacket) {
         let mut a = self.audio.lock();
-        self.audio_bytes.fetch_add(pkt.data.len(), Ordering::Relaxed);
-        a.push_back(pkt);
+        let len = pkt.data.len();
+        let starts_new_chunk = a
+            .open
+            .first()
+            .is_some_and(|first| pkt.pts_100ns - first.pts_100ns >= AUDIO_CHUNK_100NS);
+        if starts_new_chunk {
+            let packets = std::mem::take(&mut a.open);
+            let bytes = std::mem::take(&mut a.open_bytes);
+            let last_pts = packets.iter().map(|p| p.pts_100ns).max().unwrap_or(i64::MIN);
+            a.closed.push_back(Arc::new(AudioChunk {
+                packets,
+                bytes,
+                last_pts,
+            }));
+        }
+        a.open.push(pkt);
+        a.open_bytes += len;
+        self.audio_bytes.fetch_add(len, Ordering::Relaxed);
+        self.audio_packets.fetch_add(1, Ordering::Relaxed);
         self.evict_audio_locked(&mut a);
     }
 
     /// Drop whole GOPs older than the keep window. Returns true when anything was evicted.
-    fn evict_video_locked(&self, v: &mut VecDeque<EncodedVideoPacket>) -> bool {
-        let Some(latest_v) = v.back().map(|p| p.pts_100ns) else {
+    fn evict_video_locked(&self, v: &mut VideoState) -> bool {
+        let Some(latest_v) = v.latest_pts() else {
             self.oldest_video_pts.store(i64::MIN, Ordering::Relaxed);
             return false;
         };
         let target = self.target_secs.load(Ordering::Relaxed) as i64;
         let cutoff = latest_v - (target * HNS_PER_SEC + KEYFRAME_MARGIN_100NS);
 
-        // Find the last keyframe at or before cutoff so we always drop complete GOPs
-        let mut drop_before_idx = 0usize;
-        for (i, pkt) in v.iter().enumerate() {
-            if pkt.pts_100ns > cutoff {
-                break;
-            }
-            if pkt.is_keyframe {
-                drop_before_idx = i;
+        // A GOP may go once the GOP after it already starts at or before the cutoff, so the
+        // kept footage always begins on a keyframe no later than the cutoff.
+        let mut evicted = false;
+        while !v.closed.is_empty() && v.next_gop_start(0).is_some_and(|s| s <= cutoff) {
+            if let Some(gop) = v.closed.pop_front() {
+                self.video_bytes.fetch_sub(gop.bytes, Ordering::Relaxed);
+                self.video_packets
+                    .fetch_sub(gop.packets.len(), Ordering::Relaxed);
+                evicted = true;
             }
         }
-
-        if drop_before_idx > 0 {
-            let freed: usize = v.drain(..drop_before_idx).map(|p| p.data.len()).sum();
-            self.video_bytes.fetch_sub(freed, Ordering::Relaxed);
-        }
-        let oldest = v.front().map(|p| p.pts_100ns).unwrap_or(i64::MIN);
+        let oldest = v.oldest_pts().unwrap_or(i64::MIN);
         self.oldest_video_pts.store(oldest, Ordering::Relaxed);
-        drop_before_idx > 0
+        evicted
     }
 
-    fn evict_audio_locked(&self, a: &mut VecDeque<EncodedAudioPacket>) {
+    fn evict_audio_locked(&self, a: &mut AudioState) {
         let oldest_v_pts = self.oldest_video_pts.load(Ordering::Relaxed);
         if oldest_v_pts == i64::MIN {
             return;
         }
-        let mut freed = 0usize;
-        while a
-            .front()
-            .is_some_and(|p| p.pts_100ns < oldest_v_pts - AUDIO_LEAD_100NS)
-        {
-            if let Some(old) = a.pop_front() {
-                freed += old.data.len();
+        let keep_from = oldest_v_pts - AUDIO_LEAD_100NS;
+        while a.closed.front().is_some_and(|c| c.last_pts < keep_from) {
+            if let Some(chunk) = a.closed.pop_front() {
+                self.audio_bytes.fetch_sub(chunk.bytes, Ordering::Relaxed);
+                self.audio_packets
+                    .fetch_sub(chunk.packets.len(), Ordering::Relaxed);
             }
         }
-        if freed > 0 {
-            self.audio_bytes.fetch_sub(freed, Ordering::Relaxed);
+    }
+
+    fn raw_locked(v: &VideoState, a: &AudioState) -> RawSnapshot {
+        RawSnapshot {
+            gops: v.closed.iter().cloned().collect(),
+            open_video: v.open.clone(),
+            audio_chunks: a.closed.iter().cloned().collect(),
+            open_audio: a.open.clone(),
         }
     }
 
     /// Take a GOP-aligned snapshot, leaving the buffer intact (clips may overlap).
     pub fn snapshot(&self, requested_secs: Option<u32>) -> Option<ReplaySnapshot> {
         let header = self.header.read().clone()?;
-        let v = self.video.lock();
-        let a = self.audio.lock();
-        self.build_snapshot(header, &v, &a, requested_secs)
+        let raw = {
+            let v = self.video.lock();
+            let a = self.audio.lock();
+            Self::raw_locked(&v, &a)
+        };
+        self.build_snapshot(header, raw, requested_secs)
     }
 
     /// Take a GOP-aligned snapshot and immediately reset the buffer so subsequent clips
     /// start fresh from this moment with zero overlapping footage.
     pub fn snapshot_and_reset(&self, requested_secs: Option<u32>) -> Option<ReplaySnapshot> {
         let header = self.header.read().clone()?;
-        let mut v = self.video.lock();
-        let mut a = self.audio.lock();
-        let snap = self.build_snapshot(header, &v, &a, requested_secs)?;
-        self.clear_locked(&mut v, &mut a);
-        Some(snap)
+        let raw = {
+            let mut v = self.video.lock();
+            let mut a = self.audio.lock();
+            let has_keyframe = v.closed.iter().any(|g| g.starts_with_keyframe())
+                || v.open.first().is_some_and(|p| p.is_keyframe);
+            if !has_keyframe {
+                return None;
+            }
+            let raw = RawSnapshot {
+                gops: v.closed.drain(..).collect(),
+                open_video: std::mem::take(&mut v.open),
+                audio_chunks: a.closed.drain(..).collect(),
+                open_audio: std::mem::take(&mut a.open),
+            };
+            self.clear_locked(&mut v, &mut a);
+            raw
+        };
+        self.build_snapshot(header, raw, requested_secs)
     }
 
     fn build_snapshot(
         &self,
         header: StreamHeaderInfo,
-        video: &VecDeque<EncodedVideoPacket>,
-        audio: &VecDeque<EncodedAudioPacket>,
+        raw: RawSnapshot,
         requested_secs: Option<u32>,
     ) -> Option<ReplaySnapshot> {
-        let latest_pts = video.back()?.pts_100ns;
+        let latest_pts = raw
+            .open_video
+            .last()
+            .or_else(|| raw.gops.last().and_then(|g| g.packets.last()))?
+            .pts_100ns;
         let secs = requested_secs
             .unwrap_or_else(|| self.target_secs.load(Ordering::Relaxed))
             .clamp(5, 1800) as i64;
         let target_start = latest_pts - secs * HNS_PER_SEC;
 
-        // Pick the closest keyframe at or before target_start, or else the first keyframe in buffer
-        let mut start_idx = None;
-        for (i, pkt) in video.iter().enumerate() {
-            if pkt.is_keyframe {
-                if pkt.pts_100ns <= target_start {
-                    start_idx = Some(i);
-                } else {
-                    if start_idx.is_none() {
-                        start_idx = Some(i);
-                    }
-                    break;
-                }
-            }
+        // Every GOP (closed ones, then the open one) as a slice of packets.
+        let mut groups: Vec<&[EncodedVideoPacket]> =
+            raw.gops.iter().map(|g| g.packets.as_slice()).collect();
+        if !raw.open_video.is_empty() {
+            groups.push(&raw.open_video);
         }
 
-        let start_idx = start_idx?;
-        let start_pts = video[start_idx].pts_100ns;
+        // The last keyframe GOP starting at or before target_start, else the first keyframe GOP.
+        let mut start_group = None;
+        for (i, g) in groups.iter().enumerate() {
+            let Some(first) = g.first() else { continue };
+            if !first.is_keyframe {
+                continue;
+            }
+            if first.pts_100ns <= target_start {
+                start_group = Some(i);
+            } else {
+                if start_group.is_none() {
+                    start_group = Some(i);
+                }
+                break;
+            }
+        }
+        let start_group = start_group?;
+        let start_pts = groups[start_group][0].pts_100ns;
 
-        let video_packets: Vec<EncodedVideoPacket> =
-            video.iter().skip(start_idx).cloned().collect();
+        let video_packets: Vec<EncodedVideoPacket> = groups[start_group..]
+            .iter()
+            .flat_map(|g| g.iter().cloned())
+            .collect();
 
         let track_count = header.audio_tracks.len();
         let mut buckets: Vec<Vec<EncodedAudioPacket>> = vec![Vec::new(); track_count];
-        for pkt in audio
+        let audio_iter = raw
+            .audio_chunks
             .iter()
+            .filter(|c| c.last_pts >= start_pts)
+            .flat_map(|c| c.packets.iter())
+            .chain(raw.open_audio.iter());
+        for pkt in audio_iter
             .filter(|a| a.pts_100ns >= start_pts && a.pts_100ns <= latest_pts + AUDIO_LEAD_100NS)
         {
             if let Some(bucket) = buckets.get_mut(pkt.track_index) {
@@ -346,17 +514,17 @@ impl ReplayBuffer {
 
     pub fn telemetry(&self) -> BufferTelemetry {
         let target_secs = self.target_secs.load(Ordering::Relaxed);
-        let (raw_secs, video_packets) = {
+        let raw_secs = {
             let v = self.video.lock();
-            let secs = match (v.front(), v.back()) {
-                (Some(first), Some(last)) if last.pts_100ns >= first.pts_100ns => {
-                    ((last.pts_100ns - first.pts_100ns) as f64) / (HNS_PER_SEC as f64)
+            match (v.oldest_pts(), v.latest_pts()) {
+                (Some(first), Some(last)) if last >= first => {
+                    ((last - first) as f64) / (HNS_PER_SEC as f64)
                 }
                 _ => 0.0,
-            };
-            (secs, v.len())
+            }
         };
-        let audio_packets = self.audio.lock().len();
+        let video_packets = self.video_packets.load(Ordering::Relaxed);
+        let audio_packets = self.audio_packets.load(Ordering::Relaxed);
         let memory_bytes =
             self.video_bytes.load(Ordering::Relaxed) + self.audio_bytes.load(Ordering::Relaxed);
 
@@ -383,6 +551,7 @@ impl ReplayBuffer {
             estimated_full_bytes: estimated_full_bytes.max(memory_bytes as u64),
             video_packets,
             audio_packets,
+            on_disk: self.on_disk.load(Ordering::Relaxed),
         }
     }
 }
@@ -579,5 +748,36 @@ mod tests {
         let est = estimate_buffer_bytes(8_000_000, 0, 30);
         assert_eq!(est, 32_500_000);
         assert!(estimate_buffer_bytes(8_000_000, 24_000, 60) > est);
+    }
+
+    #[test]
+    fn disk_spilled_buffer_snapshots_identical_payloads() {
+        let dir = std::env::temp_dir().join(format!("klopping-rb-spill-{}", std::process::id()));
+        let rb = ReplayBuffer::new(10);
+        rb.set_spill_dir(Some(dir.clone()));
+        rb.configure(sample_header(), 10);
+        for i in 0..120i64 {
+            rb.push_video(EncodedVideoPacket {
+                pts_100ns: i * 1_000_000,
+                duration_100ns: 1_000_000,
+                is_keyframe: i % 10 == 0,
+                data: Bytes::from(vec![(i % 251) as u8; 1000]),
+            });
+        }
+        let t = rb.telemetry();
+        assert!(t.on_disk);
+        let snap = rb.snapshot(Some(10)).unwrap();
+        assert!(snap.video_packets[0].is_keyframe);
+        for p in &snap.video_packets {
+            let expected = ((p.pts_100ns / 1_000_000) % 251) as u8;
+            assert_eq!(p.data.len(), 1000);
+            assert!(p.data.iter().all(|&b| b == expected));
+        }
+        drop(snap);
+        rb.set_spill_dir(None);
+        rb.configure(sample_header(), 10);
+        assert!(!rb.telemetry().on_disk);
+        assert_eq!(std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0), 0);
+        std::fs::remove_dir_all(dir).ok();
     }
 }

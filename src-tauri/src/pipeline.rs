@@ -1,6 +1,8 @@
 use crate::system::{format_bytes, free_disk_bytes};
 use crate::timer::PreciseSleeper;
-use klopping_audio::mixer::{AudioMeterLevel, AudioMixer, MASTER_TRACK_ID, MASTER_TRACK_NAME};
+use klopping_audio::mixer::{
+    AudioMeterLevel, AudioMixer, PulledAudio, MASTER_TRACK_ID, MASTER_TRACK_NAME,
+};
 use klopping_audio::{MIX_CHANNELS, MIX_CHUNK_FRAMES, MIX_SAMPLE_RATE};
 use klopping_capture::create_capture_source;
 use klopping_capture::d3d::{D3DContext, GpuScalerNv12};
@@ -15,7 +17,8 @@ use klopping_encoder::{write_replay_clip, HNS_PER_SEC};
 use klopping_overlay::HudOverlay;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -28,13 +31,20 @@ const CAPTURE_REBUILD_INTERVAL: Duration = Duration::from_secs(2);
 const ENCODE_ERRORS_BEFORE_REBUILD: u32 = 15;
 /// Free space kept in reserve on the clips drive, on top of the clip itself.
 const DISK_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+/// How often the video thread checks whether an idle source (no game) became active again.
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Folder for the disk-backed replay buffer's temporary segment files.
+fn replay_spill_dir() -> PathBuf {
+    std::env::temp_dir().join("Klopping").join("replay-buffer")
+}
 
 /// Lowers the calling thread's priority until dropped. Clip saving runs on a shared
 /// blocking-pool thread, so the old priority is restored afterwards.
-struct BelowNormalPriority(i32);
+pub(crate) struct BelowNormalPriority(i32);
 
 impl BelowNormalPriority {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         use windows::Win32::System::Threading::{
             GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
         };
@@ -83,6 +93,8 @@ pub struct PipelineStatus {
     pub last_error: Option<String>,
     /// Game / app currently being captured, when known.
     pub active_app: Option<String>,
+    /// Recording is paused because no game is focused (record-only-in-game mode).
+    pub idle: bool,
 }
 
 struct RunningWorkers {
@@ -125,12 +137,14 @@ fn new_aac_track(id: &str, name: &str) -> Result<(AacAudioEncoder, AudioTrackInf
     Ok((enc, info))
 }
 
-/// Bitrate (bps) the pipeline will use for `config` given the source size.
+/// Bitrate (bps) the pipeline will use for `config` given the source size. Recommended
+/// bitrates are scaled down for codecs that need less for the same quality (AV1).
 pub fn resolve_bitrate_bps(config: &KloppingConfig, src_w: u32, src_h: u32) -> u32 {
     let kbps = config.custom_bitrate_kbps.unwrap_or_else(|| {
-        config
+        let base = config
             .quality_preset
-            .recommended_bitrate_kbps(config.fps, src_w, src_h)
+            .recommended_bitrate_kbps(config.fps, src_w, src_h);
+        (base as f64 * config.codec.bitrate_factor()).round() as u32
     });
     kbps * 1000
 }
@@ -154,6 +168,9 @@ impl KloppingPipeline {
         audio_mixer.sync_sources(&initial_config.audio_sources);
 
         let replay_buffer = Arc::new(ReplayBuffer::new(initial_config.replay_duration_secs));
+        // Segment files are deleted on close, even after a crash; this catches anything left
+        // behind if Windows could not.
+        klopping_encoder::spill::clean_stale_segments(&replay_spill_dir());
         let overlay = Arc::new(HudOverlay::start(initial_config.overlay_enabled));
 
         let status = Arc::new(Mutex::new(PipelineStatus {
@@ -167,6 +184,7 @@ impl KloppingPipeline {
             buffer: replay_buffer.telemetry(),
             last_error: None,
             active_app: None,
+            idle: false,
         }));
 
         Self {
@@ -223,6 +241,7 @@ impl KloppingPipeline {
         let bitrate_bps = resolve_bitrate_bps(config, src_w, src_h);
         let fps = config.fps.max(15);
         let codec = config.codec;
+        let keyframe_secs = config.keyframe_interval_secs;
 
         let scaler = GpuScalerNv12::new(&d3d, src_w, src_h, out_w, out_h, fps)?;
         let video_encoder = HardwareVideoEncoder::new(
@@ -233,6 +252,7 @@ impl KloppingPipeline {
             fps,
             bitrate_bps,
             codec,
+            keyframe_secs,
         )?;
 
         // Track 0 is always the mixed-down master so players that only play the first audio
@@ -265,6 +285,19 @@ impl KloppingPipeline {
             video_seq_header: video_encoder.seq_header().to_vec(),
             audio_tracks: initial_audio_tracks,
         };
+        // Large buffers (long durations / high bitrates) live in temporary files so they do
+        // not take gigabytes of RAM; see `BufferStorage`.
+        let estimated = estimate_buffer_memory(config, src_w, src_h);
+        let on_disk = config.buffer_storage.use_disk(estimated);
+        self.replay_buffer
+            .set_spill_dir(on_disk.then(replay_spill_dir));
+        if on_disk {
+            tracing::info!(
+                "Replay buffer on disk ({} estimated) in {}",
+                format_bytes(estimated),
+                replay_spill_dir().display()
+            );
+        }
         self.replay_buffer.configure(header, config.replay_duration_secs);
 
         {
@@ -277,10 +310,16 @@ impl KloppingPipeline {
             st.target_fps = fps;
             st.measured_fps = fps as f32;
             st.last_error = None;
+            st.idle = false;
         }
         *self.active_app.lock() = None;
 
         let stop = Arc::new(AtomicBool::new(false));
+        // Record-only-in-game: while the source is idle nothing is encoded, and the idle time
+        // is cut out of the timeline (subtracted from every later timestamp) so the buffer
+        // stays one continuous recording with no gap, and eviction keeps the game footage.
+        let idle = Arc::new(AtomicBool::new(false));
+        let idle_offset_100ns = Arc::new(AtomicI64::new(0));
         // Flush any pre-arm queued audio so audio and video start in exact lockstep.
         self.audio_mixer.flush_rings();
         let start_epoch = Instant::now();
@@ -292,6 +331,8 @@ impl KloppingPipeline {
         let v_app = self.active_app.clone();
         let v_target = config.capture_target.clone();
         let d3d_clone = d3d.clone();
+        let v_idle = idle.clone();
+        let v_idle_offset = idle_offset_100ns.clone();
 
         let video_thread = std::thread::Builder::new()
             .name("klopping-video-pipeline".into())
@@ -316,6 +357,8 @@ impl KloppingPipeline {
                 let mut error_shown = false;
                 let mut last_source_rebuild = Instant::now();
                 let mut last_app_poll = Instant::now() - Duration::from_secs(1);
+                // Scheduled tick at which the source went idle.
+                let mut idle_since: Option<Instant> = None;
 
                 let report_error = |msg: String, shown: &mut bool| {
                     v_status.lock().last_error = Some(msg);
@@ -338,14 +381,41 @@ impl KloppingPipeline {
                         // Fell far behind (system stall): skip ahead instead of bursting frames.
                         next_tick = now + frame_interval;
                     }
-                    let pts_100ns = (tick.saturating_duration_since(start_epoch).as_nanos() / 100) as i64;
-
                     if last_app_poll.elapsed() >= Duration::from_secs(1) {
                         last_app_poll = Instant::now();
                         *v_app.lock() = source.active_app_name();
                     }
 
-                    match source.next_frame(4) {
+                    let frame_result = source.next_frame(4);
+                    if source.is_idle() {
+                        if idle_since.is_none() {
+                            idle_since = Some(tick);
+                            v_idle.store(true, Ordering::Release);
+                            let mut st = v_status.lock();
+                            st.idle = true;
+                            st.measured_fps = 0.0;
+                            tracing::info!("No game focused: recording paused");
+                        }
+                        // Only the source's foreground polling has to keep running.
+                        next_tick = Instant::now() + IDLE_POLL_INTERVAL;
+                        frames_in_window = 0;
+                        window_start = Instant::now();
+                        continue;
+                    }
+                    if let Some(since) = idle_since.take() {
+                        let skipped = (tick.saturating_duration_since(since).as_nanos() / 100) as i64;
+                        // Offset first, then the flag: the audio thread reads them in reverse.
+                        v_idle_offset.fetch_add(skipped, Ordering::AcqRel);
+                        v_idle.store(false, Ordering::Release);
+                        v_status.lock().idle = false;
+                        needs_convert = true;
+                        tracing::info!("Game focused: recording resumed");
+                    }
+                    let pts_100ns = (tick.saturating_duration_since(start_epoch).as_nanos() / 100)
+                        as i64
+                        - v_idle_offset.load(Ordering::Acquire);
+
+                    match frame_result {
                         Ok(Some(frame)) => {
                             capture_failures = 0;
                             let (in_w, in_h, cur_out_w, cur_out_h) = scaler.dimensions();
@@ -449,6 +519,7 @@ impl KloppingPipeline {
                                                 fps,
                                                 bitrate_bps,
                                                 codec,
+                                                keyframe_secs,
                                             ) {
                                                 Ok(new_enc) => {
                                                     tracing::warn!("Hardware encoder rebuilt; replay buffer restarted");
@@ -488,6 +559,8 @@ impl KloppingPipeline {
         let a_stop = stop.clone();
         let a_rb = self.replay_buffer.clone();
         let a_mixer = self.audio_mixer.clone();
+        let a_idle = idle.clone();
+        let a_idle_offset = idle_offset_100ns.clone();
 
         let audio_thread = std::thread::Builder::new()
             .name("klopping-audio-pipeline".into())
@@ -498,6 +571,7 @@ impl KloppingPipeline {
                 let mut total_samples: i64 = 0;
                 let chunk_frames = MIX_CHUNK_FRAMES as i64;
                 let sample_rate = MIX_SAMPLE_RATE as i64;
+                let mut pulled = PulledAudio::default();
 
                 while !a_stop.load(Ordering::Relaxed) {
                     let elapsed_ns = start_epoch.elapsed().as_nanos() as i128;
@@ -514,23 +588,27 @@ impl KloppingPipeline {
                     // audio sample timestamps stay permanently aligned with video wall-clock PTS.
                     let mut chunks_this_wake = 0u32;
                     while total_samples + chunk_frames <= target_samples && chunks_this_wake < 50 {
-                        let pulled = a_mixer.pull_chunks();
-                        let pts_100ns = (total_samples * HNS_PER_SEC) / sample_rate;
+                        // Always drain the sources (keeps meters live and rings short), but
+                        // encode nothing while recording is paused for lack of a game.
+                        a_mixer.pull_chunks_into(&mut pulled);
+                        let raw_pts = (total_samples * HNS_PER_SEC) / sample_rate;
                         total_samples += chunk_frames;
                         chunks_this_wake += 1;
-
-                        let mut chunks: Vec<(&str, &str, &[i16])> =
-                            vec![(MASTER_TRACK_ID, MASTER_TRACK_NAME, &pulled.master_i16)];
-                        if pulled.tracks.len() > 1 {
-                            chunks.extend(
-                                pulled
-                                    .tracks
-                                    .iter()
-                                    .map(|t| (t.id.as_str(), t.name.as_str(), t.pcm_i16.as_slice())),
-                            );
+                        if a_idle.load(Ordering::Acquire) {
+                            continue;
                         }
+                        let pts_100ns = raw_pts - a_idle_offset.load(Ordering::Acquire);
 
-                        for (id, name, pcm) in chunks {
+                        // Track 0 is the master mix; per-source tracks only with 2+ sources.
+                        let per_source = if pulled.tracks.len() > 1 { pulled.tracks.len() } else { 0 };
+                        for k in 0..=per_source {
+                            let (id, name, pcm) = if k == 0 {
+                                (MASTER_TRACK_ID, MASTER_TRACK_NAME, pulled.master_i16.as_slice())
+                            } else {
+                                let t = &pulled.tracks[k - 1];
+                                (t.id.as_str(), t.name.as_str(), t.pcm_i16.as_slice())
+                            };
+
                             let enc_pos = if let Some(pos) =
                                 encoders.iter().position(|(eid, _, _)| eid == id)
                             {
@@ -572,6 +650,7 @@ impl KloppingPipeline {
             let mut st = self.status.lock();
             st.running = false;
             st.measured_fps = 0.0;
+            st.idle = false;
         }
         *self.active_app.lock() = None;
     }
@@ -589,9 +668,9 @@ impl KloppingPipeline {
         }
 
         config.ensure_output_dir()?;
-        // MP4/MOV are written to a temp file and then rewritten with the index up front,
-        // so budget roughly twice the clip size plus a reserve.
-        let needed = (telemetry.memory_bytes as u64) * 2 + DISK_RESERVE_BYTES;
+        // Clips are written once (to `<name>.part`, then renamed), so the clip size plus a
+        // reserve is enough.
+        let needed = telemetry.memory_bytes as u64 + DISK_RESERVE_BYTES;
         if let Some(free) = free_disk_bytes(&config.output_dir) {
             if free < needed {
                 return Err(KloppingError::Encoder(format!(

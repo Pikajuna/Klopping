@@ -11,3 +11,6 @@ serde.workspace = true
 tracing.workspace = true
 windows.workspace = true
 windows-core.workspace = true
+
+[dev-dependencies]
+klopping-capture.workspace = true

@@ -114,7 +114,22 @@ pub fn validate_clip_path(clips_dir: &Path, requested: &Path) -> Result<PathBuf>
     if !has_clip_extension(&file) {
         return Err(reject("not a .mp4/.mkv/.mov video"));
     }
-    Ok(file)
+    Ok(strip_verbatim_prefix(&file))
+}
+
+/// `canonicalize` returns verbatim paths (`\\?\C:\...`, `\\?\UNC\server\...`), which Media
+/// Foundation rejects. Turn them back into ordinary Win32 paths.
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest.as_bytes().get(1) == Some(&b':') {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
 }
 
 pub fn scan_clips(dir: &Path) -> Result<Vec<ClipMetadata>> {
@@ -314,6 +329,22 @@ mod tests {
         let second = unique_clip_path(&dir, "a.mp4");
         assert_eq!(second.file_name().unwrap(), "a_2.mp4");
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn strips_verbatim_prefixes() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Videos\a.mp4")),
+            PathBuf::from(r"C:\Videos\a.mp4")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\nas\clips\a.mp4")),
+            PathBuf::from(r"\\nas\clips\a.mp4")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"C:\plain.mp4")),
+            PathBuf::from(r"C:\plain.mp4")
+        );
     }
 
     #[test]

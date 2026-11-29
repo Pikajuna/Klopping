@@ -973,6 +973,15 @@ body,
   color: var(--accent-contrast);
 }
 
+/* Option this PC cannot use (e.g. AV1 without an AV1 hardware encoder). */
+.seg-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-secondary);
+}
+
 /* ==================== Audio Mixer Rows + ASCII VU Meters ==================== */
 .mixer-toolbar {
   display: flex;

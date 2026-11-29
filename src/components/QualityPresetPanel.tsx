@@ -3,8 +3,11 @@ import { DitherCanvas } from "./DitherCanvas";
 import { SettingsBackdrop } from "./SettingsBackdrop";
 import { PixelFolder } from "./PixelIcons";
 import { HotkeyRecorder } from "./HotkeyRecorder";
+import { UpdatesRow } from "./UpdatesRow";
 import { api, formatBytes, formatDurationCompact, parseDurationSecs } from "../lib/tauri";
 import type {
+  BufferStorage,
+  EncoderSupport,
   KloppingConfig,
   QualityPreset,
   VideoCodec,
@@ -42,6 +45,39 @@ const DURATION_OPTIONS = [
 ];
 
 const LARGE_BUFFER_BYTES = 4 * 1024 * 1024 * 1024;
+/** Matches the backend: Auto storage moves buffers above this size to disk. */
+const AUTO_DISK_BUFFER_BYTES = 2 * 1024 * 1024 * 1024;
+
+const CODECS: Array<{ value: VideoCodec; label: string; note: string }> = [
+  { value: "h264", label: "H.264", note: "Plays everywhere" },
+  { value: "hevc", label: "HEVC", note: "Smaller files, needs HEVC support to play" },
+  { value: "av1", label: "AV1", note: "~30% smaller at the same quality" },
+];
+const STORAGE_OPTIONS: Array<{ value: BufferStorage; label: string; note: string }> = [
+  { value: "auto", label: "Auto", note: "RAM for short buffers, disk once it would pass 2 GB" },
+  { value: "memory", label: "RAM", note: "Fastest; uses memory for the whole buffer" },
+  { value: "disk", label: "Disk", note: "Temporary files; Windows keeps what fits in RAM" },
+];
+
+function codecLabel(codec: VideoCodec): string {
+  return CODECS.find((c) => c.value === codec)?.label ?? "H.264";
+}
+
+/** Which codecs this PC can encode in hardware (null while unknown). */
+function useEncoderSupport(): EncoderSupport | null {
+  const [support, setSupport] = useState<EncoderSupport | null>(null);
+  useEffect(() => {
+    let live = true;
+    api
+      .getEncoderSupport()
+      .then((s) => live && setSupport(s))
+      .catch(() => live && setSupport(null));
+    return () => {
+      live = false;
+    };
+  }, []);
+  return support;
+}
 
 interface ToggleRowProps {
   label: string;
@@ -70,12 +106,13 @@ function ToggleRow({ label, hint, on, onToggle }: ToggleRowProps) {
   );
 }
 
-/** Ask the backend how much RAM the replay buffer will use with this config. */
+/** Ask the backend how big the replay buffer will get with this config. */
 function useBufferEstimate(config: KloppingConfig): number | null {
   const [bytes, setBytes] = useState<number | null>(null);
   const key = JSON.stringify([
     config.qualityPreset,
     config.fps,
+    config.codec,
     config.customBitrateKbps,
     config.replayDurationSecs,
     config.audioSources.filter((s) => s.enabled).length,
@@ -96,10 +133,12 @@ function useBufferEstimate(config: KloppingConfig): number | null {
   return bytes;
 }
 
-function calcAutoMbps(presetType: QualityPreset["type"], fps: number): number {
+function calcAutoMbps(presetType: QualityPreset["type"], fps: number, codec: VideoCodec): number {
   const base = PRESETS.find((p) => p.preset.type === presetType)?.baseMbps ?? 20;
   const factor = fps <= 35 ? 0.72 : fps <= 65 ? 1.0 : fps <= 125 ? 1.45 : 1.65;
-  return Math.round(base * factor);
+  // AV1 reaches the same quality with less bitrate (matches the backend's codec factor).
+  const codecFactor = codec === "av1" ? 0.7 : 1.0;
+  return Math.round(base * factor * codecFactor);
 }
 
 export function QualityPresetPanel({
@@ -109,7 +148,10 @@ export function QualityPresetPanel({
   onOpenFolder,
 }: QualityPresetPanelProps) {
   const activePreset = PRESETS.find((p) => p.preset.type === config.qualityPreset.type);
-  const autoMbps = calcAutoMbps(config.qualityPreset.type, config.fps);
+  const autoMbps = calcAutoMbps(config.qualityPreset.type, config.fps, config.codec);
+  const encoderSupport = useEncoderSupport();
+  const bufferStorage: BufferStorage = config.bufferStorage ?? "auto";
+  const keyframeSecs = config.keyframeIntervalSecs ?? 1;
   const currentContainer: VideoContainer = config.container ?? "mp4";
   const mbpsDisplay = config.customBitrateKbps
     ? `${Math.round(config.customBitrateKbps / 1000)} MBPS`
@@ -180,7 +222,7 @@ export function QualityPresetPanel({
             </h1>
             <p className="studio-banner-meta mono">
               [SPEC] {(activePreset?.label ?? "CUSTOM").toUpperCase()} · {config.fps}FPS ·{" "}
-              {config.codec === "hevc" ? "HEVC" : "H.264"}/{currentContainer.toUpperCase()} ·{" "}
+              {codecLabel(config.codec)}/{currentContainer.toUpperCase()} ·{" "}
               {mbpsDisplay}
             </p>
           </div>
@@ -262,18 +304,57 @@ export function QualityPresetPanel({
             <div className="pref-row">
               <div className="pref-label-group">
                 <span className="pref-label">Codec</span>
-                <span className="pref-hint">BT.709 Peak VBR</span>
+                <span
+                  className="pref-hint"
+                  data-tone={encoderSupport && !encoderSupport[config.codec] ? "warning" : undefined}
+                >
+                  {encoderSupport && !encoderSupport[config.codec]
+                    ? `No ${codecLabel(config.codec)} hardware encoder found on this PC`
+                    : `${CODECS.find((c) => c.value === config.codec)?.note} · BT.709 Peak VBR`}
+                  {encoderSupport && !encoderSupport.av1
+                    ? " · AV1 needs an RTX 40, RX 7000 or Arc GPU"
+                    : ""}
+                </span>
               </div>
               <div className="segmented" role="group" aria-label="Video codec">
-                {(["h264", "hevc"] as VideoCodec[]).map((codec) => (
+                {CODECS.map((c) => {
+                  const unsupported = encoderSupport !== null && !encoderSupport[c.value];
+                  return (
+                    <button
+                      key={c.value}
+                      type="button"
+                      className="stl-btn seg-btn mono"
+                      aria-pressed={config.codec === c.value}
+                      disabled={unsupported && config.codec !== c.value}
+                      title={unsupported ? `No ${c.label} hardware encoder on this PC` : c.note}
+                      onClick={() => onUpdateConfig({ ...config, codec: c.value })}
+                    >
+                      {c.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="pref-row">
+              <div className="pref-label-group">
+                <span className="pref-label">Keyframe Interval</span>
+                <span className="pref-hint">
+                  {keyframeSecs === 2
+                    ? "Slightly smaller files · clips and trims start on 2s steps"
+                    : "Clips and trims start within 1s of where you ask"}
+                </span>
+              </div>
+              <div className="segmented" role="group" aria-label="Keyframe interval">
+                {[1, 2].map((secs) => (
                   <button
-                    key={codec}
+                    key={secs}
                     type="button"
                     className="stl-btn seg-btn mono"
-                    aria-pressed={config.codec === codec}
-                    onClick={() => onUpdateConfig({ ...config, codec })}
+                    aria-pressed={keyframeSecs === secs}
+                    onClick={() => onUpdateConfig({ ...config, keyframeIntervalSecs: secs })}
                   >
-                    {codec === "h264" ? "H.264" : "HEVC"}
+                    {secs}s
                   </button>
                 ))}
               </div>
@@ -323,17 +404,20 @@ export function QualityPresetPanel({
                 <span className="pref-hint mono">
                   Active: {formatDurationCompact(config.replayDurationSecs)} · Custom: 45s, 7m, 2:30 (5s–30m)
                 </span>
-                {estimateBytes !== null && (
-                  <span
-                    className="pref-hint mono"
-                    data-tone={estimateBytes >= LARGE_BUFFER_BYTES ? "warning" : undefined}
-                  >
-                    RAM when full: ~{formatBytes(estimateBytes)}
-                    {estimateBytes >= LARGE_BUFFER_BYTES
-                      ? " · large — lower length, resolution or bitrate if your PC runs low on memory"
-                      : ""}
-                  </span>
-                )}
+                {estimateBytes !== null && (() => {
+                  const onDisk =
+                    bufferStorage === "disk" ||
+                    (bufferStorage === "auto" && estimateBytes > AUTO_DISK_BUFFER_BYTES);
+                  const warn = !onDisk && estimateBytes >= LARGE_BUFFER_BYTES;
+                  return (
+                    <span className="pref-hint mono" data-tone={warn ? "warning" : undefined}>
+                      {onDisk ? "Disk" : "RAM"} when full: ~{formatBytes(estimateBytes)}
+                      {warn
+                        ? " · large — use Disk storage or lower length, resolution or bitrate"
+                        : ""}
+                    </span>
+                  );
+                })()}
               </div>
               <div className="duration-controls">
                 <div className="segmented" role="group" aria-label="Replay buffer length">
@@ -376,6 +460,28 @@ export function QualityPresetPanel({
                     Set
                   </button>
                 </form>
+              </div>
+            </div>
+
+            <div className="pref-row">
+              <div className="pref-label-group">
+                <span className="pref-label">Buffer Storage</span>
+                <span className="pref-hint">
+                  {STORAGE_OPTIONS.find((o) => o.value === bufferStorage)?.note}
+                </span>
+              </div>
+              <div className="segmented" role="group" aria-label="Replay buffer storage">
+                {STORAGE_OPTIONS.map((o) => (
+                  <button
+                    key={o.value}
+                    type="button"
+                    className="stl-btn seg-btn mono"
+                    aria-pressed={bufferStorage === o.value}
+                    onClick={() => onUpdateConfig({ ...config, bufferStorage: o.value })}
+                  >
+                    {o.label}
+                  </button>
+                ))}
               </div>
             </div>
 
@@ -492,6 +598,17 @@ export function QualityPresetPanel({
               on={config.playSaveSound}
               onToggle={(v) => void onUpdateConfig({ ...config, playSaveSound: v })}
             />
+          </div>
+        </section>
+
+        <section className="prefs-section" aria-labelledby="updates-settings-heading">
+          <div className="prefs-section-head">
+            <h2 id="updates-settings-heading" className="prefs-section-title">
+              Updates
+            </h2>
+          </div>
+          <div className="prefs-list">
+            <UpdatesRow />
           </div>
         </section>
       </div>

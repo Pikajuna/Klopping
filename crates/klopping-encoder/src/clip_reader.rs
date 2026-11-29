@@ -16,7 +16,8 @@ use std::path::Path;
 use windows::core::{GUID, PCWSTR, PROPVARIANT};
 use windows::Win32::Media::MediaFoundation::{
     IMFMediaType, IMFSample, IMFSourceReader, MFCreateSourceReaderFromURL, MFMediaType_Audio,
-    MFMediaType_Video, MFSampleExtension_CleanPoint, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFMediaType_Video, MFSampleExtension_CleanPoint, MFVideoFormat_AV1, MFVideoFormat_H264,
+    MFVideoFormat_HEVC,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
     MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
     MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE, MF_MT_USER_DATA, MF_PD_DURATION,
@@ -107,35 +108,10 @@ pub(crate) fn length_prefixed_to_annex_b(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Collect the parameter-set NAL units (H.264 SPS/PPS, HEVC VPS/SPS/PPS) from an Annex-B
-/// keyframe so the output file gets a proper sequence header.
-fn extract_parameter_sets(annex_b: &[u8], codec: VideoCodec) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut starts = Vec::new();
-    let mut i = 0;
-    while i + 3 < annex_b.len() {
-        if annex_b[i..i + 4] == [0, 0, 0, 1] {
-            starts.push(i + 4);
-            i += 4;
-        } else {
-            i += 1;
-        }
-    }
-    for (n, &s) in starts.iter().enumerate() {
-        let end = starts.get(n + 1).map(|e| e - 4).unwrap_or(annex_b.len());
-        let Some(&first) = annex_b.get(s) else {
-            continue;
-        };
-        let is_param_set = match codec {
-            VideoCodec::H264 => matches!(first & 0x1f, 7 | 8),
-            VideoCodec::Hevc => matches!((first >> 1) & 0x3f, 32..=34),
-        };
-        if is_param_set {
-            out.extend_from_slice(&[0, 0, 0, 1]);
-            out.extend_from_slice(&annex_b[s..end]);
-        }
-    }
-    out
+/// Collect the parameter sets (H.264 SPS/PPS, HEVC VPS/SPS/PPS) or AV1 sequence header from
+/// a keyframe so the output file gets a proper decoder configuration.
+fn extract_parameter_sets(keyframe: &[u8], codec: VideoCodec) -> Vec<u8> {
+    crate::bitstream::extract_sequence_header(keyframe, codec)
 }
 
 enum StreamKind {
@@ -186,7 +162,10 @@ pub fn trim_clip(
                         break;
                     };
                     let alt_sub = alt.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default();
-                    if alt_sub == MFVideoFormat_H264 || alt_sub == MFVideoFormat_HEVC {
+                    if alt_sub == MFVideoFormat_H264
+                        || alt_sub == MFVideoFormat_HEVC
+                        || alt_sub == MFVideoFormat_AV1
+                    {
                         mt = alt;
                         subtype = alt_sub;
                         break;
@@ -199,6 +178,9 @@ pub fn trim_clip(
                     VideoCodec::H264
                 } else if subtype == MFVideoFormat_HEVC {
                     VideoCodec::Hevc
+                } else if subtype == MFVideoFormat_AV1 || is_fourcc(tag, b"av01") {
+                    // AV1 samples are OBUs in every container: no conversion needed.
+                    VideoCodec::Av1
                 } else if is_fourcc(tag, b"avc1") || is_fourcc(tag, b"avc3") {
                     length_prefixed_video = true;
                     VideoCodec::H264
@@ -207,7 +189,7 @@ pub fn trim_clip(
                     VideoCodec::Hevc
                 } else {
                     return Err(KloppingError::Encoder(format!(
-                        "Unsupported video codec in clip (expected H.264 or HEVC, got {subtype:?})."
+                        "Unsupported video codec in clip (expected H.264, HEVC or AV1, got {subtype:?})."
                     )));
                 };
                 let size = mt.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);

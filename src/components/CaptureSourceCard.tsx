@@ -29,10 +29,20 @@ export function CaptureSourceCard({
   const isAutoFullscreen = config.captureTarget.kind === "autoFullscreen";
   const pauseOnAltTab =
     config.captureTarget.kind === "autoFullscreen" ? config.captureTarget.pauseOnAltTab : false;
+  const recordOnlyInGame =
+    config.captureTarget.kind === "autoFullscreen"
+      ? (config.captureTarget.recordOnlyInGame ?? false)
+      : false;
 
   const activeTargetSummary =
     config.captureTarget.kind === "autoFullscreen"
-      ? `AUTO FULLSCREEN · DXGI SAFE${config.captureTarget.pauseOnAltTab ? " · PAUSE ON ALT-TAB" : " · DESKTOP FALLBACK"}`
+      ? `AUTO FULLSCREEN · DXGI SAFE${
+          recordOnlyInGame
+            ? " · GAME ONLY"
+            : config.captureTarget.pauseOnAltTab
+              ? " · PAUSE ON ALT-TAB"
+              : " · DESKTOP FALLBACK"
+        }`
       : config.captureTarget.kind === "monitor"
         ? `DISPLAY ${config.captureTarget.index + 1} · DXGI + AUTO FULLSCREEN`
         : `WINDOW · ${config.captureTarget.processName}`;
@@ -80,6 +90,7 @@ export function CaptureSourceCard({
                 onSelectTarget({
                   kind: "autoFullscreen",
                   pauseOnAltTab,
+                  recordOnlyInGame,
                 })
               }
             >
@@ -190,6 +201,33 @@ export function CaptureSourceCard({
             {isAutoFullscreen && (
               <div className="pref-row">
                 <div className="pref-label-group">
+                  <span className="pref-label">Record Only In Game</span>
+                  <span className="pref-hint">
+                    Stop capturing and encoding while no fullscreen game is focused · the buffer
+                    keeps your game footage and continues when you return
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className={`stl-btn ${recordOnlyInGame ? "btn-primary" : "btn-secondary"}`}
+                  aria-pressed={recordOnlyInGame}
+                  aria-label="Record only in game"
+                  onClick={() =>
+                    onSelectTarget({
+                      kind: "autoFullscreen",
+                      pauseOnAltTab,
+                      recordOnlyInGame: !recordOnlyInGame,
+                    })
+                  }
+                >
+                  {recordOnlyInGame ? "[ON]" : "[OFF]"}
+                </button>
+              </div>
+            )}
+
+            {isAutoFullscreen && !recordOnlyInGame && (
+              <div className="pref-row">
+                <div className="pref-label-group">
                   <span className="pref-label">Pause on Alt-Tab</span>
                   <span className="pref-hint">
                     Hold last game frame instead of capturing desktop/apps while unfocused
@@ -203,6 +241,7 @@ export function CaptureSourceCard({
                     onSelectTarget({
                       kind: "autoFullscreen",
                       pauseOnAltTab: !pauseOnAltTab,
+                      recordOnlyInGame,
                     })
                   }
                 >

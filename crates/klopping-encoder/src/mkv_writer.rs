@@ -1,60 +1,172 @@
+use crate::bitstream::{build_codec_config, video_sample_len, write_video_sample};
+use crate::mp4_writer::{aac_audio_specific_config, write_atomically, CountingWriter};
 use crate::replay_buffer::ReplaySnapshot;
 use crate::HNS_PER_SEC;
 use klopping_core::config::VideoCodec;
 use klopping_core::{KloppingError, Result};
-use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 
-/// Pure-Rust Matroska (.mkv) muxer for already-encoded H.264/HEVC + AAC packets.
-/// Produces a spec-compliant Matroska v4 file with BT.709 colorimetry, AVCC/HVCC CodecPrivate,
+/// Pure-Rust Matroska (.mkv) muxer for already-encoded H.264/HEVC/AV1 + AAC packets.
+/// Produces a Matroska v4 file with BT.709 colorimetry, AVCC/HVCC/AV1 CodecPrivate,
 /// AAC AudioSpecificConfig, keyframe-aligned Clusters, and a Cues seek index.
+///
+/// The layout (every cluster and block size) is computed from packet sizes first, so the
+/// file is streamed to disk in one pass without holding a second copy of the clip in RAM.
 pub fn write_replay_mkv(snapshot: &ReplaySnapshot, output_path: &Path) -> Result<()> {
     if snapshot.video_packets.is_empty() {
         return Err(KloppingError::Encoder("No video packets to write to MKV".into()));
     }
-    if let Some(parent) = output_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    write_mkv_file(snapshot, output_path)
+}
 
-    let tmp_path = output_path.with_extension("mkv.tmp");
-    let res = write_mkv_file(snapshot, &tmp_path);
-    if let Err(err) = res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
+#[derive(Clone, Copy)]
+enum BlockSource {
+    Video(usize),
+    Audio(usize, usize),
+}
 
-    if output_path.exists() {
-        let _ = std::fs::remove_file(output_path);
+struct BlockPlan {
+    source: BlockSource,
+    track_num: u8,
+    rel_ts: i16,
+    keyframe: bool,
+    data_len: usize,
+}
+
+struct ClusterPlan {
+    ts_ms: u64,
+    blocks: Vec<BlockPlan>,
+    /// Bytes of the cluster body (timestamp element + blocks).
+    body_len: u64,
+}
+
+impl ClusterPlan {
+    fn element_len(&self) -> u64 {
+        4 + encode_vint_size(self.body_len).len() as u64 + self.body_len
     }
-    std::fs::rename(&tmp_path, output_path)?;
-    Ok(())
+}
+
+fn simple_block_len(data_len: usize) -> u64 {
+    let payload = 4 + data_len as u64;
+    1 + encode_vint_size(payload).len() as u64 + payload
+}
+
+fn cluster_timestamp_elem(ts_ms: u64) -> Vec<u8> {
+    let mut v = Vec::with_capacity(10);
+    ebml_uint(&mut v, 0xE7, ts_ms);
+    v
+}
+
+fn push_block(clusters: &mut Vec<ClusterPlan>, ts_ms: u64, force_new: bool, mut block: BlockPlan) {
+    let need_new = match clusters.last() {
+        None => true,
+        Some(c) => force_new || ts_ms < c.ts_ms || ts_ms - c.ts_ms > 30_000,
+    };
+    if need_new {
+        clusters.push(ClusterPlan {
+            ts_ms,
+            blocks: Vec::new(),
+            body_len: cluster_timestamp_elem(ts_ms).len() as u64,
+        });
+    }
+    let cluster = clusters.last_mut().expect("cluster exists");
+    block.rel_ts =
+        (ts_ms as i64 - cluster.ts_ms as i64).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+    cluster.body_len += simple_block_len(block.data_len);
+    cluster.blocks.push(block);
+}
+
+/// Interleave video and audio blocks in timestamp order and group them into clusters that
+/// start on video keyframes (and never span more than 30 s).
+fn plan_clusters(snapshot: &ReplaySnapshot) -> Vec<ClusterPlan> {
+    let codec = snapshot.header.codec;
+    let base_pts = snapshot.start_pts_100ns;
+    let mut clusters: Vec<ClusterPlan> = Vec::new();
+    let mut v_idx = 0usize;
+    let mut a_indices = vec![0usize; snapshot.audio_tracks.len()];
+
+    loop {
+        enum Next {
+            Video(i64),
+            Audio(usize, i64),
+        }
+        let mut next: Option<Next> = snapshot
+            .video_packets
+            .get(v_idx)
+            .map(|v| Next::Video(v.pts_100ns));
+        for (t, track) in snapshot.audio_tracks.iter().enumerate() {
+            if let Some(a) = track.packets.get(a_indices[t]) {
+                let take = match next {
+                    None => true,
+                    Some(Next::Video(pts)) | Some(Next::Audio(_, pts)) => a.pts_100ns < pts,
+                };
+                if take {
+                    next = Some(Next::Audio(t, a.pts_100ns));
+                }
+            }
+        }
+
+        match next {
+            None => break,
+            Some(Next::Video(_)) => {
+                let i = v_idx;
+                v_idx += 1;
+                let pkt = &snapshot.video_packets[i];
+                let data_len = video_sample_len(&pkt.data, codec);
+                if data_len == 0 {
+                    continue;
+                }
+                let ts_ms = ((pkt.pts_100ns - base_pts).max(0) / 10_000) as u64;
+                let starts_gop =
+                    pkt.is_keyframe && clusters.last().is_some_and(|c| !c.blocks.is_empty());
+                push_block(
+                    &mut clusters,
+                    ts_ms,
+                    starts_gop,
+                    BlockPlan {
+                        source: BlockSource::Video(i),
+                        track_num: 1,
+                        rel_ts: 0,
+                        keyframe: pkt.is_keyframe,
+                        data_len,
+                    },
+                );
+            }
+            Some(Next::Audio(t, _)) => {
+                let i = a_indices[t];
+                a_indices[t] += 1;
+                let pkt = &snapshot.audio_tracks[t].packets[i];
+                if pkt.data.is_empty() {
+                    continue;
+                }
+                let ts_ms = ((pkt.pts_100ns - base_pts).max(0) / 10_000) as u64;
+                push_block(
+                    &mut clusters,
+                    ts_ms,
+                    false,
+                    BlockPlan {
+                        source: BlockSource::Audio(t, i),
+                        track_num: (t + 2).min(126) as u8,
+                        rel_ts: 0,
+                        keyframe: true,
+                        data_len: pkt.data.len(),
+                    },
+                );
+            }
+        }
+    }
+    clusters
 }
 
 fn write_mkv_file(snapshot: &ReplaySnapshot, path: &Path) -> Result<()> {
     let h = &snapshot.header;
+    let codec_private = build_codec_config(snapshot)?;
 
-    // 1. Build video CodecPrivate (AVCC for H.264, HVCC for HEVC)
-    let codec_private = match h.codec {
-        VideoCodec::H264 => build_avcc_from_snapshot(snapshot)?,
-        VideoCodec::Hevc => build_hvcc_from_snapshot(snapshot)?,
-    };
-
-    // 2. Build per-track AAC AudioSpecificConfig (2+ bytes). MF_MT_USER_DATA is HEAACWAVEINFO (12-byte header + ASC).
     let audio_ascs: Vec<Vec<u8>> = snapshot
         .audio_tracks
         .iter()
-        .map(|track| {
-            let ud = &track.info.user_data;
-            if ud.len() >= 14 {
-                ud[12..].to_vec()
-            } else if ud.len() == 2 {
-                ud.clone()
-            } else {
-                // 48 kHz Stereo AAC-LC default AudioSpecificConfig
-                vec![0x11, 0x90]
-            }
-        })
+        .map(|track| aac_audio_specific_config(&track.info.user_data))
         .collect();
 
     let base_pts = snapshot.start_pts_100ns;
@@ -65,7 +177,6 @@ fn write_mkv_file(snapshot: &ReplaySnapshot, path: &Path) -> Result<()> {
         .unwrap_or(HNS_PER_SEC);
     let duration_ms = (last_v_pts as f64) / 10_000.0;
 
-    // 3. Build EBML header
     let ebml_header = ebml_master(0x1A45DFA3, |b| {
         ebml_uint(b, 0x4286, 1); // EBMLVersion
         ebml_uint(b, 0x42F7, 1); // EBMLReadVersion
@@ -76,7 +187,6 @@ fn write_mkv_file(snapshot: &ReplaySnapshot, path: &Path) -> Result<()> {
         ebml_uint(b, 0x4285, 2); // DocTypeReadVersion
     });
 
-    // 4. Build Info element
     let info_elem = ebml_master(0x1549A966, |b| {
         ebml_uint(b, 0x2AD7B1, 1_000_000); // TimestampScale = 1ms
         ebml_f64(b, 0x4489, duration_ms); // Duration (in TimestampScale units = ms)
@@ -84,11 +194,11 @@ fn write_mkv_file(snapshot: &ReplaySnapshot, path: &Path) -> Result<()> {
         ebml_str(b, 0x5741, "Klopping"); // WritingApp
     });
 
-    // 5. Build Tracks element
     let default_v_dur_ns = 1_000_000_000u64 / (h.fps.max(1) as u64);
     let video_codec_id = match h.codec {
         VideoCodec::H264 => "V_MPEG4/ISO/AVC",
         VideoCodec::Hevc => "V_MPEGH/ISO/HEVC",
+        VideoCodec::Av1 => "V_AV1",
     };
 
     let tracks_elem = ebml_master(0x1654AE6B, |b| {
@@ -145,113 +255,11 @@ fn write_mkv_file(snapshot: &ReplaySnapshot, path: &Path) -> Result<()> {
         }
     });
 
-    // 6. Build interleaved Clusters + record Cue points
-    let mut clusters: Vec<(u64, Vec<u8>)> = Vec::new();
-    let mut cur_cluster_ts: Option<u64> = None;
-    let mut cur_cluster_body: Vec<u8> = Vec::new();
+    let clusters = plan_clusters(snapshot);
+    let clusters_len: u64 = clusters.iter().map(|c| c.element_len()).sum();
 
-    let flush_cluster = |ts_opt: &mut Option<u64>,
-                         body: &mut Vec<u8>,
-                         out: &mut Vec<(u64, Vec<u8>)>| {
-        if let Some(ts) = ts_opt.take() {
-            if !body.is_empty() {
-                let mut full_body = Vec::with_capacity(body.len() + 16);
-                ebml_uint(&mut full_body, 0xE7, ts); // Cluster Timestamp
-                full_body.extend_from_slice(body);
-                let elem = wrap_element(0x1F43B675, &full_body);
-                out.push((ts, elem));
-                body.clear();
-            }
-        }
-    };
-
-    let mut v_idx = 0usize;
-    let mut a_indices = vec![0usize; snapshot.audio_tracks.len()];
-
-    loop {
-        enum NextStream {
-            Video(i64),
-            Audio(usize, i64),
-        }
-
-        let mut next: Option<NextStream> = snapshot
-            .video_packets
-            .get(v_idx)
-            .map(|v| NextStream::Video(v.pts_100ns));
-
-        for (t, track) in snapshot.audio_tracks.iter().enumerate() {
-            if let Some(a) = track.packets.get(a_indices[t]) {
-                let take = match next {
-                    None => true,
-                    Some(NextStream::Video(pts)) | Some(NextStream::Audio(_, pts)) => {
-                        a.pts_100ns < pts
-                    }
-                };
-                if take {
-                    next = Some(NextStream::Audio(t, a.pts_100ns));
-                }
-            }
-        }
-
-        match next {
-            None => break,
-            Some(NextStream::Video(_)) => {
-                let pkt = &snapshot.video_packets[v_idx];
-                v_idx += 1;
-                if pkt.data.is_empty() {
-                    continue;
-                }
-                let ts_ms = ((pkt.pts_100ns - base_pts).max(0) / 10_000) as u64;
-                let avcc_payload = annexb_to_length_prefixed(&pkt.data, h.codec);
-                if avcc_payload.is_empty() {
-                    continue;
-                }
-
-                let need_new_cluster = match cur_cluster_ts {
-                    None => true,
-                    Some(base) => {
-                        (pkt.is_keyframe && !cur_cluster_body.is_empty())
-                            || ts_ms < base
-                            || (ts_ms - base) > 30_000
-                    }
-                };
-                if need_new_cluster {
-                    flush_cluster(&mut cur_cluster_ts, &mut cur_cluster_body, &mut clusters);
-                    cur_cluster_ts = Some(ts_ms);
-                }
-                let cluster_base = cur_cluster_ts.unwrap();
-                let rel_ts = (ts_ms as i64 - cluster_base as i64)
-                    .clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-                write_simple_block(&mut cur_cluster_body, 1, rel_ts, pkt.is_keyframe, &avcc_payload);
-            }
-            Some(NextStream::Audio(t, _)) => {
-                let pkt = &snapshot.audio_tracks[t].packets[a_indices[t]];
-                a_indices[t] += 1;
-                if pkt.data.is_empty() {
-                    continue;
-                }
-                let ts_ms = ((pkt.pts_100ns - base_pts).max(0) / 10_000) as u64;
-                if cur_cluster_ts.is_none() {
-                    cur_cluster_ts = Some(ts_ms);
-                } else if let Some(base) = cur_cluster_ts {
-                    if ts_ms < base || (ts_ms - base) > 30_000 {
-                        flush_cluster(&mut cur_cluster_ts, &mut cur_cluster_body, &mut clusters);
-                        cur_cluster_ts = Some(ts_ms);
-                    }
-                }
-                let cluster_base = cur_cluster_ts.unwrap();
-                let rel_ts = (ts_ms as i64 - cluster_base as i64)
-                    .clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-                let mkv_track_num = (t + 2).min(126) as u8;
-                write_simple_block(&mut cur_cluster_body, mkv_track_num, rel_ts, true, &pkt.data);
-            }
-        }
-    }
-    flush_cluster(&mut cur_cluster_ts, &mut cur_cluster_body, &mut clusters);
-
-    // 7. Compute Segment payload offsets (Info -> Tracks -> Clusters -> Cues)
-    // Reserve fixed-size Void/SeekHead? Even simpler: iterate SeekHead layout twice so byte
-    // offsets converge exactly (2 iterations always stabilize because SeekHead size is tiny).
+    // Segment payload offsets (SeekHead -> Info -> Tracks -> Clusters -> Cues). Iterate the
+    // SeekHead layout until its own size stops changing so byte offsets converge exactly.
     let mut seek_head_len = 0usize;
     let (seek_head_elem, cues_elem) = loop {
         let info_pos = seek_head_len as u64;
@@ -259,9 +267,9 @@ fn write_mkv_file(snapshot: &ReplaySnapshot, path: &Path) -> Result<()> {
         let mut cursor = tracks_pos + tracks_elem.len() as u64;
 
         let mut cue_positions = Vec::with_capacity(clusters.len());
-        for (ts_ms, cluster_bytes) in &clusters {
-            cue_positions.push((*ts_ms, cursor));
-            cursor += cluster_bytes.len() as u64;
+        for c in &clusters {
+            cue_positions.push((c.ts_ms, cursor));
+            cursor += c.element_len();
         }
         let cues_pos = cursor;
 
@@ -290,31 +298,50 @@ fn write_mkv_file(snapshot: &ReplaySnapshot, path: &Path) -> Result<()> {
         seek_head_len = sh.len();
     };
 
-    let segment_payload_len = (seek_head_elem.len()
-        + info_elem.len()
-        + tracks_elem.len()
-        + clusters.iter().map(|(_, c)| c.len()).sum::<usize>()
-        + cues_elem.len()) as u64;
+    let segment_payload_len = seek_head_elem.len() as u64
+        + info_elem.len() as u64
+        + tracks_elem.len() as u64
+        + clusters_len
+        + cues_elem.len() as u64;
 
-    // 8. Stream out complete EBML + Segment to disk
-    let mut f = File::create(path)?;
-    f.write_all(&ebml_header)?;
+    write_atomically(path, |f| {
+        f.write_all(&ebml_header)?;
+        write_ebml_id(f, 0x18538067)?; // Segment
+        f.write_all(&encode_vint_size(segment_payload_len))?;
+        f.write_all(&seek_head_elem)?;
+        f.write_all(&info_elem)?;
+        f.write_all(&tracks_elem)?;
 
-    // Segment ID + 8-byte VINT size
-    write_ebml_id(&mut f, 0x18538067)?;
-    let seg_size_vint = encode_vint_size(segment_payload_len);
-    f.write_all(&seg_size_vint)?;
-
-    f.write_all(&seek_head_elem)?;
-    f.write_all(&info_elem)?;
-    f.write_all(&tracks_elem)?;
-    for (_, c) in &clusters {
-        f.write_all(c)?;
-    }
-    f.write_all(&cues_elem)?;
-    f.flush()?;
-
-    Ok(())
+        let mut cw = CountingWriter { inner: &mut *f, written: 0 };
+        for cluster in &clusters {
+            write_ebml_id(&mut cw, 0x1F43B675)?;
+            cw.write_all(&encode_vint_size(cluster.body_len))?;
+            cw.write_all(&cluster_timestamp_elem(cluster.ts_ms))?;
+            for block in &cluster.blocks {
+                cw.write_all(&[0xA3])?;
+                cw.write_all(&encode_vint_size(4 + block.data_len as u64))?;
+                cw.write_all(&[0x80 | block.track_num])?;
+                cw.write_all(&block.rel_ts.to_be_bytes())?;
+                cw.write_all(&[if block.keyframe { 0x80 } else { 0x00 }])?;
+                match block.source {
+                    BlockSource::Video(i) => {
+                        write_video_sample(&mut cw, &snapshot.video_packets[i].data, h.codec)?
+                    }
+                    BlockSource::Audio(t, i) => {
+                        cw.write_all(&snapshot.audio_tracks[t].packets[i].data)?
+                    }
+                }
+            }
+        }
+        let written = cw.written;
+        if written != clusters_len {
+            return Err(KloppingError::Encoder(format!(
+                "MKV layout mismatch: planned {clusters_len} cluster bytes, wrote {written}"
+            )));
+        }
+        f.write_all(&cues_elem)?;
+        Ok(())
+    })
 }
 
 fn write_seek_entry(dst: &mut Vec<u8>, target_id: &[u8], position: u64) {
@@ -323,231 +350,6 @@ fn write_seek_entry(dst: &mut Vec<u8>, target_id: &[u8], position: u64) {
         ebml_uint(s, 0x53AC, position);
     });
     dst.extend_from_slice(&entry);
-}
-
-fn write_simple_block(dst: &mut Vec<u8>, track_num: u8, rel_ts: i16, keyframe: bool, data: &[u8]) {
-    let payload_len = 1 + 2 + 1 + data.len();
-    push_ebml_id(dst, 0xA3);
-    dst.extend_from_slice(&encode_vint_size(payload_len as u64));
-    dst.push(0x80 | track_num); // 1-byte VINT track number (1 or 2)
-    dst.extend_from_slice(&rel_ts.to_be_bytes());
-    dst.push(if keyframe { 0x80 } else { 0x00 });
-    dst.extend_from_slice(data);
-}
-
-fn split_annexb_nals(data: &[u8]) -> Vec<&[u8]> {
-    let mut starts = Vec::new();
-    let mut i = 0usize;
-    while i + 3 <= data.len() {
-        if data[i] == 0 && data[i + 1] == 0 {
-            if i + 3 < data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
-                starts.push((i, 4usize));
-                i += 4;
-                continue;
-            } else if data[i + 2] == 1 {
-                starts.push((i, 3usize));
-                i += 3;
-                continue;
-            }
-        }
-        i += 1;
-    }
-
-    if starts.is_empty() {
-        return if data.is_empty() { Vec::new() } else { vec![data] };
-    }
-
-    let mut nals = Vec::with_capacity(starts.len());
-    for idx in 0..starts.len() {
-        let (pos, sc_len) = starts[idx];
-        let start = pos + sc_len;
-        let end = if idx + 1 < starts.len() {
-            starts[idx + 1].0
-        } else {
-            data.len()
-        };
-        if start < end {
-            nals.push(&data[start..end]);
-        }
-    }
-    nals
-}
-
-fn annexb_to_length_prefixed(data: &[u8], codec: VideoCodec) -> Vec<u8> {
-    let nals = split_annexb_nals(data);
-    let mut out = Vec::with_capacity(data.len() + 16);
-    for nal in nals {
-        if nal.is_empty() {
-            continue;
-        }
-        // Strip parameter sets that live in CodecPrivate
-        let skip = match codec {
-            VideoCodec::H264 => {
-                let t = nal[0] & 0x1F;
-                t == 7 || t == 8
-            }
-            VideoCodec::Hevc => {
-                let t = (nal[0] >> 1) & 0x3F;
-                t == 32 || t == 33 || t == 34
-            }
-        };
-        if skip {
-            continue;
-        }
-        out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-        out.extend_from_slice(nal);
-    }
-    out
-}
-
-fn collect_h264_ps(buf: &[u8], sps_list: &mut Vec<Vec<u8>>, pps_list: &mut Vec<Vec<u8>>) {
-    for nal in split_annexb_nals(buf) {
-        if nal.is_empty() {
-            continue;
-        }
-        match nal[0] & 0x1F {
-            7 => {
-                if !sps_list.iter().any(|x| x.as_slice() == nal) {
-                    sps_list.push(nal.to_vec());
-                }
-            }
-            8 => {
-                if !pps_list.iter().any(|x| x.as_slice() == nal) {
-                    pps_list.push(nal.to_vec());
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn build_avcc_from_snapshot(snapshot: &ReplaySnapshot) -> Result<Vec<u8>> {
-    let mut sps_list: Vec<Vec<u8>> = Vec::new();
-    let mut pps_list: Vec<Vec<u8>> = Vec::new();
-
-    collect_h264_ps(&snapshot.header.video_seq_header, &mut sps_list, &mut pps_list);
-    if sps_list.is_empty() || pps_list.is_empty() {
-        for pkt in snapshot.video_packets.iter().take(5) {
-            collect_h264_ps(&pkt.data, &mut sps_list, &mut pps_list);
-            if !sps_list.is_empty() && !pps_list.is_empty() {
-                break;
-            }
-        }
-    }
-
-    let Some(sps) = sps_list.first() else {
-        return Err(KloppingError::Encoder(
-            "Cannot build MKV AVCC header: missing H.264 SPS".into(),
-        ));
-    };
-    if sps.len() < 4 {
-        return Err(KloppingError::Encoder("Invalid H.264 SPS length".into()));
-    }
-
-    let mut avcc = Vec::with_capacity(64);
-    avcc.push(1); // configurationVersion
-    avcc.push(sps[1]); // AVCProfileIndication
-    avcc.push(sps[2]); // profile_compatibility
-    avcc.push(sps[3]); // AVCLevelIndication
-    avcc.push(0xFF); // 4-byte lengthSizeMinusOne = 3
-    avcc.push(0xE0 | (sps_list.len().min(31) as u8));
-    for s in sps_list.iter().take(31) {
-        avcc.extend_from_slice(&(s.len() as u16).to_be_bytes());
-        avcc.extend_from_slice(s);
-    }
-    avcc.push(pps_list.len().min(255) as u8);
-    for p in pps_list.iter().take(255) {
-        avcc.extend_from_slice(&(p.len() as u16).to_be_bytes());
-        avcc.extend_from_slice(p);
-    }
-    Ok(avcc)
-}
-
-fn collect_hevc_ps(
-    buf: &[u8],
-    vps_list: &mut Vec<Vec<u8>>,
-    sps_list: &mut Vec<Vec<u8>>,
-    pps_list: &mut Vec<Vec<u8>>,
-) {
-    for nal in split_annexb_nals(buf) {
-        if nal.is_empty() {
-            continue;
-        }
-        match (nal[0] >> 1) & 0x3F {
-            32 => {
-                if !vps_list.iter().any(|x| x.as_slice() == nal) {
-                    vps_list.push(nal.to_vec());
-                }
-            }
-            33 => {
-                if !sps_list.iter().any(|x| x.as_slice() == nal) {
-                    sps_list.push(nal.to_vec());
-                }
-            }
-            34 => {
-                if !pps_list.iter().any(|x| x.as_slice() == nal) {
-                    pps_list.push(nal.to_vec());
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn build_hvcc_from_snapshot(snapshot: &ReplaySnapshot) -> Result<Vec<u8>> {
-    let mut vps_list: Vec<Vec<u8>> = Vec::new();
-    let mut sps_list: Vec<Vec<u8>> = Vec::new();
-    let mut pps_list: Vec<Vec<u8>> = Vec::new();
-
-    collect_hevc_ps(
-        &snapshot.header.video_seq_header,
-        &mut vps_list,
-        &mut sps_list,
-        &mut pps_list,
-    );
-    if vps_list.is_empty() || sps_list.is_empty() || pps_list.is_empty() {
-        for pkt in snapshot.video_packets.iter().take(5) {
-            collect_hevc_ps(&pkt.data, &mut vps_list, &mut sps_list, &mut pps_list);
-            if !vps_list.is_empty() && !sps_list.is_empty() && !pps_list.is_empty() {
-                break;
-            }
-        }
-    }
-
-    // Minimal valid HEVCDecoderConfigurationRecord (ISO/IEC 14496-15)
-    let mut hvcc = Vec::with_capacity(96);
-    hvcc.push(1); // configurationVersion
-    hvcc.push(0x01); // general_profile_space=0, tier=0, profile_idc=1 (Main)
-    hvcc.extend_from_slice(&0x60000000u32.to_be_bytes()); // general_profile_compatibility_flags
-    hvcc.extend_from_slice(&[0x90, 0x00, 0x00, 0x00, 0x00, 0x00]); // constraint_indicator_flags
-    hvcc.push(153); // general_level_idc (Level 5.1)
-    hvcc.extend_from_slice(&0xF000u16.to_be_bytes()); // min_spatial_segmentation_idc
-    hvcc.push(0xFC); // parallelismType
-    hvcc.push(0xFD); // chromaFormat = 1 (4:2:0)
-    hvcc.push(0xF8); // bitDepthLumaMinus8 = 0
-    hvcc.push(0xF8); // bitDepthChromaMinus8 = 0
-    hvcc.extend_from_slice(&0u16.to_be_bytes()); // avgFrameRate
-    hvcc.push(0x0F); // constantFrameRate=0, numTemporalLayers=1, temporalIdNested=1, lengthSizeMinusOne=3
-
-    let arrays: &[(u8, &[Vec<u8>])] = &[
-        (32, &vps_list),
-        (33, &sps_list),
-        (34, &pps_list),
-    ];
-    let num_arrays = arrays.iter().filter(|(_, list)| !list.is_empty()).count() as u8;
-    hvcc.push(num_arrays);
-    for (nal_type, list) in arrays {
-        if list.is_empty() {
-            continue;
-        }
-        hvcc.push(0x80 | nal_type); // array_completeness = 1
-        hvcc.extend_from_slice(&(list.len() as u16).to_be_bytes());
-        for nal in *list {
-            hvcc.extend_from_slice(&(nal.len() as u16).to_be_bytes());
-            hvcc.extend_from_slice(nal);
-        }
-    }
-    Ok(hvcc)
 }
 
 fn push_ebml_id(dst: &mut Vec<u8>, id: u32) {

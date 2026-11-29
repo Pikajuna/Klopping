@@ -16,7 +16,7 @@ use windows::Win32::Media::MediaFoundation::{
     IMFMediaType, IMFSample, IMFTransform, MFAudioFormat_AAC, MFAudioFormat_PCM,
     MFCreateAttributes, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
     MFCreateSample, MFStartup, MFTEnum2, MFTEnumEx, MEError, MFT_ENUM_ADAPTER_LUID,
-    MFT_ENUM_FLAG, MF_EVENT_FLAG_NO_WAIT, MF_E_NO_EVENTS_AVAILABLE, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFT_ENUM_FLAG, MF_EVENT_FLAG_NO_WAIT, MF_E_NO_EVENTS_AVAILABLE, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
     MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
     MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, MFNominalRange_16_235,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
@@ -72,6 +72,52 @@ fn pack_u64(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
+/// Media Foundation output subtype for `codec`.
+fn codec_subtype(codec: VideoCodec) -> GUID {
+    match codec {
+        VideoCodec::H264 => MFVideoFormat_H264,
+        VideoCodec::Hevc => MFVideoFormat_HEVC,
+        VideoCodec::Av1 => MFVideoFormat_AV1,
+    }
+}
+
+/// Whether a hardware encoder for `codec` is installed (any GPU). AV1 in particular needs a
+/// recent GPU (NVIDIA RTX 40+, AMD RX 7000+, Intel Arc).
+pub fn hardware_encoder_available(codec: VideoCodec) -> bool {
+    if init_media_foundation().is_err() {
+        return false;
+    }
+    let out_info = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: codec_subtype(codec),
+    };
+    let mut activates_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0u32;
+    let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+    let ok = unsafe {
+        MFTEnumEx(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            flags,
+            None,
+            Some(&out_info),
+            &mut activates_ptr,
+            &mut count,
+        )
+    }
+    .is_ok();
+    if !activates_ptr.is_null() {
+        unsafe {
+            // Release every IMFActivate, then the array.
+            let slice = std::slice::from_raw_parts_mut(activates_ptr, count as usize);
+            for act in slice.iter_mut() {
+                drop(act.take());
+            }
+            CoTaskMemFree(Some(activates_ptr as *const core::ffi::c_void));
+        }
+    }
+    ok && count > 0
+}
+
 pub struct HardwareVideoEncoder {
     mft: IMFTransform,
     event_gen: Option<IMFMediaEventGenerator>,
@@ -111,6 +157,7 @@ fn adapter_luid(device: &ID3D11Device) -> Option<LUID> {
 }
 
 impl HardwareVideoEncoder {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         d3d_device: &ID3D11Device,
         d3d_context: &ID3D11DeviceContext,
@@ -119,16 +166,14 @@ impl HardwareVideoEncoder {
         fps: u32,
         bitrate_bps: u32,
         codec: VideoCodec,
+        keyframe_interval_secs: u32,
     ) -> Result<Self> {
         init_media_foundation()?;
 
-        let subtype = match codec {
-            VideoCodec::H264 => MFVideoFormat_H264,
-            VideoCodec::Hevc => MFVideoFormat_HEVC,
-        };
+        let subtype = codec_subtype(codec);
 
         let (mft, encoder_name, is_async) =
-            Self::activate_encoder(subtype, adapter_luid(d3d_device))?;
+            Self::activate_encoder(subtype, codec, adapter_luid(d3d_device))?;
 
         let mut event_gen = None;
         if is_async {
@@ -183,11 +228,15 @@ impl HardwareVideoEncoder {
             out_type
                 .SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
                 .map_err(map_mf)?;
+            // AV1 encoders pick Main (8-bit 4:2:0) from the NV12 input on their own.
             let profile = match codec {
-                VideoCodec::H264 => E_AVENC_H264_PROFILE_HIGH,
-                VideoCodec::Hevc => E_AVENC_HEVC_PROFILE_MAIN,
+                VideoCodec::H264 => Some(E_AVENC_H264_PROFILE_HIGH),
+                VideoCodec::Hevc => Some(E_AVENC_HEVC_PROFILE_MAIN),
+                VideoCodec::Av1 => None,
             };
-            let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile);
+            if let Some(profile) = profile {
+                let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile);
+            }
             let _ = out_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
             let _ = out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
             let _ = out_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
@@ -221,7 +270,7 @@ impl HardwareVideoEncoder {
 
             // Configure high-quality Peak-Constrained VBR so 2K/4K presets hold crisp detail
             if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
-                let gop_v = VARIANT::from(fps.max(15));
+                let gop_v = VARIANT::from(fps.max(15) * keyframe_interval_secs.clamp(1, 2));
                 let _ = codec_api.SetValue(&CODECAPI_AVENC_MPV_GOP_SIZE, &gop_v);
                 let rc_v = VARIANT::from(E_AVENC_COMMON_RATE_CONTROL_PEAK_CONSTRAINED_VBR);
                 let _ = codec_api.SetValue(&CODECAPI_AVENC_COMMON_RATE_CONTROL_MODE, &rc_v);
@@ -330,6 +379,7 @@ impl HardwareVideoEncoder {
 
     fn activate_encoder(
         subtype: GUID,
+        codec: VideoCodec,
         luid: Option<LUID>,
     ) -> Result<(IMFTransform, String, bool)> {
         let out_info = MFT_REGISTER_TYPE_INFO {
@@ -382,9 +432,10 @@ impl HardwareVideoEncoder {
             }
         }
 
-        Err(KloppingError::Encoder(
-            "No compatible Windows Media Foundation H.264/HEVC encoder found".into(),
-        ))
+        Err(KloppingError::Encoder(match codec {
+            VideoCodec::Av1 => "No AV1 hardware encoder found. AV1 needs an NVIDIA RTX 40, AMD RX 7000 or Intel Arc GPU (or newer) with current drivers; pick H.264 or HEVC instead.".into(),
+            _ => format!("No compatible Windows Media Foundation {} encoder found", codec.label()),
+        }))
     }
 
     /// Enumerate encoders matching `flags` (and `attrs`, through MFTEnum2) and activate the
@@ -657,7 +708,7 @@ impl HardwareVideoEncoder {
                     if let Some(sample) = sample_opt {
                         let pts = sample.GetSampleTime().unwrap_or(0);
                         let dur = sample.GetSampleDuration().unwrap_or(fallback_dur);
-                        let is_keyframe = sample
+                        let mut is_keyframe = sample
                             .GetUINT32(&MFSampleExtension_CleanPoint)
                             .unwrap_or(0)
                             != 0;
@@ -670,6 +721,14 @@ impl HardwareVideoEncoder {
                             cur_len as usize,
                         ));
                         let _ = buf.Unlock();
+                        // Some AV1 encoders leave clean points unflagged; a temporal unit that
+                        // carries a sequence header is where they start a new key frame.
+                        if !is_keyframe
+                            && self.codec == VideoCodec::Av1
+                            && crate::bitstream::av1_has_sequence_header(&bytes)
+                        {
+                            is_keyframe = true;
+                        }
                         return Ok(Some(EncodedVideoPacket {
                             pts_100ns: pts,
                             duration_100ns: dur,

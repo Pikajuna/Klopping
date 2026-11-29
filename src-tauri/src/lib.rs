@@ -1,13 +1,14 @@
 mod pipeline;
 mod system;
 mod timer;
+mod updates;
 
 use klopping_audio::enumerator::{list_all_audio_sources, DiscoveredAudioSource};
 use klopping_capture::enumerator::{list_monitors, list_windows, MonitorInfo, WindowInfo};
 use klopping_core::clip::{
     enforce_storage_limit, scan_clips, unique_clip_path, validate_clip_path, ClipMetadata,
 };
-use klopping_core::config::{AudioSourceConfig, KloppingConfig, VideoContainer};
+use klopping_core::config::{AudioSourceConfig, KloppingConfig, VideoCodec, VideoContainer};
 use parking_lot::{Mutex, RwLock};
 use pipeline::{KloppingPipeline, PipelineStatus};
 use serde::Serialize;
@@ -33,6 +34,21 @@ pub struct AppState {
     hotkey_paused: AtomicBool,
     startup_warning: Mutex<Option<String>>,
     duration_cache: Mutex<DurationCache>,
+    /// Serializes thumbnail generation: one decode at a time, and never two writers for the
+    /// same thumbnail file.
+    thumbnail_lock: Mutex<()>,
+    updates: updates::UpdateState,
+}
+
+/// Width of generated clip thumbnails.
+const THUMBNAIL_WIDTH: u32 = 256;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EncoderSupport {
+    pub h264: bool,
+    pub hevc: bool,
+    pub av1: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -53,6 +69,50 @@ fn checked_clip_path(state: &AppState, file_path: &str) -> Result<PathBuf, Strin
 fn allow_clip_folder_in_asset_scope(app: &AppHandle, dir: &Path) {
     if let Err(e) = app.asset_protocol_scope().allow_directory(dir, false) {
         tracing::warn!("Could not add clips folder to asset scope: {e}");
+    }
+}
+
+fn thumbnail_dir(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_cache_dir().ok().map(|d| d.join("thumbnails"))
+}
+
+/// Cache file for a clip's thumbnail. The name hashes the clip path, size and modification
+/// time, so a re-written or trimmed clip never shows a stale picture.
+fn thumbnail_path(app: &AppHandle, clip: &Path) -> Option<PathBuf> {
+    let meta = std::fs::metadata(clip).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    // FNV-1a: stable across builds, unlike std's DefaultHasher.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let key = format!("{}|{}|{}", clip.to_string_lossy().to_lowercase(), meta.len(), mtime);
+    for b in key.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Some(thumbnail_dir(app)?.join(format!("{hash:016x}.jpg")))
+}
+
+/// Return the clip's cached thumbnail, generating it first if needed (blocking).
+fn ensure_thumbnail(app: &AppHandle, clip: &Path) -> Option<PathBuf> {
+    let out = thumbnail_path(app, clip)?;
+    if out.exists() {
+        return Some(out);
+    }
+    let state = app.state::<AppState>();
+    let _guard = state.thumbnail_lock.lock();
+    if out.exists() {
+        return Some(out);
+    }
+    match klopping_encoder::thumbnail::generate_thumbnail(clip, &out, THUMBNAIL_WIDTH) {
+        Ok(()) => Some(out),
+        Err(e) => {
+            tracing::warn!("Thumbnail for {} failed: {e}", clip.display());
+            None
+        }
     }
 }
 
@@ -95,7 +155,9 @@ async fn update_config(
             || prev.quality_preset != new_config.quality_preset
             || prev.fps != new_config.fps
             || prev.codec != new_config.codec
-            || prev.custom_bitrate_kbps != new_config.custom_bitrate_kbps);
+            || prev.custom_bitrate_kbps != new_config.custom_bitrate_kbps
+            || prev.keyframe_interval_secs != new_config.keyframe_interval_secs
+            || prev.buffer_storage != new_config.buffer_storage);
 
     state.pipeline.set_overlay_enabled(new_config.overlay_enabled);
     state
@@ -261,6 +323,33 @@ fn estimate_buffer_memory(config: KloppingConfig) -> u64 {
     pipeline::estimate_buffer_memory(&cfg, w, h)
 }
 
+/// Which video codecs have a hardware encoder on this PC.
+#[tauri::command]
+async fn get_encoder_support() -> EncoderSupport {
+    tauri::async_runtime::spawn_blocking(|| EncoderSupport {
+        h264: klopping_encoder::mf_encoder::hardware_encoder_available(VideoCodec::H264),
+        hevc: klopping_encoder::mf_encoder::hardware_encoder_available(VideoCodec::Hevc),
+        av1: klopping_encoder::mf_encoder::hardware_encoder_available(VideoCodec::Av1),
+    })
+    .await
+    .unwrap_or(EncoderSupport {
+        h264: false,
+        hevc: false,
+        av1: false,
+    })
+}
+
+/// Path of a JPEG thumbnail for the clip (generated on first request), or `None` when this
+/// PC cannot decode the clip's codec.
+#[tauri::command]
+async fn get_clip_thumbnail(app: AppHandle, file_path: String) -> Result<Option<String>, String> {
+    let clip = checked_clip_path(&app.state::<AppState>(), &file_path)?;
+    let thumb = tauri::async_runtime::spawn_blocking(move || ensure_thumbnail(&app, &clip))
+        .await
+        .map_err(|e| format!("Thumbnail task failed: {e}"))?;
+    Ok(thumb.map(|p| p.to_string_lossy().to_string()))
+}
+
 fn run_storage_cleanup(app: &AppHandle, cfg: &KloppingConfig, keep: Option<&Path>) {
     if cfg.max_storage_gb == 0 {
         return;
@@ -294,6 +383,13 @@ async fn perform_save(app: &AppHandle) -> Result<ClipMetadata, String> {
             }
             let _ = app.emit("klopping://clip-saved", clip.clone());
             run_storage_cleanup(app, &cfg, Some(Path::new(&clip.file_path)));
+            // Make the library thumbnail now, off the hot path, so it is ready when opened.
+            let h = app.clone();
+            let clip_path = PathBuf::from(&clip.file_path);
+            tauri::async_runtime::spawn_blocking(move || {
+                let _priority = pipeline::BelowNormalPriority::enter();
+                ensure_thumbnail(&h, &clip_path);
+            });
         }
         Err(e) => {
             let _ = app.emit("klopping://error", e.clone());
@@ -342,9 +438,14 @@ async fn list_clips(app: AppHandle) -> Result<Vec<ClipMetadata>, String> {
 }
 
 #[tauri::command]
-fn delete_clip(state: State<'_, AppState>, file_path: String) -> Result<(), String> {
+fn delete_clip(app: AppHandle, state: State<'_, AppState>, file_path: String) -> Result<(), String> {
     let path = checked_clip_path(&state, &file_path)?;
-    std::fs::remove_file(&path).map_err(|e| format!("Failed deleting clip: {e}"))
+    let thumb = thumbnail_path(&app, &path);
+    std::fs::remove_file(&path).map_err(|e| format!("Failed deleting clip: {e}"))?;
+    if let Some(thumb) = thumb {
+        let _ = std::fs::remove_file(thumb);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -538,6 +639,8 @@ pub fn run() {
         hotkey_paused: AtomicBool::new(false),
         startup_warning: Mutex::new(startup_warning),
         duration_cache: Mutex::new(HashMap::new()),
+        thumbnail_lock: Mutex::new(()),
+        updates: updates::UpdateState::default(),
     };
 
     tauri::Builder::default()
@@ -567,6 +670,11 @@ pub fn run() {
         })
         .setup(move |app| {
             allow_clip_folder_in_asset_scope(app.handle(), &initial_config.output_dir);
+            if let Some(dir) = thumbnail_dir(app.handle()) {
+                let _ = std::fs::create_dir_all(&dir);
+                allow_clip_folder_in_asset_scope(app.handle(), &dir);
+            }
+            updates::init(app)?;
 
             // Keep the startup entry pointing at the current exe (it moves on updates).
             if initial_config.launch_on_startup {
@@ -709,6 +817,10 @@ pub fn run() {
             open_clip_external,
             prepare_clip_for_playback,
             trim_clip,
+            get_encoder_support,
+            get_clip_thumbnail,
+            updates::check_for_update,
+            updates::install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Klopping");

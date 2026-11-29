@@ -6,12 +6,15 @@ export type QualityPreset =
   | { type: "native" }
   | { type: "custom"; width: number; height: number; bitrateKbps: number };
 
-export type VideoCodec = "h264" | "hevc";
+export type VideoCodec = "h264" | "hevc" | "av1";
+
+/** Where the replay buffer keeps video: RAM, disk, or picked from its size. */
+export type BufferStorage = "auto" | "memory" | "disk";
 
 export type VideoContainer = "mp4" | "mkv" | "mov";
 
 export type CaptureTarget =
-  | { kind: "autoFullscreen"; pauseOnAltTab: boolean }
+  | { kind: "autoFullscreen"; pauseOnAltTab: boolean; recordOnlyInGame: boolean }
   | { kind: "monitor"; index: number; name: string }
   | { kind: "window"; hwnd: number; title: string; processName: string };
 
@@ -57,6 +60,28 @@ export interface KloppingConfig {
   playSaveSound: boolean;
   /** Delete oldest Klopping clips past this folder size in GB; 0 = off. */
   maxStorageGb: number;
+  /** Seconds between keyframes (1 or 2). */
+  keyframeIntervalSecs: number;
+  bufferStorage: BufferStorage;
+}
+
+/** Which codecs have a hardware encoder on this PC. */
+export interface EncoderSupport {
+  h264: boolean;
+  hevc: boolean;
+  av1: boolean;
+}
+
+export interface UpdateInfo {
+  version: string;
+  currentVersion: string;
+  notes: string | null;
+  date: string | null;
+}
+
+export interface UpdateProgress {
+  downloaded: number;
+  total: number | null;
 }
 
 export interface MonitorInfo {
@@ -95,6 +120,8 @@ export interface BufferTelemetry {
   estimatedFullBytes: number;
   videoPackets: number;
   audioPackets: number;
+  /** Video payloads are kept in temporary files on disk instead of RAM. */
+  onDisk: boolean;
 }
 
 export interface PipelineStatus {
@@ -108,6 +135,8 @@ export interface PipelineStatus {
   buffer: BufferTelemetry;
   lastError: string | null;
   activeApp: string | null;
+  /** Recording paused: no game focused in record-only-in-game mode. */
+  idle: boolean;
 }
 
 export interface ClipMetadata {

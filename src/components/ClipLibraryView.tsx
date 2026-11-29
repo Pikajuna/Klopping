@@ -26,10 +26,17 @@ interface ClipLibraryViewProps {
 
 type FormatFilter = "ALL" | "MP4" | "MKV" | "MOV";
 
-/** Clip thumbnail that only starts loading video metadata once it scrolls into view. */
+/**
+ * Clip thumbnail. Once the card scrolls into view it shows a cached JPEG made by the backend
+ * (no video decoder in the web view); hovering plays a muted preview. Clips the backend
+ * cannot decode fall back to the video element's first frame.
+ */
 function ClipThumb({ clip }: { clip: ClipMetadata }) {
   const boxRef = useRef<HTMLDivElement>(null);
   const [visible, setVisible] = useState(false);
+  // undefined = still loading, null = no thumbnail available
+  const [thumb, setThumb] = useState<string | null | undefined>(undefined);
+  const [hovered, setHovered] = useState(false);
 
   useEffect(() => {
     const el = boxRef.current;
@@ -47,13 +54,39 @@ function ClipThumb({ clip }: { clip: ClipMetadata }) {
     return () => io.disconnect();
   }, [visible]);
 
+  useEffect(() => {
+    if (!visible) return;
+    let live = true;
+    setThumb(undefined);
+    api
+      .getClipThumbnail(clip.filePath)
+      .then((path) => live && setThumb(path ? api.clipMediaUrl(path) : null))
+      .catch(() => live && setThumb(null));
+    return () => {
+      live = false;
+    };
+  }, [visible, clip.filePath, clip.sizeBytes]);
+
+  const showVideo = visible && (hovered || thumb === null);
+
   return (
-    <div ref={boxRef} className="clip-thumb-box" aria-hidden="true">
-      {visible && (
+    <div
+      ref={boxRef}
+      className="clip-thumb-box"
+      aria-hidden="true"
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+    >
+      {visible && thumb && !hovered && (
+        <img className="clip-thumb-video" src={thumb} alt="" loading="lazy" decoding="async" />
+      )}
+      {showVideo && (
         <video
           className="clip-thumb-video"
           muted
           playsInline
+          autoPlay={hovered}
+          loop={hovered}
           preload="metadata"
           src={`${api.clipMediaUrl(clip.filePath)}#t=0.1`}
         />
