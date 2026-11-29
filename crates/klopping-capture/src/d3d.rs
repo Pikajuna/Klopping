@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
     ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
@@ -98,15 +98,32 @@ impl D3DContext {
     }
 }
 
+/// Number of NV12 output surfaces the scaler rotates through. The hardware encoder runs
+/// asynchronously and may still hold the previous frames' surfaces, so each conversion
+/// writes into the next one instead of overwriting a frame the encoder has not read yet.
+const NV12_RING_SIZE: usize = 4;
+/// Number of source textures whose video processor input views are kept.
+const INPUT_VIEW_CACHE_SIZE: usize = 4;
+
 /// GPU-accelerated single-pass aspect-preserving scaler and BGRA -> NV12 color converter
 /// built on `ID3D11VideoProcessor`.
 pub struct GpuScalerNv12 {
+    d3d: D3DContext,
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
-    output_texture: ID3D11Texture2D,
-    output_view: ID3D11VideoProcessorOutputView,
+    outputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    next_output: usize,
+    /// Input views for the most recent source textures, newest last. Capture sources cycle
+    /// through a few textures (DXGI duplication rotates its surfaces), so views are created
+    /// once instead of on every frame. Each view holds a reference to its texture, so a
+    /// cached pointer can never be recycled for another texture.
+    cached_inputs: Vec<(usize, ID3D11VideoProcessorInputView)>,
+    /// Set when a source texture cannot be read by the video processor directly; inputs are
+    /// then copied into `input_copy` first.
+    copy_inputs: bool,
+    input_copy: Option<ID3D11Texture2D>,
     in_w: u32,
     in_h: u32,
     out_w: u32,
@@ -177,36 +194,39 @@ impl GpuScalerNv12 {
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
-        let mut output_texture = None;
-        unsafe {
-            d3d.device
-                .CreateTexture2D(&out_desc, None, Some(&mut output_texture))
-                .map_err(|e| KloppingError::Windows(format!("CreateTexture2D NV12 failed: {e}")))?;
-        }
-        let output_texture =
-            output_texture.ok_or_else(|| KloppingError::Windows("NV12 texture None".into()))?;
-
         let pov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
             Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
                 Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
             },
         };
-        let mut output_view = None;
-        unsafe {
-            video_device
-                .CreateVideoProcessorOutputView(
-                    &output_texture,
-                    &enumerator,
-                    &pov_desc,
-                    Some(&mut output_view),
-                )
-                .map_err(|e| {
-                    KloppingError::Windows(format!("CreateVideoProcessorOutputView failed: {e}"))
-                })?;
+        let mut outputs = Vec::with_capacity(NV12_RING_SIZE);
+        for _ in 0..NV12_RING_SIZE {
+            let mut output_texture = None;
+            unsafe {
+                d3d.device
+                    .CreateTexture2D(&out_desc, None, Some(&mut output_texture))
+                    .map_err(|e| KloppingError::Windows(format!("CreateTexture2D NV12 failed: {e}")))?;
+            }
+            let output_texture =
+                output_texture.ok_or_else(|| KloppingError::Windows("NV12 texture None".into()))?;
+            let mut output_view = None;
+            unsafe {
+                video_device
+                    .CreateVideoProcessorOutputView(
+                        &output_texture,
+                        &enumerator,
+                        &pov_desc,
+                        Some(&mut output_view),
+                    )
+                    .map_err(|e| {
+                        KloppingError::Windows(format!("CreateVideoProcessorOutputView failed: {e}"))
+                    })?;
+            }
+            let output_view =
+                output_view.ok_or_else(|| KloppingError::Windows("Output view None".into()))?;
+            outputs.push((output_texture, output_view));
         }
-        let output_view =
-            output_view.ok_or_else(|| KloppingError::Windows("Output view None".into()))?;
 
         let src_rect = RECT {
             left: 0,
@@ -245,12 +265,16 @@ impl GpuScalerNv12 {
         }
 
         Ok(Self {
+            d3d: d3d.clone(),
             video_device,
             video_context,
             enumerator,
             processor,
-            output_texture,
-            output_view,
+            outputs,
+            next_output: 0,
+            cached_inputs: Vec::with_capacity(INPUT_VIEW_CACHE_SIZE),
+            copy_inputs: false,
+            input_copy: None,
             in_w,
             in_h,
             out_w,
@@ -262,7 +286,7 @@ impl GpuScalerNv12 {
         (self.in_w, self.in_h, self.out_w, self.out_h)
     }
 
-    pub fn convert(&self, bgra_input: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+    fn create_input_view(&self, tex: &ID3D11Texture2D) -> Result<ID3D11VideoProcessorInputView> {
         let piv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
             ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -273,19 +297,72 @@ impl GpuScalerNv12 {
                 },
             },
         };
-        let mut input_view = None;
+        let mut view = None;
         unsafe {
             self.video_device
-                .CreateVideoProcessorInputView(
-                    bgra_input,
-                    &self.enumerator,
-                    &piv_desc,
-                    Some(&mut input_view),
-                )
+                .CreateVideoProcessorInputView(tex, &self.enumerator, &piv_desc, Some(&mut view))
                 .map_err(|e| {
                     KloppingError::Windows(format!("CreateVideoProcessorInputView failed: {e}"))
                 })?;
+        }
+        view.ok_or_else(|| KloppingError::Windows("Input view None".into()))
+    }
 
+    fn cached_input_view(&mut self, tex: &ID3D11Texture2D) -> Result<ID3D11VideoProcessorInputView> {
+        let key = tex.as_raw() as usize;
+        if let Some((_, view)) = self.cached_inputs.iter().find(|(k, _)| *k == key) {
+            return Ok(view.clone());
+        }
+        let view = self.create_input_view(tex)?;
+        if self.cached_inputs.len() >= INPUT_VIEW_CACHE_SIZE {
+            self.cached_inputs.remove(0);
+        }
+        self.cached_inputs.push((key, view.clone()));
+        Ok(view)
+    }
+
+    /// Copy `tex` into the scaler's own input texture (recreated if the size or format
+    /// changed) and return that copy.
+    fn copy_input(&mut self, tex: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+        let mut src = D3D11_TEXTURE2D_DESC::default();
+        unsafe { tex.GetDesc(&mut src) };
+        let reusable = self.input_copy.as_ref().is_some_and(|c| {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            unsafe { c.GetDesc(&mut d) };
+            d.Width == src.Width && d.Height == src.Height && d.Format == src.Format
+        });
+        if !reusable {
+            self.input_copy =
+                Some(self.d3d.create_texture_with_format(src.Width, src.Height, src.Format)?);
+        }
+        let copy = self.input_copy.clone().unwrap();
+        unsafe { self.d3d.context.CopyResource(&copy, tex) };
+        Ok(copy)
+    }
+
+    /// Scale + convert `bgra_input` into the next NV12 surface of the ring and return it.
+    pub fn convert(&mut self, bgra_input: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+        let input_view = if self.copy_inputs {
+            let copy = self.copy_input(bgra_input)?;
+            self.cached_input_view(&copy)?
+        } else {
+            match self.cached_input_view(bgra_input) {
+                Ok(view) => view,
+                Err(e) => {
+                    // Some capture surfaces (e.g. a driver's duplication surface without the
+                    // bind flags the video processor needs) cannot be read in place.
+                    tracing::info!("Source texture not usable as video input ({e}); copying frames first");
+                    self.copy_inputs = true;
+                    let copy = self.copy_input(bgra_input)?;
+                    self.cached_input_view(&copy)?
+                }
+            }
+        };
+
+        let (output_texture, output_view) = &self.outputs[self.next_output];
+        self.next_output = (self.next_output + 1) % self.outputs.len();
+
+        unsafe {
             let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 OutputIndex: 0,
@@ -293,24 +370,21 @@ impl GpuScalerNv12 {
                 PastFrames: 0,
                 FutureFrames: 0,
                 ppPastSurfaces: std::ptr::null_mut(),
-                pInputSurface: std::mem::ManuallyDrop::new(input_view),
+                pInputSurface: std::mem::ManuallyDrop::new(Some(input_view)),
                 ppFutureSurfaces: std::ptr::null_mut(),
                 ppPastSurfacesRight: std::ptr::null_mut(),
                 pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
                 ppFutureSurfacesRight: std::ptr::null_mut(),
             }];
 
-            let res = self.video_context.VideoProcessorBlt(
-                &self.processor,
-                &self.output_view,
-                0,
-                &streams,
-            );
+            let res = self
+                .video_context
+                .VideoProcessorBlt(&self.processor, output_view, 0, &streams);
             let _ = std::mem::ManuallyDrop::take(&mut streams[0].pInputSurface);
             let _ = std::mem::ManuallyDrop::take(&mut streams[0].pInputSurfaceRight);
             res.map_err(|e| KloppingError::Windows(format!("VideoProcessorBlt failed: {e}")))?;
         }
-        Ok(self.output_texture.clone())
+        Ok(output_texture.clone())
     }
 }
 

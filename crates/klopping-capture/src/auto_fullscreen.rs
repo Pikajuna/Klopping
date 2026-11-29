@@ -17,6 +17,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Wait this long before re-creating a capture source that failed to open or errored.
+/// Without it a failing source is rebuilt on every frame tick, and each DuplicateOutput /
+/// WGC session creation disturbs the game's presentation (visible as stutter).
+const SOURCE_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const FULLSCREEN_TOLERANCE_PX: i32 = 8;
 
 pub(crate) struct DetectedFullscreen {
@@ -38,6 +42,7 @@ pub struct AutoFullscreenSource {
     is_game_focused: bool,
     focused_process: Option<String>,
     last_poll: Instant,
+    next_source_attempt: Instant,
     width: u32,
     height: u32,
 }
@@ -65,6 +70,7 @@ impl AutoFullscreenSource {
             is_game_focused: false,
             focused_process: None,
             last_poll: Instant::now() - POLL_INTERVAL,
+            next_source_attempt: Instant::now(),
             width: init_w.max(320),
             height: init_h.max(240),
         };
@@ -81,6 +87,9 @@ impl AutoFullscreenSource {
             .unwrap_or(false);
 
         if !already_on_monitor {
+            if Instant::now() < self.next_source_attempt {
+                return None;
+            }
             // Release any previous monitor's IDXGIOutputDuplication BEFORE opening a new one.
             self.active_source = None;
             let src: Option<Box<dyn VideoFrameSource>> =
@@ -100,6 +109,8 @@ impl AutoFullscreenSource {
                 self.width = w.max(1);
                 self.height = h.max(1);
                 self.active_source = Some((monitor_index, s));
+            } else {
+                self.next_source_attempt = Instant::now() + SOURCE_RETRY_BACKOFF;
             }
         }
 
@@ -167,6 +178,7 @@ impl VideoFrameSource for AutoFullscreenSource {
                 Err(e) => {
                     tracing::warn!("AutoFullscreen capture error ({e}); reinitializing monitor {target_mon}");
                     self.active_source = None;
+                    self.next_source_attempt = Instant::now() + SOURCE_RETRY_BACKOFF;
                     Ok(None)
                 }
             }
@@ -272,7 +284,7 @@ pub(crate) fn detect_foreground_fullscreen() -> Option<DetectedFullscreen> {
             return None;
         }
 
-        let process_name = resolve_process_name(pid).unwrap_or_else(|| "Fullscreen Game".into());
+        let process_name = cached_process_name(pid);
         if process_name.eq_ignore_ascii_case("explorer") {
             return None;
         }
@@ -283,6 +295,21 @@ pub(crate) fn detect_foreground_fullscreen() -> Option<DetectedFullscreen> {
             process_name,
         })
     }
+}
+
+/// `resolve_process_name` opens the process every call; the foreground is polled several
+/// times a second, so remember the last pid's name.
+fn cached_process_name(pid: u32) -> String {
+    static CACHE: std::sync::Mutex<Option<(u32, String)>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_pid, name)) = cache.as_ref() {
+        if *cached_pid == pid {
+            return name.clone();
+        }
+    }
+    let name = resolve_process_name(pid).unwrap_or_else(|| "Fullscreen Game".into());
+    *cache = Some((pid, name.clone()));
+    name
 }
 
 fn monitor_index_for_hmonitor(target: HMONITOR) -> u32 {
