@@ -1,5 +1,5 @@
 use crate::bitstream::{build_codec_config, video_sample_len, write_video_sample};
-use crate::replay_buffer::ReplaySnapshot;
+use crate::replay_buffer::{ReplayAudioTrack, ReplaySnapshot};
 use crate::HNS_PER_SEC;
 use klopping_core::config::{VideoCodec, VideoContainer};
 use klopping_core::{KloppingError, Result};
@@ -21,6 +21,227 @@ pub fn write_replay_mp4(snapshot: &ReplaySnapshot, output_path: &Path) -> Result
 /// Fast-start QuickTime `.mov` muxer: the same layout with the QuickTime `qt  ` brand.
 pub fn write_replay_mov(snapshot: &ReplaySnapshot, output_path: &Path) -> Result<()> {
     write_replay_isobmff(snapshot, output_path, VideoContainer::Mov)
+}
+
+/// Fast-start audio-only MP4 (`.m4a`) muxer for a single AAC track, preserving its start
+/// offset relative to `base_pts_100ns` so browser `<audio>` playback stays aligned with video.
+pub fn write_audio_only_mp4(
+    track: &ReplayAudioTrack,
+    base_pts_100ns: i64,
+    output_path: &Path,
+) -> Result<()> {
+    let rate = track.info.sample_rate.max(1);
+    let packets: Vec<usize> = (0..track.packets.len())
+        .filter(|&i| !track.packets[i].data.is_empty())
+        .collect();
+    if packets.is_empty() {
+        return Err(KloppingError::Encoder("No audio packets to write".into()));
+    }
+    let first_rel = (track.packets[packets[0]].pts_100ns - base_pts_100ns).max(0);
+    let mut plan = TrackPlan {
+        timescale: rate,
+        sizes: Vec::with_capacity(packets.len()),
+        deltas: Vec::with_capacity(packets.len()),
+        sync: None,
+        chunks: Vec::new(),
+        start_offset: to_timescale(first_rel, MOVIE_TIMESCALE) as u64,
+        sources: Vec::with_capacity(packets.len()),
+    };
+    let mut times = Vec::with_capacity(packets.len());
+    for &i in &packets {
+        let pkt = &track.packets[i];
+        let d = to_timescale(pkt.duration_100ns, rate);
+        plan.sizes.push(pkt.data.len() as u32);
+        plan.deltas.push(if d > 0 { d as u32 } else { 1024 });
+        plan.sources.push(SampleRef::Audio(0, i));
+        times.push(pkt.pts_100ns - base_pts_100ns);
+    }
+
+    let mut offset = 0u64;
+    let mut first = 0usize;
+    let mut window_end = CHUNK_SPAN_100NS;
+    while first < times.len() {
+        let mut end = first;
+        while end < times.len() && times[end] < window_end {
+            end += 1;
+        }
+        if end > first {
+            plan.chunks.push((first, end - first, offset));
+            offset += plan.sizes[first..end].iter().map(|&s| s as u64).sum::<u64>();
+            first = end;
+        }
+        window_end += CHUNK_SPAN_100NS;
+    }
+    let payload_len = offset;
+
+    let mut ftyp = Vec::new();
+    bx(&mut ftyp, b"ftyp", |b| {
+        b.extend_from_slice(b"M4A ");
+        u32be(b, 0x200);
+        for brand in [b"M4A ", b"isom", b"iso2", b"mp41"] {
+            b.extend_from_slice(brand);
+        }
+    });
+
+    let large = payload_len + 16 * 1024 * 1024 > u32::MAX as u64;
+    let mdat_header_len: u64 = if large { 16 } else { 8 };
+    let build_audio_moov = |mdat_payload_start: u64| {
+        let duration = plan.movie_duration();
+        let mut moov = Vec::with_capacity(16 * 1024);
+        bx(&mut moov, b"moov", |m| {
+            write_mvhd(m, duration, 2);
+            write_trak(
+                m,
+                &TrakParams {
+                    track_id: 1,
+                    flags: 3,
+                    alternate_group: 0,
+                    is_audio: true,
+                    width: 0,
+                    height: 0,
+                    handler_name: &track.info.name,
+                },
+                &plan,
+                |sd| write_audio_entry(sd, 1, &track.info),
+                mdat_payload_start,
+                large,
+            );
+        });
+        moov
+    };
+
+    let moov_len = build_audio_moov(0).len() as u64;
+    let mdat_payload_start = ftyp.len() as u64 + moov_len + mdat_header_len;
+    let moov = build_audio_moov(mdat_payload_start);
+    debug_assert_eq!(moov.len() as u64, moov_len);
+
+    write_atomically(output_path, |w| {
+        w.write_all(&ftyp)?;
+        w.write_all(&moov)?;
+        if large {
+            w.write_all(&1u32.to_be_bytes())?;
+            w.write_all(b"mdat")?;
+            w.write_all(&(payload_len + 16).to_be_bytes())?;
+        } else {
+            w.write_all(&((payload_len + 8) as u32).to_be_bytes())?;
+            w.write_all(b"mdat")?;
+        }
+        let mut cw = CountingWriter { inner: w, written: 0 };
+        for source in &plan.sources {
+            if let SampleRef::Audio(_, i) = *source {
+                cw.write_all(&track.packets[i].data)?;
+            }
+        }
+        if cw.written != payload_len {
+            return Err(KloppingError::Encoder(format!(
+                "M4A layout mismatch: planned {payload_len} bytes, wrote {}",
+                cw.written
+            )));
+        }
+        Ok(())
+    })
+}
+
+/// Extract audio track handler names in track order from an MP4/MOV file's `moov` box.
+pub fn read_mp4_audio_track_names(path: &Path) -> Vec<String> {
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    let file_len = meta.len();
+    let Ok(top) = read_top_level_boxes(&mut file, file_len) else {
+        return Vec::new();
+    };
+    let Some(moov) = top.iter().find(|b| &b.kind == b"moov") else {
+        return Vec::new();
+    };
+    // Cap moov read to 32 MiB to stay safe on malformed files.
+    if moov.size < 8 || moov.size > 32 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; moov.size as usize];
+    if file.seek(SeekFrom::Start(moov.offset)).is_err() || file.read_exact(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let Some(moov_body) = box_payload(&buf) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for (kind, trak_body) in iter_child_boxes(moov_body) {
+        if &kind != b"trak" {
+            continue;
+        }
+        for (mk, mdia_body) in iter_child_boxes(trak_body) {
+            if &mk != b"mdia" {
+                continue;
+            }
+            for (hk, hdlr_body) in iter_child_boxes(mdia_body) {
+                if &hk != b"hdlr" || hdlr_body.len() < 24 {
+                    continue;
+                }
+                // FullBox header (4) + pre_defined (4) + handler_type (4) + reserved (12) + name
+                let handler_type = &hdlr_body[8..12];
+                if handler_type == b"soun" {
+                    let raw = &hdlr_body[24..];
+                    let name = parse_hdlr_name(raw);
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names
+}
+
+fn box_payload(raw_box: &[u8]) -> Option<&[u8]> {
+    if raw_box.len() < 8 {
+        return None;
+    }
+    let size = u32::from_be_bytes([raw_box[0], raw_box[1], raw_box[2], raw_box[3]]) as usize;
+    let hdr_len = if size == 1 { 16 } else { 8 };
+    raw_box.get(hdr_len..)
+}
+
+fn iter_child_boxes(data: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() {
+        let raw_size = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as u64;
+        let kind = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]];
+        let (size, hdr_len) = if raw_size == 1 {
+            if pos + 16 > data.len() {
+                break;
+            }
+            let ext = u64::from_be_bytes(data[pos + 8..pos + 16].try_into().unwrap());
+            (ext as usize, 16)
+        } else if raw_size == 0 {
+            (data.len() - pos, 8)
+        } else {
+            (raw_size as usize, 8)
+        };
+        if size < hdr_len || pos + size > data.len() {
+            break;
+        }
+        out.push((kind, &data[pos + hdr_len..pos + size]));
+        pos += size;
+    }
+    out
+}
+
+fn parse_hdlr_name(raw: &[u8]) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    // QuickTime `.mov` sometimes prefixes handler name with a 1-byte Pascal length.
+    if raw.len() >= 2 && (raw[0] as usize) == raw.len() - 1 && raw[0] > 0 && raw[0] < 0x20 {
+        let s = String::from_utf8_lossy(&raw[1..]).trim_end_matches('\0').trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    String::from_utf8_lossy(&raw[..end]).trim().to_string()
 }
 
 /// `<file>.part` next to the output, renamed over it once complete.

@@ -967,6 +967,68 @@ impl AacAudioEncoder {
             Ok(packets)
         }
     }
+
+    /// Flush any buffered PCM frames from the AAC encoder at end of stream.
+    pub fn drain(&mut self) -> Result<Vec<EncodedAudioPacket>> {
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+
+            let mut packets = Vec::new();
+            loop {
+                let out_s = MFCreateSample().map_err(map_mf)?;
+                let out_b = MFCreateMemoryBuffer(8192).map_err(map_mf)?;
+                out_s.AddBuffer(&out_b).map_err(map_mf)?;
+
+                let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: std::mem::ManuallyDrop::new(Some(out_s)),
+                    dwStatus: 0,
+                    pEvents: std::mem::ManuallyDrop::new(None),
+                }];
+                let mut status = 0u32;
+
+                match self.mft.ProcessOutput(0, &mut out_buf, &mut status) {
+                    Ok(()) => {
+                        let s_opt = std::mem::ManuallyDrop::take(&mut out_buf[0].pSample);
+                        let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents);
+                        if let Some(s) = s_opt {
+                            let p = s.GetSampleTime().unwrap_or(0);
+                            let d = s.GetSampleDuration().unwrap_or(213_333);
+                            let cb = s.ConvertToContiguousBuffer().map_err(map_mf)?;
+                            let mut dptr = std::ptr::null_mut();
+                            let mut dlen = 0u32;
+                            cb.Lock(&mut dptr, None, Some(&mut dlen)).map_err(map_mf)?;
+                            let data = Bytes::copy_from_slice(std::slice::from_raw_parts(
+                                dptr,
+                                dlen as usize,
+                            ));
+                            let _ = cb.Unlock();
+                            if !data.is_empty() {
+                                packets.push(EncodedAudioPacket {
+                                    track_index: 0,
+                                    pts_100ns: p,
+                                    duration_100ns: d,
+                                    data,
+                                });
+                            }
+                        }
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                        let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pSample);
+                        let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents);
+                        break;
+                    }
+                    Err(e) => {
+                        let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pSample);
+                        let _ = std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents);
+                        return Err(KloppingError::Encoder(format!("AAC Drain ProcessOutput: {e}")));
+                    }
+                }
+            }
+            Ok(packets)
+        }
+    }
 }
 
 fn map_mf(e: windows::core::Error) -> KloppingError {

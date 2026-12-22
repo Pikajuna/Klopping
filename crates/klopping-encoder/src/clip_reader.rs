@@ -1,7 +1,7 @@
 //! Read back saved clips with Media Foundation's source reader — without decoding — to
-//! probe their real duration and to cut lossless (keyframe-aligned, stream-copy) trims.
+//! probe their real duration, inspect/analyze audio tracks, and cut lossless or audio-mixed trims.
 
-use crate::mf_encoder::init_media_foundation;
+use crate::mf_encoder::{init_media_foundation, AacAudioEncoder};
 use crate::replay_buffer::{
     AudioTrackInfo, EncodedAudioPacket, EncodedVideoPacket, ReplayAudioTrack, ReplaySnapshot,
     StreamHeaderInfo,
@@ -10,20 +10,81 @@ use crate::HNS_PER_SEC;
 use bytes::Bytes;
 use klopping_core::config::{VideoCodec, VideoContainer};
 use klopping_core::{KloppingError, Result};
+use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows::core::{GUID, PCWSTR, PROPVARIANT};
 use windows::Win32::Media::MediaFoundation::{
-    IMFMediaType, IMFSample, IMFSourceReader, MFCreateSourceReaderFromURL, MFMediaType_Audio,
-    MFMediaType_Video, MFSampleExtension_CleanPoint, MFVideoFormat_AV1, MFVideoFormat_H264,
-    MFVideoFormat_HEVC,
-    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE, MF_MT_USER_DATA, MF_PD_DURATION,
+    IMFMediaType, IMFSample, IMFSourceReader, MFAudioFormat_AAC, MFAudioFormat_PCM,
+    MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Audio, MFMediaType_Video,
+    MFSampleExtension_CleanPoint, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_MAJOR_TYPE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_SUBTYPE, MF_MT_USER_DATA, MF_PD_DURATION,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_ALL_STREAMS,
     MF_SOURCE_READER_MEDIASOURCE,
 };
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioTrackMixSpec {
+    pub track_index: usize,
+    pub volume: f32,
+    pub muted: bool,
+    pub solo: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipAudioTrackAnalysis {
+    pub index: usize,
+    pub name: String,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub is_master: bool,
+    /// Normalized peak amplitudes [0.0..=1.0] across the clip duration.
+    pub peaks: Vec<f32>,
+    /// Cached audio-only `.m4a` path for synchronized multi-track preview playback.
+    pub preview_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipAudioAnalysis {
+    pub duration_secs: f64,
+    pub tracks: Vec<ClipAudioTrackAnalysis>,
+}
+
+/// Read human-readable audio track names stored in the container headers (MP4/MOV `hdlr`,
+/// MKV `Tracks/Name`), returning an empty vec for unknown formats.
+pub fn read_container_audio_track_names(path: &Path) -> Vec<String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "mp4" | "mov" | "m4a" => crate::mp4_writer::read_mp4_audio_track_names(path),
+        "mkv" => crate::mkv_writer::read_mkv_audio_track_names(path),
+        _ => Vec::new(),
+    }
+}
+
+fn resolved_track_name(container_names: &[String], index: usize, total_tracks: usize) -> String {
+    if let Some(name) = container_names.get(index) {
+        let trimmed = name.trim();
+        // Ignore generic handler placeholders like "SoundHandler"
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("SoundHandler") {
+            return trimmed.to_string();
+        }
+    }
+    if index == 0 && total_tracks > 1 {
+        "Master".to_string()
+    } else {
+        format!("Audio {}", index + 1)
+    }
+}
 
 fn map(step: &str) -> impl Fn(windows::core::Error) -> KloppingError + '_ {
     move |e| KloppingError::Encoder(format!("{step} failed: {e}"))
@@ -131,6 +192,624 @@ pub fn trim_clip(
     end_secs: f64,
     container: VideoContainer,
 ) -> Result<f64> {
+    trim_clip_with_mix(input, output, start_secs, end_secs, container, None)
+}
+
+/// Inspect every audio track in `path`: compute waveform peak bins for visualization and
+/// extract fast-start single-track `.m4a` preview files into `preview_dir` for synchronized
+/// multi-track solo/mute/volume playback.
+pub fn analyze_clip_audio(
+    path: &Path,
+    preview_dir: &Path,
+    cache_key: &str,
+    num_bins: usize,
+) -> Result<ClipAudioAnalysis> {
+    let bins = num_bins.clamp(32, 1024);
+    let duration_secs = probe_duration_secs(path).unwrap_or(0.0).max(0.01);
+    let container_names = read_container_audio_track_names(path);
+    std::fs::create_dir_all(preview_dir)?;
+
+    // Pass 1: Demux compressed AAC packets (no decoding) to write tiny audio-only .m4a files.
+    let mut track_meta: Vec<(AudioTrackInfo, bool)> = Vec::new(); // (info, is_aac)
+    let mut track_preview_paths: Vec<Option<String>> = Vec::new();
+    let mut base_pts: i64 = 0;
+
+    {
+        let reader = open_reader(path)?;
+        let mut kinds: Vec<StreamKind> = Vec::new();
+        let mut has_video = false;
+        unsafe {
+            for idx in 0u32.. {
+                let Ok(mt) = reader.GetNativeMediaType(idx, 0) else {
+                    break;
+                };
+                let major = mt.GetGUID(&MF_MT_MAJOR_TYPE).unwrap_or_default();
+                let subtype = mt.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default();
+                let kind = if major == MFMediaType_Video && !has_video {
+                    has_video = true;
+                    StreamKind::Video
+                } else if major == MFMediaType_Audio {
+                    let n = track_meta.len();
+                    let is_aac = subtype == MFAudioFormat_AAC || is_fourcc(subtype.data1, b"mp4a");
+                    track_meta.push((
+                        AudioTrackInfo {
+                            id: format!("track-{n}"),
+                            name: String::new(),
+                            user_data: blob(&mt, &MF_MT_USER_DATA),
+                            sample_rate: mt
+                                .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
+                                .unwrap_or(48_000),
+                            channels: mt.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(2),
+                            avg_bytes_per_sec: mt
+                                .GetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND)
+                                .unwrap_or(24_000),
+                        },
+                        is_aac,
+                    ));
+                    StreamKind::Audio(n)
+                } else {
+                    StreamKind::Ignored
+                };
+                let selected = !matches!(kind, StreamKind::Ignored);
+                reader
+                    .SetStreamSelection(idx, selected)
+                    .map_err(map("Select stream for audio inspect"))?;
+                if selected {
+                    let _ = reader.SetCurrentMediaType(idx, None, &mt);
+                }
+                kinds.push(kind);
+            }
+        }
+
+        let total = track_meta.len();
+        for (i, (info, _)) in track_meta.iter_mut().enumerate() {
+            info.name = resolved_track_name(&container_names, i, total);
+        }
+
+        if total == 0 {
+            return Ok(ClipAudioAnalysis {
+                duration_secs,
+                tracks: Vec::new(),
+            });
+        }
+
+        let m4a_targets: Vec<std::path::PathBuf> = (0..total)
+            .map(|i| preview_dir.join(format!("{cache_key}_t{i}.m4a")))
+            .collect();
+        let need_any_aac_remux = track_meta
+            .iter()
+            .enumerate()
+            .any(|(i, (_, is_aac))| *is_aac && !m4a_targets[i].exists());
+
+        if need_any_aac_remux {
+            let mut aac_packets: Vec<Vec<EncodedAudioPacket>> = vec![Vec::new(); total];
+            let mut seen_video_pts = false;
+            loop {
+                let mut actual = 0u32;
+                let mut flags = 0u32;
+                let mut ts = 0i64;
+                let mut sample: Option<IMFSample> = None;
+                unsafe {
+                    reader
+                        .ReadSample(
+                            MF_SOURCE_READER_ALL_STREAMS.0 as u32,
+                            0,
+                            Some(&mut actual),
+                            Some(&mut flags),
+                            Some(&mut ts),
+                            Some(&mut sample),
+                        )
+                        .map_err(map("Read audio stream packets"))?;
+                }
+                if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                    break;
+                }
+                let ended = flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0;
+                if let Some(sample) = sample {
+                    let pts = unsafe { sample.GetSampleTime() }.unwrap_or(ts);
+                    let dur = unsafe { sample.GetSampleDuration() }.unwrap_or(0);
+                    match kinds.get(actual as usize) {
+                        Some(StreamKind::Video) => {
+                            if !seen_video_pts {
+                                base_pts = pts;
+                                seen_video_pts = true;
+                                // We only needed the first video PTS; deselect video stream to go fast.
+                                let _ = unsafe { reader.SetStreamSelection(actual, false) };
+                                if let Some(k) = kinds.get_mut(actual as usize) {
+                                    *k = StreamKind::Ignored;
+                                }
+                            }
+                        }
+                        Some(StreamKind::Audio(t)) => {
+                            if track_meta[*t].1 && !m4a_targets[*t].exists() {
+                                if let Ok(data) = sample_bytes(&sample) {
+                                    aac_packets[*t].push(EncodedAudioPacket {
+                                        track_index: *t,
+                                        pts_100ns: pts,
+                                        duration_100ns: dur,
+                                        data,
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if ended {
+                    if let Some(k) = kinds.get_mut(actual as usize) {
+                        *k = StreamKind::Ignored;
+                    }
+                }
+                if kinds.iter().all(|k| matches!(k, StreamKind::Ignored)) {
+                    break;
+                }
+            }
+
+            for (i, ((info, is_aac), packets)) in
+                track_meta.iter().zip(aac_packets.into_iter()).enumerate()
+            {
+                if *is_aac && !m4a_targets[i].exists() && !packets.is_empty() {
+                    let track = ReplayAudioTrack {
+                        info: info.clone(),
+                        packets,
+                    };
+                    if let Err(e) =
+                        crate::mp4_writer::write_audio_only_mp4(&track, base_pts, &m4a_targets[i])
+                    {
+                        tracing::warn!("Failed writing preview m4a for track {i}: {e}");
+                    }
+                }
+            }
+        }
+
+        for target in &m4a_targets {
+            track_preview_paths.push(if target.exists() {
+                Some(target.to_string_lossy().to_string())
+            } else {
+                None
+            });
+        }
+    }
+
+    // Pass 2: Decode every audio track to 16-bit PCM to compute waveform peak buckets
+    // (and synthesize an .m4a preview fallback for any non-AAC track).
+    let total = track_meta.len();
+    let mut peaks: Vec<Vec<f32>> = vec![vec![0.0f32; bins]; total];
+    let mut fallback_encoders: Vec<Option<(AacAudioEncoder, Vec<EncodedAudioPacket>, u32, u32)>> =
+        (0..total)
+            .map(|i| {
+                if track_preview_paths[i].is_none() {
+                    AacAudioEncoder::new()
+                        .ok()
+                        .map(|enc| (enc, Vec::new(), 48_000, 2))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+    {
+        let reader = open_reader(path)?;
+        let mut stream_to_track: Vec<Option<(usize, u32, u32)>> = Vec::new();
+        let mut audio_idx = 0usize;
+        unsafe {
+            for idx in 0u32.. {
+                let Ok(mt) = reader.GetNativeMediaType(idx, 0) else {
+                    break;
+                };
+                let major = mt.GetGUID(&MF_MT_MAJOR_TYPE).unwrap_or_default();
+                if major == MFMediaType_Audio && audio_idx < total {
+                    let pcm_type = MFCreateMediaType().map_err(map("Create PCM type"))?;
+                    pcm_type
+                        .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+                        .map_err(map("Set PCM major"))?;
+                    pcm_type
+                        .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)
+                        .map_err(map("Set PCM subtype"))?;
+                    pcm_type
+                        .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)
+                        .map_err(map("Set PCM bits"))?;
+                    if reader.SetStreamSelection(idx, true).is_ok()
+                        && reader.SetCurrentMediaType(idx, None, &pcm_type).is_ok()
+                    {
+                        let actual_mt = reader.GetCurrentMediaType(idx).unwrap_or(pcm_type);
+                        let sr = actual_mt
+                            .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
+                            .unwrap_or(48_000)
+                            .max(1);
+                        let ch = actual_mt
+                            .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
+                            .unwrap_or(2)
+                            .max(1);
+                        if let Some((_, _, enc_sr, enc_ch)) = fallback_encoders[audio_idx].as_mut()
+                        {
+                            *enc_sr = sr;
+                            *enc_ch = ch;
+                        }
+                        stream_to_track.push(Some((audio_idx, sr, ch)));
+                    } else {
+                        let _ = reader.SetStreamSelection(idx, false);
+                        stream_to_track.push(None);
+                    }
+                    audio_idx += 1;
+                } else {
+                    let _ = reader.SetStreamSelection(idx, false);
+                    stream_to_track.push(None);
+                }
+            }
+        }
+
+        let dur_hns = (duration_secs * HNS_PER_SEC as f64).max(1.0);
+        let mut active_streams = stream_to_track.iter().filter(|x| x.is_some()).count();
+
+        while active_streams > 0 {
+            let mut actual = 0u32;
+            let mut flags = 0u32;
+            let mut ts = 0i64;
+            let mut sample: Option<IMFSample> = None;
+            unsafe {
+                if reader
+                    .ReadSample(
+                        MF_SOURCE_READER_ALL_STREAMS.0 as u32,
+                        0,
+                        Some(&mut actual),
+                        Some(&mut flags),
+                        Some(&mut ts),
+                        Some(&mut sample),
+                    )
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                break;
+            }
+            let ended = flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0;
+            if let (Some(sample), Some(Some((track_i, sr, ch)))) =
+                (sample, stream_to_track.get(actual as usize))
+            {
+                let pts = unsafe { sample.GetSampleTime() }.unwrap_or(ts);
+                if let Ok(raw) = sample_bytes(&sample) {
+                    let samples_i16 = raw.len() / 2;
+                    let ch_u = *ch as usize;
+                    let frames = samples_i16 / ch_u.max(1);
+                    if frames > 0 {
+                        let frame_hns = (HNS_PER_SEC as f64) / (*sr as f64);
+                        let track_peaks = &mut peaks[*track_i];
+                        // Compute per-bin peak across all channels in this decoded PCM buffer.
+                        for f in 0..frames {
+                            let sample_hns = (pts - base_pts) as f64 + (f as f64) * frame_hns;
+                            if sample_hns < 0.0 {
+                                continue;
+                            }
+                            let bin = ((sample_hns / dur_hns) * (bins as f64)) as usize;
+                            if bin >= bins {
+                                continue;
+                            }
+                            let mut peak = 0i32;
+                            for c in 0..ch_u {
+                                let off = (f * ch_u + c) * 2;
+                                let s = i16::from_le_bytes([raw[off], raw[off + 1]]) as i32;
+                                peak = peak.max(s.abs());
+                            }
+                            let norm = (peak as f32) / 32768.0;
+                            if norm > track_peaks[bin] {
+                                track_peaks[bin] = norm;
+                            }
+                        }
+
+                        if let Some((enc, pkts, enc_sr, enc_ch)) =
+                            fallback_encoders[*track_i].as_mut()
+                        {
+                            let stereo_48k = resample_pcm_to_48k_stereo(&raw, *enc_sr, *enc_ch);
+                            if let Ok(out) = enc.encode_pcm_i16(&stereo_48k, pts) {
+                                pkts.extend(out);
+                            }
+                        }
+                    }
+                }
+            }
+            if ended {
+                if let Some(slot) = stream_to_track.get_mut(actual as usize) {
+                    if slot.take().is_some() {
+                        active_streams = active_streams.saturating_sub(1);
+                    }
+                }
+            }
+        }
+    }
+
+    for (i, slot) in fallback_encoders.into_iter().enumerate() {
+        if let Some((mut enc, mut pkts, _, _)) = slot {
+            if let Ok(tail) = enc.drain() {
+                pkts.extend(tail);
+            }
+            if !pkts.is_empty() {
+                let target = preview_dir.join(format!("{cache_key}_t{i}.m4a"));
+                let track = ReplayAudioTrack {
+                    info: AudioTrackInfo {
+                        id: format!("track-{i}"),
+                        name: track_meta[i].0.name.clone(),
+                        user_data: enc.user_data().to_vec(),
+                        sample_rate: 48_000,
+                        channels: 2,
+                        avg_bytes_per_sec: enc.avg_bytes_per_sec(),
+                    },
+                    packets: pkts,
+                };
+                if crate::mp4_writer::write_audio_only_mp4(&track, base_pts, &target).is_ok() {
+                    track_preview_paths[i] = Some(target.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+
+    let tracks = track_meta
+        .into_iter()
+        .enumerate()
+        .map(|(i, (info, _))| {
+            let is_master = i == 0
+                && (total > 1
+                    || info.name.eq_ignore_ascii_case("Master")
+                    || info.name.eq_ignore_ascii_case("Mix"));
+            ClipAudioTrackAnalysis {
+                index: i,
+                name: info.name,
+                sample_rate: info.sample_rate,
+                channels: info.channels,
+                is_master,
+                peaks: std::mem::take(&mut peaks[i]),
+                preview_path: track_preview_paths[i].clone(),
+            }
+        })
+        .collect();
+
+    Ok(ClipAudioAnalysis {
+        duration_secs,
+        tracks,
+    })
+}
+
+/// Convert interleaved 16-bit PCM at `(src_rate, src_channels)` to 48 kHz stereo `i16`.
+fn resample_pcm_to_48k_stereo(raw: &[u8], src_rate: u32, src_channels: u32) -> Vec<i16> {
+    let ch = src_channels.max(1) as usize;
+    let src_frames = raw.len() / (2 * ch);
+    if src_frames == 0 {
+        return Vec::new();
+    }
+    let read_lr = |f: usize| -> (f32, f32) {
+        let base = f * ch * 2;
+        let l = i16::from_le_bytes([raw[base], raw[base + 1]]) as f32;
+        let r = if ch >= 2 {
+            i16::from_le_bytes([raw[base + 2], raw[base + 3]]) as f32
+        } else {
+            l
+        };
+        (l, r)
+    };
+    if src_rate == 48_000 {
+        let mut out = Vec::with_capacity(src_frames * 2);
+        for f in 0..src_frames {
+            let (l, r) = read_lr(f);
+            out.push(l.clamp(-32768.0, 32767.0) as i16);
+            out.push(r.clamp(-32768.0, 32767.0) as i16);
+        }
+        return out;
+    }
+    let dst_frames = (((src_frames as u64) * 48_000) / (src_rate.max(1) as u64)).max(1) as usize;
+    let mut out = Vec::with_capacity(dst_frames * 2);
+    let ratio = (src_frames as f64) / (dst_frames as f64);
+    for d in 0..dst_frames {
+        let pos = (d as f64) * ratio;
+        let i0 = (pos.floor() as usize).min(src_frames - 1);
+        let i1 = (i0 + 1).min(src_frames - 1);
+        let frac = (pos - (i0 as f64)) as f32;
+        let (l0, r0) = read_lr(i0);
+        let (l1, r1) = read_lr(i1);
+        let l = l0 + (l1 - l0) * frac;
+        let r = r0 + (r1 - r0) * frac;
+        out.push(l.clamp(-32768.0, 32767.0) as i16);
+        out.push(r.clamp(-32768.0, 32767.0) as i16);
+    }
+    out
+}
+
+/// Decode active audio tracks over `[start_pts, end_pts]` from `input`, apply each track's
+/// effective gain (honoring Solo/Mute/Volume), mix to 48 kHz stereo PCM, and encode as AAC.
+fn render_mixed_master_track(
+    input: &Path,
+    start_pts: i64,
+    end_pts: i64,
+    total_tracks: usize,
+    specs: &[AudioTrackMixSpec],
+    master_name: String,
+) -> Result<ReplayAudioTrack> {
+    let any_solo = specs.iter().any(|s| s.solo);
+    let mut gains = vec![1.0f32; total_tracks];
+    for t in 0..total_tracks {
+        if let Some(spec) = specs.iter().find(|s| s.track_index == t) {
+            let active = if any_solo { spec.solo } else { !spec.muted };
+            gains[t] = if active {
+                spec.volume.clamp(0.0, 2.0)
+            } else {
+                0.0
+            };
+        } else if any_solo {
+            gains[t] = 0.0;
+        }
+    }
+
+    let span_hns = (end_pts - start_pts).max(100_000);
+    let total_frames = (((span_hns as f64) / (HNS_PER_SEC as f64)) * 48_000.0).ceil() as usize;
+    let mut mix_buf = vec![0.0f32; total_frames * 2];
+
+    if gains.iter().any(|&g| g > 0.0001) {
+        let reader = open_reader(input)?;
+        let mut stream_to_track: Vec<Option<(usize, u32, u32)>> = Vec::new();
+        let mut audio_idx = 0usize;
+        unsafe {
+            for idx in 0u32.. {
+                let Ok(mt) = reader.GetNativeMediaType(idx, 0) else {
+                    break;
+                };
+                let major = mt.GetGUID(&MF_MT_MAJOR_TYPE).unwrap_or_default();
+                if major == MFMediaType_Audio && audio_idx < total_tracks {
+                    let want = gains[audio_idx] > 0.0001;
+                    if want {
+                        let pcm_type = MFCreateMediaType().map_err(map("Create mix PCM type"))?;
+                        pcm_type
+                            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+                            .map_err(map("Set mix PCM major"))?;
+                        pcm_type
+                            .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)
+                            .map_err(map("Set mix PCM subtype"))?;
+                        pcm_type
+                            .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)
+                            .map_err(map("Set mix PCM bits"))?;
+                        reader
+                            .SetStreamSelection(idx, true)
+                            .map_err(map("Select audio for mix"))?;
+                        reader
+                            .SetCurrentMediaType(idx, None, &pcm_type)
+                            .map_err(map("Set audio PCM output for mix"))?;
+                        let actual_mt = reader.GetCurrentMediaType(idx).unwrap_or(pcm_type);
+                        let sr = actual_mt
+                            .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
+                            .unwrap_or(48_000)
+                            .max(1);
+                        let ch = actual_mt
+                            .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
+                            .unwrap_or(2)
+                            .max(1);
+                        stream_to_track.push(Some((audio_idx, sr, ch)));
+                    } else {
+                        let _ = reader.SetStreamSelection(idx, false);
+                        stream_to_track.push(None);
+                    }
+                    audio_idx += 1;
+                } else {
+                    let _ = reader.SetStreamSelection(idx, false);
+                    stream_to_track.push(None);
+                }
+            }
+        }
+
+        if start_pts > 2 * HNS_PER_SEC {
+            let seek_pos = PROPVARIANT::from((start_pts - HNS_PER_SEC).max(0));
+            let _ = unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &seek_pos) };
+        }
+
+        let mut active_streams = stream_to_track.iter().filter(|x| x.is_some()).count();
+        while active_streams > 0 {
+            let mut actual = 0u32;
+            let mut flags = 0u32;
+            let mut ts = 0i64;
+            let mut sample: Option<IMFSample> = None;
+            unsafe {
+                reader
+                    .ReadSample(
+                        MF_SOURCE_READER_ALL_STREAMS.0 as u32,
+                        0,
+                        Some(&mut actual),
+                        Some(&mut flags),
+                        Some(&mut ts),
+                        Some(&mut sample),
+                    )
+                    .map_err(map("Read audio sample for mix"))?;
+            }
+            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                return Err(KloppingError::Encoder("Audio stream read error while mixing.".into()));
+            }
+            let ended = flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0;
+            let mut past_end = false;
+            if let (Some(sample), Some(Some((track_i, sr, ch)))) =
+                (sample, stream_to_track.get(actual as usize))
+            {
+                let pts = unsafe { sample.GetSampleTime() }.unwrap_or(ts);
+                if pts > end_pts {
+                    past_end = true;
+                } else {
+                    let raw = sample_bytes(&sample)?;
+                    let stereo = resample_pcm_to_48k_stereo(&raw, *sr, *ch);
+                    let frames = stereo.len() / 2;
+                    let gain = gains[*track_i];
+                    let start_frame_i64 =
+                        (((pts - start_pts) as f64 / HNS_PER_SEC as f64) * 48_000.0).round() as i64;
+                    for f in 0..frames {
+                        let dst_f = start_frame_i64 + f as i64;
+                        if dst_f < 0 {
+                            continue;
+                        }
+                        let dst_u = dst_f as usize;
+                        if dst_u >= total_frames {
+                            break;
+                        }
+                        mix_buf[dst_u * 2] += (stereo[f * 2] as f32 / 32768.0) * gain;
+                        mix_buf[dst_u * 2 + 1] += (stereo[f * 2 + 1] as f32 / 32768.0) * gain;
+                    }
+                }
+            }
+            if ended || past_end {
+                if let Some(slot) = stream_to_track.get_mut(actual as usize) {
+                    if slot.take().is_some() {
+                        active_streams = active_streams.saturating_sub(1);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut encoder = AacAudioEncoder::new()?;
+    let chunk_frames = 480usize; // 10ms @ 48 kHz
+    let mut pcm_chunk = Vec::with_capacity(chunk_frames * 2);
+    let mut packets = Vec::new();
+    let mut frame_cursor = 0usize;
+    while frame_cursor < total_frames {
+        let take = (total_frames - frame_cursor).min(chunk_frames);
+        pcm_chunk.clear();
+        for f in frame_cursor..frame_cursor + take {
+            let l = (mix_buf[f * 2].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            let r = (mix_buf[f * 2 + 1].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            pcm_chunk.push(l);
+            pcm_chunk.push(r);
+        }
+        let pts = start_pts + ((frame_cursor as i64) * HNS_PER_SEC) / 48_000;
+        packets.extend(encoder.encode_pcm_i16(&pcm_chunk, pts)?);
+        frame_cursor += take;
+    }
+    packets.extend(encoder.drain()?);
+    for p in &mut packets {
+        p.track_index = 0;
+    }
+
+    Ok(ReplayAudioTrack {
+        info: AudioTrackInfo {
+            id: "master".into(),
+            name: master_name,
+            user_data: encoder.user_data().to_vec(),
+            sample_rate: 48_000,
+            channels: 2,
+            avg_bytes_per_sec: encoder.avg_bytes_per_sec(),
+        },
+        packets,
+    })
+}
+
+/// Keyframe-aligned cut of `[start_secs, end_secs]` from `input` into `output`.
+///
+/// Video is always copied losslessly without re-encoding. When `mix` is `None`, all audio
+/// tracks are copied losslessly too; when `mix` is `Some`, Track 0 (`Master`) is rebuilt
+/// with the requested solo/mute/volume mix while separate source tracks (Tracks 1..N) are
+/// preserved intact for future editing.
+pub fn trim_clip_with_mix(
+    input: &Path,
+    output: &Path,
+    start_secs: f64,
+    end_secs: f64,
+    container: VideoContainer,
+    mix: Option<&[AudioTrackMixSpec]>,
+) -> Result<f64> {
     if !(end_secs > start_secs) || start_secs < 0.0 {
         return Err(KloppingError::Config(
             "Trim end must be after trim start.".into(),
@@ -138,6 +817,7 @@ pub fn trim_clip(
     }
     let start_hns = (start_secs * HNS_PER_SEC as f64) as i64;
     let end_hns = (end_secs * HNS_PER_SEC as f64) as i64;
+    let container_names = read_container_audio_track_names(input);
 
     let reader = open_reader(input)?;
     let mut kinds: Vec<StreamKind> = Vec::new();
@@ -353,7 +1033,12 @@ pub fn trim_clip(
     let start_pts = first.pts_100ns;
     let last_pts = video.last().map(|p| p.pts_100ns + p.duration_100ns).unwrap_or(start_pts);
 
-    let audio_tracks: Vec<ReplayAudioTrack> = audio_infos
+    let total_audio = audio_infos.len();
+    for (i, info) in audio_infos.iter_mut().enumerate() {
+        info.name = resolved_track_name(&container_names, i, total_audio);
+    }
+
+    let mut audio_tracks: Vec<ReplayAudioTrack> = audio_infos
         .iter()
         .cloned()
         .zip(audio)
@@ -364,8 +1049,43 @@ pub fn trim_clip(
                 .filter(|p| p.pts_100ns >= start_pts)
                 .collect(),
         })
-        .filter(|t| !t.packets.is_empty())
         .collect();
+
+    // Release the source reader before optional mix decode / writing output.
+    drop(reader);
+
+    if let Some(specs) = mix {
+        if !audio_tracks.is_empty() {
+            let master_name = if audio_tracks.len() > 1 {
+                "Master".to_string()
+            } else {
+                audio_tracks[0].info.name.clone()
+            };
+            let mixed_master = render_mixed_master_track(
+                input,
+                start_pts,
+                last_pts,
+                audio_tracks.len(),
+                specs,
+                master_name,
+            )?;
+            let mut next_tracks = Vec::with_capacity(audio_tracks.len());
+            next_tracks.push(mixed_master);
+            // Keep original separate source tracks (Tracks 1..N) intact for future editing.
+            for (new_idx, mut track) in audio_tracks.into_iter().skip(1).enumerate() {
+                if !track.packets.is_empty() {
+                    let ti = new_idx + 1;
+                    for pkt in &mut track.packets {
+                        pkt.track_index = ti;
+                    }
+                    next_tracks.push(track);
+                }
+            }
+            audio_tracks = next_tracks;
+        }
+    } else {
+        audio_tracks.retain(|t| !t.packets.is_empty());
+    }
     header.audio_tracks = audio_tracks.iter().map(|t| t.info.clone()).collect();
 
     let duration_secs = (last_pts - start_pts).max(0) as f64 / HNS_PER_SEC as f64;
@@ -376,8 +1096,6 @@ pub fn trim_clip(
         video_packets: video,
         audio_tracks,
     };
-    // Release the source file before writing (the output may live in the same folder).
-    drop(reader);
     crate::write_replay_clip(&snapshot, output, container)?;
     Ok(duration_secs)
 }
@@ -515,6 +1233,95 @@ mod tests {
         assert!((6.4..=7.6).contains(&probed), "probed trimmed duration {probed}");
 
         assert!(trim_clip(&src, &dir.join("bad.mp4"), 8.0, 3.0, VideoContainer::Mp4).is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn analyzes_multitrack_audio_and_trims_with_mix_preserving_source_tracks() {
+        let mut aac = AacAudioEncoder::new().expect("AAC encoder should init");
+        // Track 0 (Master): quiet tone, Track 1 (Desktop): loud 440Hz tone, Track 2 (Mic): silence
+        let mut t1_pkts = Vec::new();
+        let mut t2_pkts = Vec::new();
+        let mut tone_440 = Vec::with_capacity(480 * 2);
+        for s in 0..480 {
+            let v = ((s as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 14000.0) as i16;
+            tone_440.push(v);
+            tone_440.push(v);
+        }
+        let silence = vec![0i16; 480 * 2];
+        let mut aac_desk = AacAudioEncoder::new().expect("AAC encoder 2");
+        let mut aac_mic = AacAudioEncoder::new().expect("AAC encoder 3");
+        let mut t0_pkts = Vec::new();
+        for i in 0..120i64 {
+            let pts = i * 100_000;
+            t0_pkts.extend(aac.encode_pcm_i16(&tone_440, pts).unwrap());
+            t1_pkts.extend(aac_desk.encode_pcm_i16(&tone_440, pts).unwrap());
+            t2_pkts.extend(aac_mic.encode_pcm_i16(&silence, pts).unwrap());
+        }
+        t0_pkts.extend(aac.drain().unwrap());
+        t1_pkts.extend(aac_desk.drain().unwrap());
+        t2_pkts.extend(aac_mic.drain().unwrap());
+        for p in &mut t1_pkts {
+            p.track_index = 1;
+        }
+        for p in &mut t2_pkts {
+            p.track_index = 2;
+        }
+
+        let mut snap = synthetic_snapshot();
+        snap.duration_secs = 1.2;
+        snap.video_packets.truncate(36);
+        let mk_info = |id: &str, name: &str| AudioTrackInfo {
+            id: id.into(),
+            name: name.into(),
+            user_data: aac.user_data().to_vec(),
+            sample_rate: 48_000,
+            channels: 2,
+            avg_bytes_per_sec: aac.avg_bytes_per_sec(),
+        };
+        let i0 = mk_info("master", "Master");
+        let i1 = mk_info("desk", "Desktop Audio");
+        let i2 = mk_info("mic", "Microphone");
+        snap.header.audio_tracks = vec![i0.clone(), i1.clone(), i2.clone()];
+        snap.audio_tracks = vec![
+            ReplayAudioTrack { info: i0, packets: t0_pkts },
+            ReplayAudioTrack { info: i1, packets: t1_pkts },
+            ReplayAudioTrack { info: i2, packets: t2_pkts },
+        ];
+
+        let dir = std::env::temp_dir().join(format!("klopping-audio-mix-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("multi.mp4");
+        crate::write_replay_clip(&snap, &src, VideoContainer::Mp4).unwrap();
+
+        // Track names round-trip from MP4 hdlr boxes.
+        let names = read_container_audio_track_names(&src);
+        assert_eq!(names, vec!["Master", "Desktop Audio", "Microphone"]);
+
+        // Audio analysis extracts all 3 tracks, non-zero peaks on Desktop Audio, and .m4a previews.
+        let preview_dir = dir.join("previews");
+        let analysis = analyze_clip_audio(&src, &preview_dir, "testkey", 64).expect("analyze audio");
+        assert_eq!(analysis.tracks.len(), 3);
+        assert_eq!(analysis.tracks[0].name, "Master");
+        assert!(analysis.tracks[0].is_master);
+        assert_eq!(analysis.tracks[1].name, "Desktop Audio");
+        assert!(analysis.tracks[1].peaks.iter().any(|&p| p > 0.1));
+        assert!(analysis.tracks[1].preview_path.as_ref().is_some_and(|p| Path::new(p).exists()));
+        assert_eq!(analysis.tracks[2].name, "Microphone");
+
+        // Mixed trim rebuilds Track 0 (Master) and keeps Tracks 1 & 2 intact with original names.
+        let mixed_out = dir.join("mixed.mp4");
+        let specs = vec![
+            AudioTrackMixSpec { track_index: 0, volume: 1.0, muted: true, solo: false },
+            AudioTrackMixSpec { track_index: 1, volume: 1.5, muted: false, solo: true },
+            AudioTrackMixSpec { track_index: 2, volume: 1.0, muted: false, solo: false },
+        ];
+        let written = trim_clip_with_mix(&src, &mixed_out, 0.0, 1.0, VideoContainer::Mp4, Some(&specs))
+            .expect("mixed trim");
+        assert!(written > 0.5);
+        let out_names = read_container_audio_track_names(&mixed_out);
+        assert_eq!(out_names, vec!["Master", "Desktop Audio", "Microphone"]);
+
         std::fs::remove_dir_all(dir).ok();
     }
 }

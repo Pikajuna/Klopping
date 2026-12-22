@@ -1,4 +1,4 @@
-use crate::device_capture::DeviceCaptureWorker;
+use crate::device_capture::{DeviceCaptureWorker, DeviceConnectionState};
 use crate::process_loopback::ProcessLoopbackWorker;
 use crate::MIX_CHUNK_FRAMES;
 use klopping_core::config::{AudioSourceConfig, AudioSourceKind};
@@ -15,12 +15,47 @@ pub struct AudioMeterLevel {
     /// Smoothed peak level in 0.0..=1.0
     pub level: f32,
     pub clipping: bool,
+    pub state: DeviceConnectionState,
 }
 
-#[allow(dead_code)]
 enum WorkerHandle {
     Device(DeviceCaptureWorker),
     Process(ProcessLoopbackWorker),
+}
+
+impl WorkerHandle {
+    fn state(&self) -> DeviceConnectionState {
+        match self {
+            WorkerHandle::Device(w) => w.state(),
+            WorkerHandle::Process(w) => w.state(),
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        match self {
+            WorkerHandle::Device(w) => w.is_connected(),
+            WorkerHandle::Process(w) => w.is_connected(),
+        }
+    }
+
+    fn matches_raw_device_id(&self, raw_id: &str) -> bool {
+        match self {
+            WorkerHandle::Device(w) => w.raw_device_id().eq_ignore_ascii_case(raw_id),
+            WorkerHandle::Process(_) => false,
+        }
+    }
+
+    fn wake_if_offline(&self) {
+        if let WorkerHandle::Device(w) = self {
+            w.wake_if_offline();
+        }
+    }
+
+    fn force_reconnect(&self) {
+        if let WorkerHandle::Device(w) = self {
+            w.force_reconnect();
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -38,7 +73,7 @@ pub const MASTER_TRACK_NAME: &str = "Mix (All Sources)";
 pub struct PulledAudio {
     /// All enabled, unmuted sources mixed together and soft-limited.
     pub master_i16: Vec<i16>,
-    /// One chunk per enabled source.
+    /// One chunk per enabled, connected source.
     pub tracks: Vec<AudioTrackChunk>,
     /// Scratch buffers reused across pulls so the 100 Hz audio loop does not allocate.
     mix: Vec<f32>,
@@ -54,7 +89,7 @@ struct MixerChannel {
     peak_bits: AtomicU32,
     clipping: AtomicBool,
     ring: Arc<Mutex<VecDeque<f32>>>,
-    _worker: WorkerHandle,
+    worker: WorkerHandle,
 }
 
 impl MixerChannel {
@@ -89,18 +124,22 @@ impl AudioMixer {
         }
     }
 
-    /// Reconcile running WASAPI capture workers with the user's configured sources.
+    /// Reconcile running WASAPI capture workers with the user's enabled sources.
+    ///
+    /// Only enabled sources hold active WASAPI workers so disabled devices never tie up
+    /// Bluetooth/USB audio handles, and disabling + re-enabling always starts a fresh session.
     pub fn sync_sources(&self, configs: &[AudioSourceConfig]) {
         let mut guard = self.channels.lock();
 
-        // Update existing or keep active channels
-        guard.retain(|ch| configs.iter().any(|c| c.id == ch.id));
+        // Drop channels that were removed or disabled.
+        guard.retain(|ch| configs.iter().any(|c| c.enabled && c.id == ch.id));
 
-        for cfg in configs {
+        for cfg in configs.iter().filter(|c| c.enabled) {
             if let Some(existing) = guard.iter().find(|c| c.id == cfg.id) {
-                existing.enabled.store(cfg.enabled, Ordering::Relaxed);
+                existing.enabled.store(true, Ordering::Relaxed);
                 existing.muted.store(cfg.muted, Ordering::Relaxed);
                 existing.set_volume(cfg.clamped_volume());
+                existing.worker.wake_if_offline();
             } else {
                 let ring = Arc::new(Mutex::new(VecDeque::with_capacity(16_384)));
                 let worker = match cfg.kind {
@@ -124,16 +163,47 @@ impl AudioMixer {
                 guard.push(Arc::new(MixerChannel {
                     id: cfg.id.clone(),
                     name: cfg.name.clone(),
-                    enabled: AtomicBool::new(cfg.enabled),
+                    enabled: AtomicBool::new(true),
                     muted: AtomicBool::new(cfg.muted),
                     volume_bits: AtomicU32::new(cfg.clamped_volume().to_bits()),
                     peak_bits: AtomicU32::new(0.0f32.to_bits()),
                     clipping: AtomicBool::new(false),
                     ring,
-                    _worker: worker,
+                    worker,
                 }));
             }
         }
+    }
+
+    /// Notify capture workers that a specific Windows audio endpoint changed state or format.
+    pub fn notify_device_changed(&self, raw_device_id: &str, force: bool) {
+        let guard = self.channels.lock();
+        for ch in guard.iter() {
+            if ch.worker.matches_raw_device_id(raw_device_id) {
+                if force {
+                    ch.worker.force_reconnect();
+                } else {
+                    ch.worker.wake_if_offline();
+                }
+            }
+        }
+    }
+
+    /// Wake every currently disconnected or reconnecting device worker to retry immediately.
+    pub fn reconnect_offline_devices(&self) {
+        let guard = self.channels.lock();
+        for ch in guard.iter() {
+            ch.worker.wake_if_offline();
+        }
+    }
+
+    pub fn is_channel_connected(&self, id: &str) -> bool {
+        self.channels
+            .lock()
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.worker.is_connected())
+            .unwrap_or(false)
     }
 
     pub fn set_gain(&self, id: &str, volume: f32) {
@@ -165,12 +235,49 @@ impl AudioMixer {
         }
     }
 
+    /// Drain channel rings and update live VU meters while the replay pipeline is paused.
+    pub fn poll_meters_when_idle(&self) {
+        let channels = self.channels.lock();
+        for ch in channels.iter() {
+            let connected = ch.worker.is_connected();
+            let muted = ch.muted.load(Ordering::Relaxed);
+            let gain = ch.volume();
+
+            let mut raw_peak = 0.0f32;
+            {
+                let mut ring = ch.ring.lock();
+                if connected && !muted {
+                    for sample in ring.drain(..) {
+                        raw_peak = raw_peak.max((sample * gain).abs());
+                    }
+                } else {
+                    ring.clear();
+                }
+            }
+
+            if !connected {
+                ch.peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+                ch.clipping.store(false, Ordering::Relaxed);
+                continue;
+            }
+
+            let prev = ch.peak();
+            let clamped = raw_peak.min(1.0);
+            let smoothed = if clamped > prev {
+                clamped
+            } else {
+                prev * 0.72 + clamped * 0.28
+            };
+            ch.peak_bits.store(smoothed.to_bits(), Ordering::Relaxed);
+            ch.clipping.store(raw_peak > 0.99, Ordering::Relaxed);
+        }
+    }
+
     /// Pull one 10ms chunk (`480` stereo frames = `960` i16 samples) from every channel.
     ///
-    /// Returns one chunk per enabled source (so editors get each source on its own track)
-    /// plus a `master` mix of all enabled, unmuted sources (so simple players, browsers and
-    /// chat apps — which only play the first audio track — still hear everything).
-    /// Live VU meters are updated for all configured sources.
+    /// Returns one chunk per enabled, connected source (so editors get each active source on its
+    /// own track without empty tracks for unplugged headsets) plus a `master` mix of all enabled,
+    /// unmuted sources (so simple players, browsers and chat apps still hear everything).
     pub fn pull_chunks(&self) -> PulledAudio {
         let mut out = PulledAudio::default();
         self.pull_chunks_into(&mut out);
@@ -190,8 +297,16 @@ impl AudioMixer {
         let channels = self.channels.lock();
         for ch in channels.iter() {
             let enabled = ch.enabled.load(Ordering::Relaxed);
+            let connected = ch.worker.is_connected();
             let muted = ch.muted.load(Ordering::Relaxed);
             let gain = ch.volume();
+
+            if !connected {
+                ch.ring.lock().clear();
+                ch.peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+                ch.clipping.store(false, Ordering::Relaxed);
+                continue;
+            }
 
             out.pulled.clear();
             out.pulled.resize(sample_count, 0.0);
@@ -214,7 +329,9 @@ impl AudioMixer {
                         name: ch.name.clone(),
                         pcm_i16: Vec::with_capacity(sample_count),
                     });
-                } else if out.tracks[used_tracks].id != ch.id || out.tracks[used_tracks].name != ch.name {
+                } else if out.tracks[used_tracks].id != ch.id
+                    || out.tracks[used_tracks].name != ch.name
+                {
                     out.tracks[used_tracks].id = ch.id.clone();
                     out.tracks[used_tracks].name = ch.name.clone();
                 }
@@ -271,6 +388,7 @@ impl AudioMixer {
                 id: ch.id.clone(),
                 level: ch.peak(),
                 clipping: ch.clipping.load(Ordering::Relaxed),
+                state: ch.worker.state(),
             })
             .collect()
     }
@@ -320,5 +438,48 @@ mod tests {
         assert!(pulled.tracks.is_empty());
         assert_eq!(pulled.master_i16.len(), MIX_CHUNK_FRAMES * 2);
         assert!(pulled.master_i16.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn disabled_and_offline_sources_produce_no_active_tracks() {
+        let mixer = AudioMixer::new();
+        let disabled = AudioSourceConfig {
+            id: "render:{0.0.0.00000000}.{nonexistent-disabled}".into(),
+            kind: AudioSourceKind::DeviceRender,
+            name: "Disabled Headset".into(),
+            process_id: None,
+            enabled: false,
+            volume: 1.0,
+            muted: false,
+        };
+        let offline_enabled = AudioSourceConfig {
+            id: "render:{0.0.0.00000000}.{nonexistent-offline}".into(),
+            kind: AudioSourceKind::DeviceRender,
+            name: "Unplugged Headset".into(),
+            process_id: None,
+            enabled: true,
+            volume: 1.0,
+            muted: false,
+        };
+        mixer.sync_sources(&[disabled, offline_enabled.clone()]);
+
+        // Disabled sources hold no worker; enabled offline source holds a worker in non-connected state.
+        let meters = mixer.meter_snapshot();
+        assert_eq!(meters.len(), 1);
+        assert_eq!(meters[0].id, offline_enabled.id);
+        assert_ne!(meters[0].state, DeviceConnectionState::Connected);
+        assert!(!mixer.is_channel_connected(&offline_enabled.id));
+
+        // Disconnected enabled sources must not emit silent per-source clip tracks.
+        let pulled = mixer.pull_chunks();
+        assert!(pulled.tracks.is_empty());
+        assert_eq!(pulled.master_i16.len(), MIX_CHUNK_FRAMES * 2);
+
+        // Disabling drops the worker cleanly.
+        mixer.sync_sources(&[AudioSourceConfig {
+            enabled: false,
+            ..offline_enabled
+        }]);
+        assert!(mixer.meter_snapshot().is_empty());
     }
 }

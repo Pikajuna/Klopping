@@ -20,6 +20,16 @@ export type CaptureTarget =
 
 export type AudioSourceKind = "deviceRender" | "deviceCapture" | "processLoopback";
 
+export type DeviceConnectionState = "connected" | "reconnecting" | "disconnected";
+
+export type AutoEnableReason = "windowsDefault" | "audioActivity";
+
+export interface AudioAutoEnabledPayload {
+  source: AudioSourceConfig;
+  audioSources: AudioSourceConfig[];
+  reason: AutoEnableReason;
+}
+
 export interface AudioSourceConfig {
   id: string;
   kind: AudioSourceKind;
@@ -51,6 +61,8 @@ export interface KloppingConfig {
   clipHotkey: string;
   overlayEnabled: boolean;
   audioSources: AudioSourceConfig[];
+  /** Automatically enable output devices when set as Windows default or playing sustained audio. */
+  autoEnableAudioOutputs: boolean;
   /** Empty the replay buffer after each save so clips never repeat footage. */
   clearBufferAfterSave: boolean;
   /** Arm Instant Replay automatically when Klopping starts. */
@@ -110,6 +122,7 @@ export interface AudioMeterLevel {
   id: string;
   level: number;
   clipping: boolean;
+  state: DeviceConnectionState;
 }
 
 export interface BufferTelemetry {
@@ -149,6 +162,35 @@ export interface ClipMetadata {
   format: string;
   durationHintSecs: number | null;
   gameName: string | null;
+}
+
+export interface AudioTrackMixSpec {
+  trackIndex: number;
+  volume: number; // 0.0..=2.0
+  muted: boolean;
+  solo: boolean;
+}
+
+export interface ClipAudioTrackAnalysis {
+  index: number;
+  name: string;
+  sampleRate: number;
+  channels: number;
+  isMaster: boolean;
+  /** Normalized peak amplitudes [0..1] across clip duration. */
+  peaks: number[];
+  /** Path to cached single-track audio-only .m4a file for synced browser playback. */
+  previewPath: string | null;
+}
+
+export interface ClipAudioAnalysis {
+  durationSecs: number;
+  tracks: ClipAudioTrackAnalysis[];
+}
+
+export interface TrimClipOptions {
+  audioMix?: AudioTrackMixSpec[];
+  deleteOriginal?: boolean;
 }
 
 export interface ToastMessage {

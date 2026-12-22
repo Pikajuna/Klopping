@@ -232,6 +232,10 @@ pub struct KloppingConfig {
     pub clip_hotkey: String,
     pub overlay_enabled: bool,
     pub audio_sources: Vec<AudioSourceConfig>,
+    /// Automatically enable output (desktop/headphone) devices when they become Windows'
+    /// default output or play sustained audio.
+    #[serde(default = "default_true")]
+    pub auto_enable_audio_outputs: bool,
     /// When true, saving a clip empties the replay buffer so the next clip never repeats
     /// footage. When false, back-to-back saves may overlap.
     #[serde(default = "default_true")]
@@ -284,6 +288,7 @@ impl Default for KloppingConfig {
             clip_hotkey: "Alt+F10".to_string(),
             overlay_enabled: true,
             audio_sources: Vec::new(),
+            auto_enable_audio_outputs: true,
             clear_buffer_after_save: true,
             auto_start_buffer: true,
             launch_on_startup: false,
@@ -528,6 +533,7 @@ mod tests {
         assert_eq!(cfg.config_version, CURRENT_CONFIG_VERSION);
         assert_eq!(cfg.replay_duration_secs, 45);
         assert!(cfg.clear_buffer_after_save);
+        assert!(cfg.auto_enable_audio_outputs);
         assert!(cfg.auto_start_buffer);
         assert!(!cfg.launch_on_startup);
         assert_eq!(cfg.max_storage_gb, 0);

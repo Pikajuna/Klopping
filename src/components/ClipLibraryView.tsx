@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
+import { ClipTimelineDock, formatTimecode } from "./ClipTimelineDock";
 import { DitherCanvas } from "./DitherCanvas";
 import {
   PixelAlert,
   PixelExternal,
   PixelFolder,
+  PixelPause,
   PixelPlay,
   PixelRefresh,
   PixelTrash,
 } from "./PixelIcons";
+import { useClipAudioEngine } from "../hooks/useClipAudioEngine";
 import { api, formatBytes, formatDurationCompact } from "../lib/tauri";
-import type { ClipMetadata } from "../types/klopping";
+import type { ClipMetadata, TrimClipOptions } from "../types/klopping";
 
 interface ClipLibraryViewProps {
   clips: ClipMetadata[];
@@ -20,8 +23,15 @@ interface ClipLibraryViewProps {
   onRefresh: () => void;
   onDelete: (clip: ClipMetadata) => void;
   onOpenFolder: () => void;
-  /** Lossless trim into a new file; resolves true on success. */
-  onTrim: (clip: ClipMetadata, startSecs: number, endSecs: number) => Promise<boolean>;
+  /** Trim (lossless or with audio mix) into a new clip file; resolves to new clip on success. */
+  onTrim: (
+    clip: ClipMetadata,
+    startSecs: number,
+    endSecs: number,
+    options?: TrimClipOptions,
+  ) => Promise<ClipMetadata | null>;
+  /** Delete original clip after a verified trimmed replacement has been saved and selected. */
+  onDeleteAfterTrim: (original: ClipMetadata, trimmed: ClipMetadata) => Promise<void>;
 }
 
 type FormatFilter = "ALL" | "MP4" | "MKV" | "MOV";
@@ -98,11 +108,35 @@ function ClipThumb({ clip }: { clip: ClipMetadata }) {
   );
 }
 
-function formatTimecode(secs: number): string {
-  const safe = Math.max(0, secs);
-  const m = Math.floor(safe / 60);
-  const s = safe - m * 60;
-  return `${m}:${s.toFixed(1).padStart(4, "0")}`;
+/** Light-dismiss fallback for <dialog closedby="any"> when unsupported. */
+function useDialogLightDismiss(ref: React.RefObject<HTMLDialogElement | null>) {
+  useEffect(() => {
+    const dlg = ref.current;
+    if (!dlg || "closedBy" in HTMLDialogElement.prototype) return;
+
+    const isOutside = (e: PointerEvent) => {
+      const r = dlg.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+
+    let pressedOutside = false;
+    const onPointerDown = (e: PointerEvent) => {
+      pressedOutside = isOutside(e);
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (pressedOutside && isOutside(e)) {
+        dlg.close();
+      }
+      pressedOutside = false;
+    };
+
+    dlg.addEventListener("pointerdown", onPointerDown);
+    dlg.addEventListener("pointerup", onPointerUp);
+    return () => {
+      dlg.removeEventListener("pointerdown", onPointerDown);
+      dlg.removeEventListener("pointerup", onPointerUp);
+    };
+  }, [ref]);
 }
 
 export function ClipLibraryView({
@@ -114,26 +148,44 @@ export function ClipLibraryView({
   onDelete,
   onOpenFolder,
   onTrim,
+  onDeleteAfterTrim,
 }: ClipLibraryViewProps) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [formatFilter, setFormatFilter] = useState<FormatFilter>("ALL");
   const [playbackVersion, setPlaybackVersion] = useState(0);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = useState<ClipMetadata | null>(null);
+  const [pendingReplace, setPendingReplace] = useState<ClipMetadata | null>(null);
+  const [replaceIncludeMix, setReplaceIncludeMix] = useState(false);
   const [contextClip, setContextClip] = useState<ClipMetadata | null>(null);
+
+  // Player, trim & collapsible audio tracks drawer state
   const [trimOpen, setTrimOpen] = useState(false);
+  const [tracksOpen, setTracksOpen] = useState(false);
   const [trimStart, setTrimStart] = useState(0);
   const [trimEnd, setTrimEnd] = useState(0);
   const [trimBusy, setTrimBusy] = useState(false);
-  const videoRef = useRef<HTMLVideoElement>(null);
+  const [trimActionLabel, setTrimActionLabel] = useState<"copy" | "mix" | "replace" | null>(null);
+  const [duration, setDuration] = useState(0);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [loopSelection, setLoopSelection] = useState(false);
+  const [stageFlash, setStageFlash] = useState<"play" | "pause" | null>(null);
+  const stageFlashTimerRef = useRef<number | null>(null);
+  const trimTouchedRef = useRef(false);
 
+  const videoRef = useRef<HTMLVideoElement>(null);
   const deleteDialogRef = useRef<HTMLDialogElement>(null);
+  const replaceDialogRef = useRef<HTMLDialogElement>(null);
   const clipMenuAnchorRef = useRef<HTMLSpanElement>(null);
   const clipMenuPopoverRef = useRef<HTMLDivElement>(null);
   const clipMenuGroupRef = useRef<HTMLDivElement>(null);
   const contextTriggerRef = useRef<HTMLElement | null>(null);
   const contextPointRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const enterMenuOnOpenRef = useRef(false);
+
+  useDialogLightDismiss(deleteDialogRef);
+  useDialogLightDismiss(replaceDialogRef);
 
   const filteredClips = useMemo(() => {
     if (formatFilter === "ALL") return clips;
@@ -148,26 +200,303 @@ export function ClipLibraryView({
     return filteredClips[0] ?? null;
   }, [clips, filteredClips, selectedId]);
 
-  const playheadSecs = () => videoRef.current?.currentTime ?? 0;
-  const clipLengthSecs = (clip: ClipMetadata) => {
-    const d = videoRef.current?.duration;
-    return d && Number.isFinite(d) ? d : clip.durationHintSecs ?? 0;
-  };
+  const audio = useClipAudioEngine(
+    selectedClip && !playbackError ? selectedClip.filePath : null,
+    videoRef,
+    playbackVersion,
+  );
 
-  const openTrim = (clip: ClipMetadata) => {
+  // Reset player and trim bounds whenever the active clip changes.
+  useEffect(() => {
+    const hint = selectedClip?.durationHintSecs ?? 0;
+    trimTouchedRef.current = false;
+    setCurrentTime(0);
+    setDuration(hint);
+    setIsPlaying(false);
     setTrimStart(0);
-    setTrimEnd(Math.round(clipLengthSecs(clip) * 10) / 10);
-    setTrimOpen(true);
-  };
+    setTrimEnd(Math.round(hint * 10) / 10);
+  }, [selectedClip?.id, selectedClip?.durationHintSecs]);
 
-  const trimValid = trimEnd - trimStart >= 0.5 && trimStart >= 0;
+  // Refine duration once backend audio analysis reports exact clip duration if video metadata hasn't yet.
+  useEffect(() => {
+    const analyzedDur = audio.analysis?.durationSecs ?? 0;
+    if (analyzedDur > 0 && duration <= 0) {
+      setDuration(analyzedDur);
+      if (!trimTouchedRef.current) {
+        setTrimEnd(Math.round(analyzedDur * 10) / 10);
+      }
+    }
+  }, [audio.analysis?.durationSecs, duration]);
 
-  const submitTrim = async (clip: ClipMetadata) => {
+  // Smooth 60fps playhead tracking + trim-range looping while playing.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !selectedClip || playbackError) return;
+
+    let rafId = 0;
+
+    const syncDuration = () => {
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        setDuration(video.duration);
+        if (!trimTouchedRef.current) {
+          setTrimEnd(Math.round(video.duration * 10) / 10);
+        }
+      }
+    };
+
+    const onPlay = () => setIsPlaying(true);
+    const onPause = () => {
+      setIsPlaying(false);
+      setCurrentTime(video.currentTime);
+    };
+    const onEnded = () => {
+      setIsPlaying(false);
+      setCurrentTime(video.currentTime);
+    };
+    const onTimeUpdate = () => {
+      setCurrentTime(video.currentTime);
+    };
+
+    const tick = () => {
+      if (!video.paused && !video.ended) {
+        const t = video.currentTime;
+        if (loopSelection && trimEnd > trimStart + 0.4 && t >= trimEnd) {
+          video.currentTime = trimStart;
+          setCurrentTime(trimStart);
+        } else {
+          setCurrentTime(t);
+        }
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    syncDuration();
+    video.addEventListener("loadedmetadata", syncDuration);
+    video.addEventListener("durationchange", syncDuration);
+    video.addEventListener("play", onPlay);
+    video.addEventListener("pause", onPause);
+    video.addEventListener("ended", onEnded);
+    video.addEventListener("timeupdate", onTimeUpdate);
+    rafId = window.requestAnimationFrame(tick);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      video.removeEventListener("loadedmetadata", syncDuration);
+      video.removeEventListener("durationchange", syncDuration);
+      video.removeEventListener("play", onPlay);
+      video.removeEventListener("pause", onPause);
+      video.removeEventListener("ended", onEnded);
+      video.removeEventListener("timeupdate", onTimeUpdate);
+    };
+  }, [selectedClip, playbackError, playbackVersion, loopSelection, trimStart, trimEnd]);
+
+  useEffect(() => {
+    return () => {
+      if (stageFlashTimerRef.current !== null) {
+        window.clearTimeout(stageFlashTimerRef.current);
+      }
+    };
+  }, []);
+
+  const flashStageIndicator = useCallback((kind: "play" | "pause") => {
+    if (stageFlashTimerRef.current !== null) {
+      window.clearTimeout(stageFlashTimerRef.current);
+    }
+    setStageFlash(kind);
+    stageFlashTimerRef.current = window.setTimeout(() => {
+      stageFlashTimerRef.current = null;
+      setStageFlash(null);
+    }, 240);
+  }, []);
+
+  const handleTogglePlay = useCallback(
+    (showFlash = false) => {
+      const video = videoRef.current;
+      if (!video || playbackError) return;
+      if (video.paused || video.ended) {
+        if (loopSelection && trimEnd > trimStart + 0.4) {
+          if (video.currentTime < trimStart || video.currentTime >= trimEnd - 0.05) {
+            video.currentTime = trimStart;
+            setCurrentTime(trimStart);
+          }
+        } else if (video.ended) {
+          video.currentTime = 0;
+          setCurrentTime(0);
+        }
+        void video.play().catch(() => {});
+        if (showFlash) flashStageIndicator("play");
+      } else {
+        video.pause();
+        if (showFlash) flashStageIndicator("pause");
+      }
+    },
+    [flashStageIndicator, loopSelection, playbackError, trimEnd, trimStart],
+  );
+
+  const handleSeek = useCallback(
+    (secs: number) => {
+      const video = videoRef.current;
+      const maxDur =
+        video && Number.isFinite(video.duration) && video.duration > 0
+          ? video.duration
+          : duration || selectedClip?.durationHintSecs || 0;
+      const clamped = Math.max(0, Math.min(secs, maxDur));
+      if (video) {
+        video.currentTime = clamped;
+      }
+      setCurrentTime(clamped);
+    },
+    [duration, selectedClip?.durationHintSecs],
+  );
+
+  const handleChangeTrimStart = useCallback((secs: number, openBar = false) => {
+    trimTouchedRef.current = true;
+    setTrimStart(Math.max(0, secs));
+    if (openBar) setTrimOpen(true);
+  }, []);
+
+  const handleChangeTrimEnd = useCallback((secs: number, openBar = false) => {
+    trimTouchedRef.current = true;
+    setTrimEnd(Math.max(0, secs));
+    if (openBar) setTrimOpen(true);
+  }, []);
+
+  const handleResetTrim = useCallback(() => {
+    const maxDur =
+      videoRef.current && Number.isFinite(videoRef.current.duration) && videoRef.current.duration > 0
+        ? videoRef.current.duration
+        : duration || selectedClip?.durationHintSecs || 0;
+    trimTouchedRef.current = false;
+    setTrimStart(0);
+    setTrimEnd(Math.round(maxDur * 10) / 10);
+  }, [duration, selectedClip?.durationHintSecs]);
+
+  // Jakob's Law standard media shortcuts (Space/K, Arrows, I/O, M, L)
+  useEffect(() => {
+    if (!selectedClip || playbackError) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (deleteDialogRef.current?.open || replaceDialogRef.current?.open) {
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      const key = e.key.toLowerCase();
+      if (e.key === " " && target?.tagName !== "BUTTON") {
+        e.preventDefault();
+        handleTogglePlay(true);
+      } else if (key === "k") {
+        e.preventDefault();
+        handleTogglePlay(true);
+      } else if (e.key === "ArrowLeft" && target?.getAttribute("role") !== "slider") {
+        e.preventDefault();
+        handleSeek(currentTime - (e.shiftKey ? 5 : 1));
+      } else if (e.key === "ArrowRight" && target?.getAttribute("role") !== "slider") {
+        e.preventDefault();
+        handleSeek(currentTime + (e.shiftKey ? 5 : 1));
+      } else if (key === "i") {
+        e.preventDefault();
+        handleChangeTrimStart(Math.round(currentTime * 10) / 10, true);
+      } else if (key === "o") {
+        e.preventDefault();
+        handleChangeTrimEnd(Math.round(currentTime * 10) / 10, true);
+      } else if (key === "m") {
+        e.preventDefault();
+        audio.setPreviewMuted(!audio.previewMuted);
+      } else if (key === "l") {
+        e.preventDefault();
+        setLoopSelection((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    audio,
+    currentTime,
+    handleChangeTrimEnd,
+    handleChangeTrimStart,
+    handleSeek,
+    handleTogglePlay,
+    playbackError,
+    selectedClip,
+  ]);
+
+  const safeDur = Math.max(0.5, duration > 0 ? duration : selectedClip?.durationHintSecs ?? 0.5);
+  const trimValid = trimEnd - trimStart >= 0.5 && trimStart >= 0 && trimEnd <= safeDur + 0.2;
+
+  const submitTrimCopy = async (clip: ClipMetadata) => {
     if (!trimValid || trimBusy) return;
     setTrimBusy(true);
-    const ok = await onTrim(clip, trimStart, trimEnd);
+    setTrimActionLabel("copy");
+    const created = await onTrim(clip, trimStart, trimEnd);
     setTrimBusy(false);
-    if (ok) setTrimOpen(false);
+    setTrimActionLabel(null);
+    if (created) setTrimOpen(false);
+  };
+
+  const submitExportWithMix = async (clip: ClipMetadata) => {
+    if (!trimValid || trimBusy) return;
+    setTrimBusy(true);
+    setTrimActionLabel("mix");
+    const created = await onTrim(clip, trimStart, trimEnd, {
+      audioMix: audio.mixSpecs,
+    });
+    setTrimBusy(false);
+    setTrimActionLabel(null);
+    if (created) setTrimOpen(false);
+  };
+
+  const requestSaveAndDelete = (clip: ClipMetadata) => {
+    if (!trimValid || trimBusy) return;
+    setPendingReplace(clip);
+    setReplaceIncludeMix(audio.isMixModified);
+    replaceDialogRef.current?.showModal();
+  };
+
+  const runSaveAndDelete = async (clip: ClipMetadata, includeMix: boolean) => {
+    if (!trimValid || trimBusy) return;
+    setTrimBusy(true);
+    setTrimActionLabel("replace");
+    const created = await onTrim(clip, trimStart, trimEnd, {
+      audioMix: includeMix ? audio.mixSpecs : undefined,
+      deleteOriginal: true,
+    });
+    if (created) {
+      // Release video/audio handles on the original clip and auto-select the newly written trim
+      // before deleting the original file from disk.
+      videoRef.current?.pause();
+      audio.releaseAudio();
+      setTrimOpen(false);
+      setSelectedId(created.id);
+      setPlaybackError(null);
+      setPlaybackVersion((v) => v + 1);
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+      await onDeleteAfterTrim(clip, created);
+    }
+    setTrimBusy(false);
+    setTrimActionLabel(null);
+  };
+
+  const handleReplaceClose = () => {
+    const dlg = replaceDialogRef.current;
+    if (!dlg) return;
+    const action = dlg.returnValue;
+    dlg.returnValue = "";
+    const target = pendingReplace;
+    const useMix = replaceIncludeMix;
+    setPendingReplace(null);
+    if (action === "confirm" && target) {
+      void runSaveAndDelete(target, useMix);
+    }
   };
 
   const selectClipForPlayback = async (clip: ClipMetadata) => {
@@ -210,7 +539,9 @@ export function ClipLibraryView({
     const action = dlg.returnValue;
     dlg.returnValue = "";
     if (action === "delete" && pendingDelete) {
-      if (selectedId === pendingDelete.id) {
+      if (selectedClip?.id === pendingDelete.id) {
+        videoRef.current?.pause();
+        audio.releaseAudio();
         setSelectedId(null);
         setPlaybackError(null);
       }
@@ -218,35 +549,6 @@ export function ClipLibraryView({
     }
     setPendingDelete(null);
   };
-
-  // Light-dismiss fallback for <dialog closedby="any"> when unsupported
-  useEffect(() => {
-    const dlg = deleteDialogRef.current;
-    if (!dlg || "closedBy" in HTMLDialogElement.prototype) return;
-
-    const isOutside = (e: PointerEvent) => {
-      const r = dlg.getBoundingClientRect();
-      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-    };
-
-    let pressedOutside = false;
-    const onPointerDown = (e: PointerEvent) => {
-      pressedOutside = isOutside(e);
-    };
-    const onPointerUp = (e: PointerEvent) => {
-      if (pressedOutside && isOutside(e)) {
-        dlg.close();
-      }
-      pressedOutside = false;
-    };
-
-    dlg.addEventListener("pointerdown", onPointerDown);
-    dlg.addEventListener("pointerup", onPointerUp);
-    return () => {
-      dlg.removeEventListener("pointerdown", onPointerDown);
-      dlg.removeEventListener("pointerup", onPointerUp);
-    };
-  }, []);
 
   const closeClipContextMenu = useCallback(
     (opts: { restoreFocus?: boolean; fromPointer?: boolean } = {}) => {
@@ -298,14 +600,8 @@ export function ClipLibraryView({
           const { x, y } = contextPointRef.current;
           const rect = popover.getBoundingClientRect();
           const pad = 8;
-          const left = Math.max(
-            pad,
-            Math.min(x, window.innerWidth - rect.width - pad),
-          );
-          const top = Math.max(
-            pad,
-            Math.min(y, window.innerHeight - rect.height - pad),
-          );
+          const left = Math.max(pad, Math.min(x, window.innerWidth - rect.width - pad));
+          const top = Math.max(pad, Math.min(y, window.innerHeight - rect.height - pad));
           popover.style.left = `${left}px`;
           popover.style.top = `${top}px`;
         }
@@ -399,7 +695,9 @@ export function ClipLibraryView({
       popover.hidePopover();
     }
     try {
-      (popover as HTMLElement & { showPopover: (opts?: { source?: HTMLElement }) => void }).showPopover({
+      (
+        popover as HTMLElement & { showPopover: (opts?: { source?: HTMLElement }) => void }
+      ).showPopover({
         source: anchor,
       });
     } catch {
@@ -437,7 +735,7 @@ export function ClipLibraryView({
 
   return (
     <div className="studio-split">
-      {/* Left: Full Theater Video Stage + Inspector Action Bar */}
+      {/* Left: Full Theater Video Stage + Unified Timeline & Audio Mixer Dock */}
       <section className="theater-pane" aria-label="Clip player">
         <div className="theater-stage">
           {!selectedClip ? (
@@ -485,22 +783,59 @@ export function ClipLibraryView({
               </button>
             </div>
           ) : (
-            <video
-              ref={videoRef}
-              key={`${selectedClip.filePath}-${playbackVersion}`}
-              className="theater-video"
-              controls
-              playsInline
-              preload="auto"
-              src={videoSrc}
-              onError={() =>
-                setPlaybackError(
-                  `Built-in player cannot decode this ${selectedClip.format || "video"} stream (e.g. HEVC without Windows HEVC extensions). Open in your system player instead.`,
-                )
-              }
-            />
+            <div
+              className="theater-video-wrap"
+              onClick={() => handleTogglePlay(true)}
+            >
+              <video
+                ref={videoRef}
+                key={`${selectedClip.filePath}-${playbackVersion}`}
+                className="theater-video"
+                playsInline
+                preload="auto"
+                src={videoSrc}
+                onError={() =>
+                  setPlaybackError(
+                    `Built-in player cannot decode this ${selectedClip.format || "video"} stream (e.g. HEVC without Windows HEVC extensions). Open in your system player instead.`,
+                  )
+                }
+              />
+              {stageFlash && (
+                <div className="stage-play-flash" aria-hidden="true">
+                  {stageFlash === "play" ? <PixelPlay size={24} /> : <PixelPause size={24} />}
+                </div>
+              )}
+            </div>
           )}
         </div>
+
+        {selectedClip && !playbackError && (
+          <ClipTimelineDock
+            clip={selectedClip}
+            duration={duration}
+            currentTime={currentTime}
+            isPlaying={isPlaying}
+            loopSelection={loopSelection}
+            trimOpen={trimOpen}
+            tracksOpen={tracksOpen}
+            trimStart={trimStart}
+            trimEnd={trimEnd}
+            trimBusy={trimBusy}
+            trimActionLabel={trimActionLabel}
+            audio={audio}
+            onTogglePlay={() => handleTogglePlay(false)}
+            onSeek={handleSeek}
+            onToggleLoop={() => setLoopSelection((v) => !v)}
+            onToggleTrimOpen={() => setTrimOpen((v) => !v)}
+            onToggleTracksOpen={() => setTracksOpen((v) => !v)}
+            onChangeTrimStart={handleChangeTrimStart}
+            onChangeTrimEnd={handleChangeTrimEnd}
+            onResetTrim={handleResetTrim}
+            onSaveTrimCopy={() => void submitTrimCopy(selectedClip)}
+            onExportWithMix={() => void submitExportWithMix(selectedClip)}
+            onRequestSaveAndDelete={() => requestSaveAndDelete(selectedClip)}
+          />
+        )}
 
         {selectedClip && (
           <div className="theater-bar">
@@ -514,22 +849,12 @@ export function ClipLibraryView({
                 {selectedClip.durationHintSecs
                   ? ` · ${formatDurationCompact(selectedClip.durationHintSecs)}`
                   : ""}{" "}
-                ·{" "}
-                {formatBytes(selectedClip.sizeBytes)} ·{" "}
+                · {formatBytes(selectedClip.sizeBytes)} ·{" "}
                 {new Date(selectedClip.createdAt).toLocaleString()}
               </span>
             </div>
 
             <div className="theater-actions">
-              <button
-                type="button"
-                className="stl-btn btn-secondary"
-                aria-expanded={trimOpen}
-                aria-controls="trim-panel"
-                onClick={() => (trimOpen ? setTrimOpen(false) : openTrim(selectedClip))}
-              >
-                <span>Trim</span>
-              </button>
               <button
                 type="button"
                 className="stl-btn btn-secondary"
@@ -557,78 +882,6 @@ export function ClipLibraryView({
               </button>
             </div>
           </div>
-        )}
-
-        {selectedClip && trimOpen && (
-          <form
-            id="trim-panel"
-            className="trim-panel"
-            aria-label="Trim clip"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void submitTrim(selectedClip);
-            }}
-          >
-            <div className="trim-field">
-              <label htmlFor="trim-start" className="pref-label">
-                Start
-              </label>
-              <input
-                id="trim-start"
-                type="number"
-                min={0}
-                step={0.1}
-                className="studio-input mono trim-input"
-                value={trimStart}
-                onChange={(e) => setTrimStart(Math.max(0, Number(e.target.value) || 0))}
-              />
-              <button
-                type="button"
-                className="stl-btn btn-secondary"
-                onClick={() => setTrimStart(Math.round(playheadSecs() * 10) / 10)}
-              >
-                Set to playhead
-              </button>
-            </div>
-            <div className="trim-field">
-              <label htmlFor="trim-end" className="pref-label">
-                End
-              </label>
-              <input
-                id="trim-end"
-                type="number"
-                min={0}
-                step={0.1}
-                className="studio-input mono trim-input"
-                value={trimEnd}
-                onChange={(e) => setTrimEnd(Math.max(0, Number(e.target.value) || 0))}
-              />
-              <button
-                type="button"
-                className="stl-btn btn-secondary"
-                onClick={() => setTrimEnd(Math.round(playheadSecs() * 10) / 10)}
-              >
-                Set to playhead
-              </button>
-            </div>
-            <span className="pref-hint mono trim-hint" aria-live="polite">
-              {trimValid
-                ? `${formatTimecode(trimStart)} → ${formatTimecode(trimEnd)} · lossless copy, starts on the nearest keyframe`
-                : "End must be at least 0.5s after start"}
-            </span>
-            <div className="trim-actions">
-              <button
-                type="submit"
-                className="stl-btn btn-primary"
-                aria-disabled={!trimValid || trimBusy || undefined}
-              >
-                {trimBusy ? "Saving…" : "Save trimmed copy"}
-              </button>
-              <button type="button" className="stl-btn btn-secondary" onClick={() => setTrimOpen(false)}>
-                Cancel
-              </button>
-            </div>
-          </form>
         )}
       </section>
 
@@ -698,19 +951,28 @@ export function ClipLibraryView({
                       {clip.fileName.replace(/^Klopping_/, "")}
                     </span>
                     <div className="clip-row-tags">
-                      {clip.gameName && <span className="tag-chip">{clip.gameName}</span>}
+                      {clip.gameName && (
+                        <span className="tag-chip clip-game-chip" title={clip.gameName}>
+                          {clip.gameName}
+                        </span>
+                      )}
                       <span className="tag-chip">{clip.qualityLabel}</span>
                       <span className="tag-chip">{(clip.format || "MP4").toUpperCase()}</span>
-                      <span className="clip-row-date mono">{formatBytes(clip.sizeBytes)}</span>
                     </div>
-                    <span className="clip-row-date">
-                      {new Date(clip.createdAt).toLocaleTimeString([], {
-                        hour: "2-digit",
-                        minute: "2-digit",
-                      })}
-                      {" · "}
-                      {new Date(clip.createdAt).toLocaleDateString()}
-                    </span>
+                    <div className="clip-row-meta mono">
+                      <span className="clip-row-size">{formatBytes(clip.sizeBytes)}</span>
+                      <span className="clip-row-dot" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="clip-row-date">
+                        {new Date(clip.createdAt).toLocaleTimeString([], {
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })}
+                        {" · "}
+                        {new Date(clip.createdAt).toLocaleDateString()}
+                      </span>
+                    </div>
                   </div>
                 </button>
               );
@@ -756,7 +1018,7 @@ export function ClipLibraryView({
             onPointerMove={handleMenuItemPointerMove}
             onClick={(e) =>
               runMenuAction(e, (clip) => {
-                void selectClipForPlayback(clip).then(() => openTrim(clip));
+                void selectClipForPlayback(clip).then(() => setTrimOpen(true));
               })
             }
           >
@@ -785,6 +1047,51 @@ export function ClipLibraryView({
           </button>
         </div>
       </div>
+
+      {/* Confirmation <dialog> for Save Trimmed & Delete Original (Q5) */}
+      <dialog
+        ref={replaceDialogRef}
+        className="studio-dialog"
+        aria-labelledby="replace-dialog-title"
+        onClose={handleReplaceClose}
+        {...({ closedby: "any" } as Record<string, string>)}
+      >
+        <div className="dialog-inner">
+          <h2 id="replace-dialog-title" className="dialog-title">
+            Save trimmed clip &amp; delete original?
+          </h2>
+          <p className="dialog-body">
+            The trimmed range{" "}
+            <span className="mono">
+              {formatTimecode(trimStart)} → {formatTimecode(trimEnd)}
+            </span>{" "}
+            will be saved and verified first. After that, the original file will be permanently
+            deleted:
+          </p>
+          <p className="dialog-body dialog-body--compact mono" title={pendingReplace?.fileName}>
+            {pendingReplace?.fileName}
+          </p>
+          {audio.isMixModified && (
+            <label className="dialog-mix-option">
+              <input
+                type="checkbox"
+                checked={replaceIncludeMix}
+                onChange={(e) => setReplaceIncludeMix(e.target.checked)}
+              />
+              <span>Include edited audio mix (rebuild Master, keep separate tracks)</span>
+            </label>
+          )}
+          <form method="dialog" className="dialog-actions">
+            <button type="submit" value="confirm" className="stl-btn btn-destructive">
+              Save &amp; Delete Original
+            </button>
+            <span className="spacer" />
+            <button type="submit" value="cancel" className="stl-btn btn-primary" autoFocus>
+              Cancel
+            </button>
+          </form>
+        </div>
+      </dialog>
 
       {/* Compact lower destructive confirmation <dialog> — Fitts's Law spatial separation */}
       <dialog

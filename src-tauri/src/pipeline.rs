@@ -256,16 +256,21 @@ impl KloppingPipeline {
         )?;
 
         // Track 0 is always the mixed-down master so players that only play the first audio
-        // track (browsers, Discord, phones) hear every source. With 2+ sources, each source
-        // additionally gets its own track for editing software.
-        let enabled_sources: Vec<_> = config.audio_sources.iter().filter(|s| s.enabled).collect();
+        // track (browsers, Discord, phones) hear every source. With 2+ connected sources, each
+        // connected source additionally gets its own track for editing software; unplugged
+        // devices stay enabled in the mixer and register dynamically once reconnected.
+        let connected_enabled_sources: Vec<_> = config
+            .audio_sources
+            .iter()
+            .filter(|s| s.enabled && self.audio_mixer.is_channel_connected(&s.id))
+            .collect();
         let mut initial_audio_encoders: Vec<(String, usize, AacAudioEncoder)> = Vec::new();
         let mut initial_audio_tracks: Vec<AudioTrackInfo> = Vec::new();
         let (master_enc, master_info) = new_aac_track(MASTER_TRACK_ID, MASTER_TRACK_NAME)?;
         initial_audio_tracks.push(master_info);
         initial_audio_encoders.push((MASTER_TRACK_ID.to_string(), 0, master_enc));
-        if enabled_sources.len() > 1 {
-            for src in enabled_sources {
+        if connected_enabled_sources.len() > 1 {
+            for src in connected_enabled_sources {
                 let (enc, info) = new_aac_track(&src.id, &src.name)?;
                 let track_index = initial_audio_tracks.len();
                 initial_audio_tracks.push(info);
@@ -599,8 +604,17 @@ impl KloppingPipeline {
                         }
                         let pts_100ns = raw_pts - a_idle_offset.load(Ordering::Acquire);
 
-                        // Track 0 is the master mix; per-source tracks only with 2+ sources.
+                        // Track 0 is the master mix; per-source tracks only with 2+ connected sources.
                         let per_source = if pulled.tracks.len() > 1 { pulled.tracks.len() } else { 0 };
+                        // Drop per-source encoders for disconnected/disabled devices so they
+                        // consume zero encoder resources and start fresh if plugged back in.
+                        if encoders.len() > 1 {
+                            encoders.retain(|(eid, _, _)| {
+                                eid == MASTER_TRACK_ID
+                                    || (per_source > 0
+                                        && pulled.tracks.iter().any(|t| t.id == *eid))
+                            });
+                        }
                         for k in 0..=per_source {
                             let (id, name, pcm) = if k == 0 {
                                 (MASTER_TRACK_ID, MASTER_TRACK_NAME, pulled.master_i16.as_slice())

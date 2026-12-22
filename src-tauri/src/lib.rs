@@ -4,11 +4,15 @@ mod timer;
 mod updates;
 
 use klopping_audio::enumerator::{list_all_audio_sources, DiscoveredAudioSource};
+use klopping_audio::monitor::{AudioDeviceMonitor, AudioMonitorEvent, AutoEnableReason};
 use klopping_capture::enumerator::{list_monitors, list_windows, MonitorInfo, WindowInfo};
 use klopping_core::clip::{
     enforce_storage_limit, scan_clips, unique_clip_path, validate_clip_path, ClipMetadata,
 };
-use klopping_core::config::{AudioSourceConfig, KloppingConfig, VideoCodec, VideoContainer};
+use klopping_core::config::{
+    AudioSourceConfig, AudioSourceKind, KloppingConfig, VideoCodec, VideoContainer,
+};
+use klopping_encoder::clip_reader::{AudioTrackMixSpec, ClipAudioAnalysis};
 use parking_lot::{Mutex, RwLock};
 use pipeline::{KloppingPipeline, PipelineStatus};
 use serde::Serialize;
@@ -31,13 +35,24 @@ type DurationCache = HashMap<PathBuf, (u64, SystemTime, f64)>;
 pub struct AppState {
     config: RwLock<KloppingConfig>,
     pipeline: Arc<KloppingPipeline>,
+    audio_monitor: Mutex<Option<AudioDeviceMonitor>>,
     hotkey_paused: AtomicBool,
     startup_warning: Mutex<Option<String>>,
     duration_cache: Mutex<DurationCache>,
     /// Serializes thumbnail generation: one decode at a time, and never two writers for the
     /// same thumbnail file.
     thumbnail_lock: Mutex<()>,
+    /// Serializes audio track inspection/extraction so two calls never race on the same cache files.
+    audio_analysis_lock: Mutex<()>,
     updates: updates::UpdateState,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioAutoEnabledPayload {
+    pub source: AudioSourceConfig,
+    pub audio_sources: Vec<AudioSourceConfig>,
+    pub reason: AutoEnableReason,
 }
 
 /// Width of generated clip thumbnails.
@@ -76,9 +91,12 @@ fn thumbnail_dir(app: &AppHandle) -> Option<PathBuf> {
     app.path().app_cache_dir().ok().map(|d| d.join("thumbnails"))
 }
 
-/// Cache file for a clip's thumbnail. The name hashes the clip path, size and modification
-/// time, so a re-written or trimmed clip never shows a stale picture.
-fn thumbnail_path(app: &AppHandle, clip: &Path) -> Option<PathBuf> {
+fn audio_cache_dir(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_cache_dir().ok().map(|d| d.join("audio-tracks"))
+}
+
+/// Stable FNV-1a cache key from clip path, byte size, and modification time.
+fn clip_cache_key(clip: &Path) -> Option<String> {
     let meta = std::fs::metadata(clip).ok()?;
     let mtime = meta
         .modified()
@@ -86,14 +104,33 @@ fn thumbnail_path(app: &AppHandle, clip: &Path) -> Option<PathBuf> {
         .duration_since(SystemTime::UNIX_EPOCH)
         .ok()?
         .as_nanos();
-    // FNV-1a: stable across builds, unlike std's DefaultHasher.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let key = format!("{}|{}|{}", clip.to_string_lossy().to_lowercase(), meta.len(), mtime);
     for b in key.as_bytes() {
         hash ^= *b as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    Some(thumbnail_dir(app)?.join(format!("{hash:016x}.jpg")))
+    Some(format!("{hash:016x}"))
+}
+
+/// Cache file for a clip's thumbnail. The name hashes the clip path, size and modification
+/// time, so a re-written or trimmed clip never shows a stale picture.
+fn thumbnail_path(app: &AppHandle, clip: &Path) -> Option<PathBuf> {
+    let key = clip_cache_key(clip)?;
+    Some(thumbnail_dir(app)?.join(format!("{key}.jpg")))
+}
+
+fn cleanup_clip_audio_cache(app: &AppHandle, key: &str) {
+    let Some(dir) = audio_cache_dir(app) else {
+        return;
+    };
+    let _ = std::fs::remove_file(dir.join(format!("{key}.json")));
+    for i in 0..16 {
+        let p = dir.join(format!("{key}_t{i}.m4a"));
+        if p.exists() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 /// Return the clip's cached thumbnail, generating it first if needed (blocking).
@@ -164,6 +201,11 @@ async fn update_config(
         .pipeline
         .update_replay_duration(new_config.replay_duration_secs);
     state.pipeline.sync_audio_sources(&new_config);
+    if prev.auto_enable_audio_outputs != new_config.auto_enable_audio_outputs {
+        if let Some(monitor) = state.audio_monitor.lock().as_ref() {
+            monitor.set_auto_enable_outputs(new_config.auto_enable_audio_outputs);
+        }
+    }
 
     new_config.save().map_err(|e| e.to_string())?;
     *state.config.write() = new_config.clone();
@@ -224,7 +266,12 @@ fn list_capture_sources() -> Result<CaptureSourcesPayload, String> {
 }
 
 #[tauri::command]
-fn list_audio_sources() -> Result<Vec<DiscoveredAudioSource>, String> {
+fn list_audio_sources(state: State<'_, AppState>) -> Result<Vec<DiscoveredAudioSource>, String> {
+    // Manual Scan also wakes any offline/reconnecting capture workers immediately.
+    state.pipeline.audio_mixer().reconnect_offline_devices();
+    if let Some(monitor) = state.audio_monitor.lock().as_ref() {
+        monitor.trigger_rescan();
+    }
     list_all_audio_sources().map_err(|e| e.to_string())
 }
 
@@ -264,15 +311,23 @@ fn set_audio_source_enabled(
     state: State<'_, AppState>,
     source: AudioSourceConfig,
 ) -> Result<Vec<AudioSourceConfig>, String> {
+    let source_id = source.id.clone();
+    let enabled = source.enabled;
     let mut cfg = state.config.write();
     if let Some(existing) = cfg.audio_sources.iter_mut().find(|s| s.id == source.id) {
         existing.enabled = source.enabled;
         existing.volume = source.clamped_volume();
         existing.muted = source.muted;
+        existing.name = source.name;
     } else {
         cfg.audio_sources.push(source);
     }
     state.pipeline.sync_audio_sources(&cfg);
+    if !enabled {
+        if let Some(monitor) = state.audio_monitor.lock().as_ref() {
+            monitor.reset_activity_timer(&source_id);
+        }
+    }
     let _ = cfg.save();
     Ok(cfg.audio_sources.clone())
 }
@@ -438,14 +493,90 @@ async fn list_clips(app: AppHandle) -> Result<Vec<ClipMetadata>, String> {
 }
 
 #[tauri::command]
-fn delete_clip(app: AppHandle, state: State<'_, AppState>, file_path: String) -> Result<(), String> {
+async fn delete_clip(app: AppHandle, file_path: String) -> Result<(), String> {
+    let state = app.state::<AppState>();
     let path = checked_clip_path(&state, &file_path)?;
     let thumb = thumbnail_path(&app, &path);
-    std::fs::remove_file(&path).map_err(|e| format!("Failed deleting clip: {e}"))?;
-    if let Some(thumb) = thumb {
-        let _ = std::fs::remove_file(thumb);
-    }
-    Ok(())
+    let audio_key = clip_cache_key(&path);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        // WebView2 may release the <video>/<audio> file handle a few milliseconds after unmount.
+        let mut last_err = None;
+        for attempt in 0..8 {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) if e.raw_os_error() == Some(32) && attempt < 7 => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            return Err(format!("Failed deleting clip: {e}"));
+        }
+        if let Some(thumb) = thumb {
+            let _ = std::fs::remove_file(thumb);
+        }
+        if let Some(key) = audio_key {
+            cleanup_clip_audio_cache(&app, &key);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Delete clip task failed: {e}"))?
+}
+
+/// Inspect all audio tracks in a saved clip: extract waveform peaks and cached single-track
+/// `.m4a` preview streams so the UI can visualize and mix/solo/mute tracks in sync with video.
+#[tauri::command]
+async fn analyze_clip_audio(
+    app: AppHandle,
+    file_path: String,
+) -> Result<ClipAudioAnalysis, String> {
+    let state = app.state::<AppState>();
+    let clip = checked_clip_path(&state, &file_path)?;
+    let cache_dir = audio_cache_dir(&app)
+        .ok_or_else(|| "Could not resolve audio cache directory.".to_string())?;
+    let key = clip_cache_key(&clip)
+        .ok_or_else(|| "Could not read clip metadata for audio analysis.".to_string())?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _guard = state.audio_analysis_lock.lock();
+        let meta_path = cache_dir.join(format!("{key}.json"));
+        if let Ok(raw) = std::fs::read_to_string(&meta_path) {
+            if let Ok(cached) = serde_json::from_str::<ClipAudioAnalysis>(&raw) {
+                let all_present = cached.tracks.iter().all(|t| {
+                    t.preview_path
+                        .as_ref()
+                        .map(|p| Path::new(p).exists())
+                        .unwrap_or(true)
+                });
+                if all_present {
+                    return Ok(cached);
+                }
+            }
+        }
+        let analysis =
+            klopping_encoder::clip_reader::analyze_clip_audio(&clip, &cache_dir, &key, 280)
+                .map_err(|e| e.to_string())?;
+        if let Ok(json) = serde_json::to_string(&analysis) {
+            let tmp = cache_dir.join(format!("{key}.json.part"));
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &meta_path);
+            }
+        }
+        Ok(analysis)
+    })
+    .await
+    .map_err(|e| format!("Audio analysis task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -493,13 +624,16 @@ fn prepare_clip_for_playback(state: State<'_, AppState>, file_path: String) -> R
     klopping_encoder::mp4_writer::repair_mf_gap_if_needed(&path).map_err(|e| e.to_string())
 }
 
-/// Lossless keyframe-aligned trim of a saved clip into a new file next to it.
+/// Keyframe-aligned trim of a saved clip into a new file next to it.
+/// Video is always copied losslessly; when `audio_mix` is provided, Track 0 (`Master`) is
+/// rebuilt with the requested solo/mute/volume mix while Tracks 1..N stay intact.
 #[tauri::command]
 async fn trim_clip(
     app: AppHandle,
     file_path: String,
     start_secs: f64,
     end_secs: f64,
+    audio_mix: Option<Vec<AudioTrackMixSpec>>,
 ) -> Result<ClipMetadata, String> {
     let state = app.state::<AppState>();
     let input = checked_clip_path(&state, &file_path)?;
@@ -520,21 +654,30 @@ async fn trim_clip(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "Klopping_clip".into());
     let approx = (end_secs - start_secs).round().max(1.0) as u32;
-    let output = unique_clip_path(&dir, &format!("{stem}_trim_{approx}s.{ext}"));
+    let tag = if audio_mix.is_some() { "mix" } else { "trim" };
+    let output = unique_clip_path(&dir, &format!("{stem}_{tag}_{approx}s.{ext}"));
 
     let out_clone = output.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        klopping_encoder::clip_reader::trim_clip(&input, &out_clone, start_secs, end_secs, container)
+    let written_secs = tauri::async_runtime::spawn_blocking(move || {
+        klopping_encoder::clip_reader::trim_clip_with_mix(
+            &input,
+            &out_clone,
+            start_secs,
+            end_secs,
+            container,
+            audio_mix.as_deref(),
+        )
     })
     .await
     .map_err(|e| format!("Trim task failed: {e}"))?
     .map_err(|e| e.to_string())?;
 
-    let clip = scan_clips(&dir)
+    let mut clip = scan_clips(&dir)
         .map_err(|e| e.to_string())?
         .into_iter()
         .find(|c| Path::new(&c.file_path) == output)
         .ok_or_else(|| "Trimmed clip was written but could not be found.".to_string())?;
+    clip.duration_hint_secs = Some(written_secs.round().max(1.0) as u32);
     let cfg = state.config.read().clone();
     run_storage_cleanup(&app, &cfg, Some(&output));
     Ok(clip)
@@ -636,10 +779,12 @@ pub fn run() {
     let state = AppState {
         config: RwLock::new(initial_config.clone()),
         pipeline: pipeline.clone(),
+        audio_monitor: Mutex::new(None),
         hotkey_paused: AtomicBool::new(false),
         startup_warning: Mutex::new(startup_warning),
         duration_cache: Mutex::new(HashMap::new()),
         thumbnail_lock: Mutex::new(()),
+        audio_analysis_lock: Mutex::new(()),
         updates: updates::UpdateState::default(),
     };
 
@@ -671,6 +816,10 @@ pub fn run() {
         .setup(move |app| {
             allow_clip_folder_in_asset_scope(app.handle(), &initial_config.output_dir);
             if let Some(dir) = thumbnail_dir(app.handle()) {
+                let _ = std::fs::create_dir_all(&dir);
+                allow_clip_folder_in_asset_scope(app.handle(), &dir);
+            }
+            if let Some(dir) = audio_cache_dir(app.handle()) {
                 let _ = std::fs::create_dir_all(&dir);
                 allow_clip_folder_in_asset_scope(app.handle(), &dir);
             }
@@ -744,6 +893,7 @@ pub fn run() {
                             });
                         }
                         "quit" => {
+                            app.state::<AppState>().audio_monitor.lock().take();
                             app.state::<AppState>().pipeline.stop();
                             app.exit(0);
                         }
@@ -760,6 +910,89 @@ pub fn run() {
                         }
                     })
                     .build(app);
+            }
+
+            // Watch Windows audio endpoints for hot-plug, format changes, default switches, and
+            // sustained output audio so capture workers stay healthy and active outputs auto-enable.
+            {
+                let mon_handle = app.handle().clone();
+                let mon_pipeline = pipeline.clone();
+                let monitor = AudioDeviceMonitor::start(
+                    initial_config.auto_enable_audio_outputs,
+                    move |event| match event {
+                        AudioMonitorEvent::DeviceReconnect {
+                            raw_device_id,
+                            force,
+                        } => {
+                            mon_pipeline
+                                .audio_mixer()
+                                .notify_device_changed(&raw_device_id, force);
+                        }
+                        AudioMonitorEvent::DevicesChanged => {
+                            mon_pipeline.audio_mixer().reconnect_offline_devices();
+                            let h = mon_handle.clone();
+                            tauri::async_runtime::spawn_blocking(move || {
+                                if let Ok(sources) = list_all_audio_sources() {
+                                    let _ = h.emit("klopping://audio-sources-changed", sources);
+                                }
+                            });
+                        }
+                        AudioMonitorEvent::AutoEnableOutput { id, name, reason } => {
+                            let state = mon_handle.state::<AppState>();
+                            let emitted = {
+                                let mut cfg = state.config.write();
+                                if !cfg.auto_enable_audio_outputs {
+                                    None
+                                } else if let Some(existing) =
+                                    cfg.audio_sources.iter_mut().find(|s| s.id == id)
+                                {
+                                    existing.name = name.clone();
+                                    if existing.enabled {
+                                        mon_pipeline.audio_mixer().reconnect_offline_devices();
+                                        None
+                                    } else {
+                                        existing.enabled = true;
+                                        let src = existing.clone();
+                                        mon_pipeline.sync_audio_sources(&cfg);
+                                        let _ = cfg.save();
+                                        Some(AudioAutoEnabledPayload {
+                                            source: src,
+                                            audio_sources: cfg.audio_sources.clone(),
+                                            reason,
+                                        })
+                                    }
+                                } else {
+                                    let src = AudioSourceConfig {
+                                        id: id.clone(),
+                                        kind: AudioSourceKind::DeviceRender,
+                                        name: name.clone(),
+                                        process_id: None,
+                                        enabled: true,
+                                        volume: 1.0,
+                                        muted: false,
+                                    };
+                                    cfg.audio_sources.push(src.clone());
+                                    mon_pipeline.sync_audio_sources(&cfg);
+                                    let _ = cfg.save();
+                                    Some(AudioAutoEnabledPayload {
+                                        source: src,
+                                        audio_sources: cfg.audio_sources.clone(),
+                                        reason,
+                                    })
+                                }
+                            };
+                            if let Some(payload) = emitted {
+                                tracing::info!(
+                                    "Auto-enabled audio output '{}' ({:?})",
+                                    payload.source.name,
+                                    payload.reason
+                                );
+                                let _ = mon_handle.emit("klopping://audio-auto-enabled", payload);
+                            }
+                        }
+                    },
+                );
+                *app.state::<AppState>().audio_monitor.lock() = Some(monitor);
             }
 
             // Telemetry & 25Hz live audio VU meter broadcaster (paused while hidden in tray)
@@ -781,10 +1014,11 @@ pub fn run() {
                     if !window_visible {
                         continue;
                     }
-                    let meters = pl.meter_snapshot();
-                    if !meters.is_empty() {
-                        let _ = handle.emit("klopping://audio-meters", meters);
+                    if !pl.is_running() {
+                        pl.audio_mixer().poll_meters_when_idle();
                     }
+                    let meters = pl.meter_snapshot();
+                    let _ = handle.emit("klopping://audio-meters", meters);
                     if tick % 12 == 0 {
                         let status = pl.status();
                         let _ = handle.emit("klopping://pipeline-status", status);
@@ -816,6 +1050,7 @@ pub fn run() {
             reveal_clip_in_explorer,
             open_clip_external,
             prepare_clip_for_playback,
+            analyze_clip_audio,
             trim_clip,
             get_encoder_support,
             get_clip_thumbnail,

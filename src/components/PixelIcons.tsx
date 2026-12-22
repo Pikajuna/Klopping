@@ -378,3 +378,70 @@ export function PixelReset(props: PixelIconProps) {
     </PixelSvg>
   );
 }
+
+export function PixelPause(props: PixelIconProps) {
+  return (
+    <PixelSvg {...props}>
+      <rect x="3" y="2" width="4" height="12" />
+      <rect x="9" y="2" width="4" height="12" />
+    </PixelSvg>
+  );
+}
+
+export function PixelLoop(props: PixelIconProps) {
+  return (
+    <PixelSvg {...props}>
+      <rect x="3" y="3" width="9" height="2" />
+      <rect x="10" y="1" width="2" height="2" />
+      <rect x="12" y="3" width="2" height="2" />
+      <rect x="10" y="5" width="2" height="2" />
+      <rect x="2" y="5" width="2" height="4" />
+      <rect x="4" y="11" width="9" height="2" />
+      <rect x="4" y="9" width="2" height="2" />
+      <rect x="2" y="11" width="2" height="2" />
+      <rect x="4" y="13" width="2" height="2" />
+      <rect x="12" y="7" width="2" height="4" />
+    </PixelSvg>
+  );
+}
+
+export function PixelTracks(props: PixelIconProps) {
+  return (
+    <PixelSvg {...props}>
+      <rect x="2" y="3" width="2" height="2" />
+      <rect x="5" y="2" width="2" height="4" />
+      <rect x="8" y="3" width="2" height="2" />
+      <rect x="11" y="2" width="3" height="4" />
+      <rect x="2" y="9" width="3" height="4" />
+      <rect x="6" y="10" width="2" height="2" />
+      <rect x="9" y="8" width="2" height="6" />
+      <rect x="12" y="10" width="2" height="2" />
+    </PixelSvg>
+  );
+}
+
+export function PixelTrim(props: PixelIconProps) {
+  return (
+    <PixelSvg {...props}>
+      <rect x="2" y="2" width="4" height="2" />
+      <rect x="2" y="4" width="2" height="8" />
+      <rect x="2" y="12" width="4" height="2" />
+      <rect x="10" y="2" width="4" height="2" />
+      <rect x="12" y="4" width="2" height="8" />
+      <rect x="10" y="12" width="4" height="2" />
+      <rect x="7" y="4" width="2" height="8" />
+    </PixelSvg>
+  );
+}
+
+export function PixelChevronDown(props: PixelIconProps) {
+  return (
+    <PixelSvg {...props}>
+      <rect x="2" y="5" width="2" height="2" />
+      <rect x="4" y="7" width="2" height="2" />
+      <rect x="6" y="9" width="4" height="2" />
+      <rect x="10" y="7" width="2" height="2" />
+      <rect x="12" y="5" width="2" height="2" />
+    </PixelSvg>
+  );
+}

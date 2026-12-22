@@ -2,7 +2,9 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import type {
   AudioSourceConfig,
+  AudioTrackMixSpec,
   CaptureSourcesPayload,
+  ClipAudioAnalysis,
   ClipMetadata,
   DiscoveredAudioSource,
   EncoderSupport,
@@ -40,8 +42,20 @@ export const api = {
   openClipExternal: (filePath: string) => invoke<void>("open_clip_external", { filePath }),
   prepareClipForPlayback: (filePath: string) =>
     invoke<boolean>("prepare_clip_for_playback", { filePath }),
-  trimClip: (filePath: string, startSecs: number, endSecs: number) =>
-    invoke<ClipMetadata>("trim_clip", { filePath, startSecs, endSecs }),
+  analyzeClipAudio: (filePath: string) =>
+    invoke<ClipAudioAnalysis>("analyze_clip_audio", { filePath }),
+  trimClip: (
+    filePath: string,
+    startSecs: number,
+    endSecs: number,
+    audioMix?: AudioTrackMixSpec[],
+  ) =>
+    invoke<ClipMetadata>("trim_clip", {
+      filePath,
+      startSecs,
+      endSecs,
+      audioMix: audioMix ?? null,
+    }),
   getEncoderSupport: () => invoke<EncoderSupport>("get_encoder_support"),
   /** Cached JPEG thumbnail path, or null when the clip cannot be decoded on this PC. */
   getClipThumbnail: (filePath: string) =>

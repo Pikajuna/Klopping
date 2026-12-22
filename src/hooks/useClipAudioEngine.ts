@@ -1,0 +1,393 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { RefObject } from "react";
+import { api } from "../lib/tauri";
+import type { AudioTrackMixSpec, ClipAudioAnalysis, ClipAudioTrackAnalysis } from "../types/klopping";
+
+export interface TrackMixState {
+  trackIndex: number;
+  volume: number; // 0.0..=2.0
+  muted: boolean;
+  solo: boolean;
+}
+
+interface AudioTrackNode {
+  trackIndex: number;
+  el: HTMLAudioElement;
+  gainNode: GainNode | null;
+}
+
+function defaultMutedForTrack(track: ClipAudioTrackAnalysis, totalTracks: number): boolean {
+  // When a clip has both Track 0 (Master) and separate source tracks, mute Master by default
+  // so playback does not double audio; the user can unmute or solo Master to compare.
+  return totalTracks > 1 && track.isMaster;
+}
+
+export interface ClipAudioEngine {
+  analysis: ClipAudioAnalysis | null;
+  loading: boolean;
+  error: string | null;
+  mixStates: TrackMixState[];
+  anySolo: boolean;
+  isMixModified: boolean;
+  usingMultiTrackAudio: boolean;
+  previewMuted: boolean;
+  setPreviewMuted: (muted: boolean) => void;
+  setTrackVolume: (trackIndex: number, volume: number) => void;
+  toggleTrackMute: (trackIndex: number) => void;
+  toggleTrackSolo: (trackIndex: number) => void;
+  resetMix: () => void;
+  isTrackAudible: (trackIndex: number) => boolean;
+  mixSpecs: AudioTrackMixSpec[];
+  releaseAudio: () => void;
+}
+
+export function useClipAudioEngine(
+  clipPath: string | null,
+  videoRef: RefObject<HTMLVideoElement | null>,
+  playbackVersion: number,
+): ClipAudioEngine {
+  const [analysis, setAnalysis] = useState<ClipAudioAnalysis | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [mixStates, setMixStates] = useState<TrackMixState[]>([]);
+  const [previewMuted, setPreviewMuted] = useState(false);
+  const [usingMultiTrackAudio, setUsingMultiTrackAudio] = useState(false);
+
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const nodesRef = useRef<AudioTrackNode[]>([]);
+
+  const teardownNodes = useCallback(() => {
+    for (const node of nodesRef.current) {
+      try {
+        node.el.pause();
+        node.el.removeAttribute("src");
+        node.el.load();
+      } catch {
+        // Ignore cleanup errors
+      }
+      try {
+        node.gainNode?.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+    }
+    nodesRef.current = [];
+    setUsingMultiTrackAudio(false);
+  }, []);
+
+  // Load clip audio track metadata, waveforms, and cached .m4a previews whenever the selected clip changes.
+  useEffect(() => {
+    teardownNodes();
+    setAnalysis(null);
+    setMixStates([]);
+    setError(null);
+
+    if (!clipPath) {
+      setLoading(false);
+      return;
+    }
+
+    let live = true;
+    setLoading(true);
+    api
+      .analyzeClipAudio(clipPath)
+      .then((res) => {
+        if (!live) return;
+        setAnalysis(res);
+        setMixStates(
+          res.tracks.map((t) => ({
+            trackIndex: t.index,
+            volume: 1.0,
+            muted: defaultMutedForTrack(t, res.tracks.length),
+            solo: false,
+          })),
+        );
+        setLoading(false);
+      })
+      .catch((err) => {
+        if (!live) return;
+        setError(String(err));
+        setLoading(false);
+      });
+
+    return () => {
+      live = false;
+    };
+  }, [clipPath, playbackVersion, teardownNodes]);
+
+  // Build synchronized <audio> + Web Audio GainNode graph once analysis provides preview paths.
+  useEffect(() => {
+    teardownNodes();
+    if (!analysis || analysis.tracks.length === 0) return;
+
+    const tracksWithPreview = analysis.tracks.filter((t) => Boolean(t.previewPath));
+    if (tracksWithPreview.length === 0) return;
+
+    let ctx = audioCtxRef.current;
+    if (!ctx) {
+      try {
+        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          ctx = new AudioCtx();
+          audioCtxRef.current = ctx;
+        }
+      } catch {
+        ctx = null;
+      }
+    }
+
+    const built: AudioTrackNode[] = [];
+    for (const track of tracksWithPreview) {
+      const el = document.createElement("audio");
+      el.crossOrigin = "anonymous";
+      el.preload = "auto";
+      el.src = api.clipMediaUrl(track.previewPath!);
+
+      let gainNode: GainNode | null = null;
+      if (ctx) {
+        try {
+          const source = ctx.createMediaElementSource(el);
+          gainNode = ctx.createGain();
+          source.connect(gainNode);
+          gainNode.connect(ctx.destination);
+        } catch {
+          gainNode = null;
+        }
+      }
+
+      built.push({ trackIndex: track.index, el, gainNode });
+    }
+
+    nodesRef.current = built;
+    setUsingMultiTrackAudio(built.length > 0);
+
+    // If the video is already playing when audio tracks finish loading, hand off smoothly.
+    const video = videoRef.current;
+    if (video && built.length > 0) {
+      video.muted = true;
+      if (!video.paused) {
+        void ctx?.resume();
+        const t = video.currentTime;
+        for (const n of built) {
+          try {
+            n.el.currentTime = t;
+            void n.el.play().catch(() => {});
+          } catch {
+            // Ignore initial seek race
+          }
+        }
+      }
+    }
+
+    return () => {
+      teardownNodes();
+    };
+  }, [analysis, teardownNodes, videoRef]);
+
+  // Close AudioContext only on unmount.
+  useEffect(() => {
+    return () => {
+      teardownNodes();
+      if (audioCtxRef.current) {
+        void audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
+    };
+  }, [teardownNodes]);
+
+  const anySolo = useMemo(() => mixStates.some((s) => s.solo), [mixStates]);
+
+  const isTrackAudible = useCallback(
+    (trackIndex: number) => {
+      if (previewMuted) return false;
+      const st = mixStates.find((s) => s.trackIndex === trackIndex);
+      if (!st) return false;
+      return anySolo ? st.solo : !st.muted;
+    },
+    [anySolo, mixStates, previewMuted],
+  );
+
+  // Apply live gain/mute/solo changes immediately (< 10ms) to GainNodes (or native audio fallback).
+  useEffect(() => {
+    const video = videoRef.current;
+    if (video) {
+      video.muted = usingMultiTrackAudio ? true : previewMuted;
+    }
+
+    const ctx = audioCtxRef.current;
+    for (const node of nodesRef.current) {
+      const st = mixStates.find((s) => s.trackIndex === node.trackIndex);
+      const active = !previewMuted && (st ? (anySolo ? st.solo : !st.muted) : false);
+      const targetGain = active && st ? Math.max(0, Math.min(2, st.volume)) : 0;
+
+      if (node.gainNode && ctx) {
+        node.el.muted = false;
+        node.el.volume = 1;
+        node.gainNode.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.008);
+      } else {
+        node.el.muted = targetGain <= 0.0001;
+        node.el.volume = Math.min(1, targetGain);
+      }
+    }
+  }, [anySolo, mixStates, previewMuted, usingMultiTrackAudio, videoRef]);
+
+  // Keep <audio> track elements tightly locked to the <video> clock.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !usingMultiTrackAudio) return;
+
+    let rafId = 0;
+
+    const syncTimes = (force = false) => {
+      const t = video.currentTime;
+      for (const node of nodesRef.current) {
+        const dur = node.el.duration;
+        const clamped = Number.isFinite(dur) ? Math.min(t, Math.max(0, dur - 0.02)) : t;
+        if (force || Math.abs(node.el.currentTime - clamped) > 0.08) {
+          try {
+            node.el.currentTime = clamped;
+          } catch {
+            // Ignore seek before metadata loaded
+          }
+        }
+      }
+    };
+
+    const onPlay = () => {
+      if (audioCtxRef.current?.state === "suspended") {
+        void audioCtxRef.current.resume();
+      }
+      syncTimes(true);
+      for (const node of nodesRef.current) {
+        node.el.playbackRate = video.playbackRate;
+        void node.el.play().catch(() => {});
+      }
+    };
+
+    const onPauseOrEnded = () => {
+      for (const node of nodesRef.current) {
+        node.el.pause();
+      }
+    };
+
+    const onSeek = () => {
+      syncTimes(true);
+    };
+
+    const onRateChange = () => {
+      for (const node of nodesRef.current) {
+        node.el.playbackRate = video.playbackRate;
+      }
+    };
+
+    const tick = () => {
+      if (!video.paused && !video.ended) {
+        syncTimes(false);
+        for (const node of nodesRef.current) {
+          if (node.el.paused && node.el.readyState >= 2) {
+            void node.el.play().catch(() => {});
+          }
+        }
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    video.addEventListener("play", onPlay);
+    video.addEventListener("pause", onPauseOrEnded);
+    video.addEventListener("ended", onPauseOrEnded);
+    video.addEventListener("seeking", onSeek);
+    video.addEventListener("seeked", onSeek);
+    video.addEventListener("ratechange", onRateChange);
+    rafId = window.requestAnimationFrame(tick);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      video.removeEventListener("play", onPlay);
+      video.removeEventListener("pause", onPauseOrEnded);
+      video.removeEventListener("ended", onPauseOrEnded);
+      video.removeEventListener("seeking", onSeek);
+      video.removeEventListener("seeked", onSeek);
+      video.removeEventListener("ratechange", onRateChange);
+    };
+  }, [usingMultiTrackAudio, videoRef, clipPath, playbackVersion]);
+
+  const setTrackVolume = useCallback((trackIndex: number, volume: number) => {
+    const clamped = Math.max(0, Math.min(2, volume));
+    setMixStates((prev) =>
+      prev.map((s) => (s.trackIndex === trackIndex ? { ...s, volume: clamped } : s)),
+    );
+  }, []);
+
+  const toggleTrackMute = useCallback((trackIndex: number) => {
+    setMixStates((prev) =>
+      prev.map((s) => {
+        if (s.trackIndex !== trackIndex) return s;
+        const nextMuted = !s.muted;
+        return {
+          ...s,
+          muted: nextMuted,
+          // Muting a soloed track clears its solo so it silences immediately.
+          solo: nextMuted ? false : s.solo,
+        };
+      }),
+    );
+  }, []);
+
+  const toggleTrackSolo = useCallback((trackIndex: number) => {
+    setMixStates((prev) =>
+      prev.map((s) => (s.trackIndex === trackIndex ? { ...s, solo: !s.solo } : s)),
+    );
+  }, []);
+
+  const resetMix = useCallback(() => {
+    if (!analysis) return;
+    setMixStates(
+      analysis.tracks.map((t) => ({
+        trackIndex: t.index,
+        volume: 1.0,
+        muted: defaultMutedForTrack(t, analysis.tracks.length),
+        solo: false,
+      })),
+    );
+  }, [analysis]);
+
+  const isMixModified = useMemo(() => {
+    if (!analysis || mixStates.length === 0) return false;
+    return analysis.tracks.some((t) => {
+      const st = mixStates.find((s) => s.trackIndex === t.index);
+      if (!st) return false;
+      const defMuted = defaultMutedForTrack(t, analysis.tracks.length);
+      return Math.abs(st.volume - 1.0) > 0.005 || st.solo || st.muted !== defMuted;
+    });
+  }, [analysis, mixStates]);
+
+  const mixSpecs = useMemo<AudioTrackMixSpec[]>(
+    () =>
+      mixStates.map((s) => ({
+        trackIndex: s.trackIndex,
+        volume: s.volume,
+        muted: s.muted,
+        solo: s.solo,
+      })),
+    [mixStates],
+  );
+
+  return {
+    analysis,
+    loading,
+    error,
+    mixStates,
+    anySolo,
+    isMixModified,
+    usingMultiTrackAudio,
+    previewMuted,
+    setPreviewMuted,
+    setTrackVolume,
+    toggleTrackMute,
+    toggleTrackSolo,
+    resetMix,
+    isTrackAudible,
+    mixSpecs,
+    releaseAudio: teardownNodes,
+  };
+}

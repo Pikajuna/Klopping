@@ -428,6 +428,166 @@ fn ebml_bin(dst: &mut Vec<u8>, id: u32, data: &[u8]) {
     dst.extend_from_slice(data);
 }
 
+/// Extract audio track names in track order from a Matroska (`.mkv`) file's `Tracks` element.
+pub fn read_mkv_audio_track_names(path: &Path) -> Vec<String> {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    // Tracks header lives near the front of Matroska files (and always at the front of Klopping MKVs).
+    let mut buf = vec![0u8; 256 * 1024];
+    let Ok(n) = file.read(&mut buf) else {
+        return Vec::new();
+    };
+    buf.truncate(n);
+
+    // Walk top-level EBML elements until Segment (0x18538067), then find Tracks (0x1654AE6B).
+    let mut pos = 0usize;
+    let mut tracks_slice: Option<&[u8]> = None;
+    while pos < buf.len() {
+        let Some((id, id_len)) = read_ebml_id(&buf[pos..]) else {
+            break;
+        };
+        let Some((size, sz_len, unknown)) = read_ebml_vint_size(&buf[pos + id_len..]) else {
+            break;
+        };
+        let body_start = pos + id_len + sz_len;
+        if id == 0x18538067 {
+            // Segment: descend into its children
+            let seg_end = if unknown {
+                buf.len()
+            } else {
+                body_start.saturating_add(size as usize).min(buf.len())
+            };
+            let mut cpos = body_start;
+            while cpos < seg_end {
+                let Some((cid, cid_len)) = read_ebml_id(&buf[cpos..seg_end]) else {
+                    break;
+                };
+                let Some((csize, csz_len, cunk)) = read_ebml_vint_size(&buf[cpos + cid_len..seg_end]) else {
+                    break;
+                };
+                let cbody = cpos + cid_len + csz_len;
+                let cend = if cunk {
+                    seg_end
+                } else {
+                    cbody.saturating_add(csize as usize).min(seg_end)
+                };
+                if cid == 0x1654AE6B {
+                    tracks_slice = Some(&buf[cbody..cend]);
+                    break;
+                }
+                if cid == 0x1F43B675 {
+                    // Reached first Cluster without finding Tracks
+                    break;
+                }
+                if cend <= cpos {
+                    break;
+                }
+                cpos = cend;
+            }
+            break;
+        }
+        let next = if unknown {
+            buf.len()
+        } else {
+            body_start.saturating_add(size as usize)
+        };
+        if next <= pos {
+            break;
+        }
+        pos = next;
+    }
+
+    let Some(tracks_data) = tracks_slice else {
+        return Vec::new();
+    };
+
+    let mut names = Vec::new();
+    let mut tpos = 0usize;
+    while tpos < tracks_data.len() {
+        let Some((tid, tid_len)) = read_ebml_id(&tracks_data[tpos..]) else {
+            break;
+        };
+        let Some((tsize, tsz_len, _)) = read_ebml_vint_size(&tracks_data[tpos + tid_len..]) else {
+            break;
+        };
+        let tbody = tpos + tid_len + tsz_len;
+        let tend = tbody.saturating_add(tsize as usize).min(tracks_data.len());
+        if tid == 0xAE {
+            let entry = &tracks_data[tbody..tend];
+            let mut track_type: Option<u64> = None;
+            let mut name = String::new();
+            let mut epos = 0usize;
+            while epos < entry.len() {
+                let Some((eid, eid_len)) = read_ebml_id(&entry[epos..]) else {
+                    break;
+                };
+                let Some((esize, esz_len, _)) = read_ebml_vint_size(&entry[epos + eid_len..]) else {
+                    break;
+                };
+                let ebody = epos + eid_len + esz_len;
+                let eend = ebody.saturating_add(esize as usize).min(entry.len());
+                if eid == 0x83 {
+                    let mut v = 0u64;
+                    for &b in &entry[ebody..eend] {
+                        v = (v << 8) | b as u64;
+                    }
+                    track_type = Some(v);
+                } else if eid == 0x536E {
+                    name = String::from_utf8_lossy(&entry[ebody..eend]).trim().to_string();
+                }
+                if eend <= epos {
+                    break;
+                }
+                epos = eend;
+            }
+            if track_type == Some(2) {
+                names.push(name);
+            }
+        }
+        if tend <= tpos {
+            break;
+        }
+        tpos = tend;
+    }
+    names
+}
+
+fn read_ebml_id(data: &[u8]) -> Option<(u32, usize)> {
+    let first = *data.first()?;
+    if first == 0 {
+        return None;
+    }
+    let width = (first.leading_zeros() as usize) + 1;
+    if width > 4 || width > data.len() {
+        return None;
+    }
+    let mut id = 0u32;
+    for &b in &data[..width] {
+        id = (id << 8) | b as u32;
+    }
+    Some((id, width))
+}
+
+fn read_ebml_vint_size(data: &[u8]) -> Option<(u64, usize, bool)> {
+    let first = *data.first()?;
+    if first == 0 {
+        return None;
+    }
+    let width = (first.leading_zeros() as usize) + 1;
+    if width > 8 || width > data.len() {
+        return None;
+    }
+    let mask = if width == 8 { 0u8 } else { (1u8 << (8 - width)) - 1 };
+    let mut val = (first & mask) as u64;
+    for &b in &data[1..width] {
+        val = (val << 8) | b as u64;
+    }
+    let all_ones = (1u64 << (7 * width)) - 1;
+    Some((val, width, val == all_ones))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -9,6 +9,7 @@ import { QualityPresetPanel } from "./components/QualityPresetPanel";
 import { ClipLibraryView } from "./components/ClipLibraryView";
 import { ToastOverlay } from "./components/ToastOverlay";
 import type {
+  AudioAutoEnabledPayload,
   AudioMeterLevel,
   AudioSourceConfig,
   CaptureSourcesPayload,
@@ -18,6 +19,7 @@ import type {
   KloppingConfig,
   PipelineStatus,
   ToastMessage,
+  TrimClipOptions,
   UpdateInfo,
 } from "./types/klopping";
 
@@ -182,7 +184,18 @@ export default function App() {
         if (!active) return;
         pushToast("info", `Klopping ${ev.payload.version} is available. Install it from Settings › Updates.`);
       });
-      unlisteners.push(u1, u2, u3, u4, u5, u6);
+      const u7 = await listen<DiscoveredAudioSource[]>("klopping://audio-sources-changed", (ev) => {
+        if (!active) return;
+        setAudioDiscovered(ev.payload);
+      });
+      const u8 = await listen<AudioAutoEnabledPayload>("klopping://audio-auto-enabled", (ev) => {
+        if (!active) return;
+        setConfig((prev) => (prev ? { ...prev, audioSources: ev.payload.audioSources } : prev));
+        const why =
+          ev.payload.reason === "windowsDefault" ? "Windows default" : "active audio";
+        pushToast("info", `Auto-enabled ${ev.payload.source.name} (${why})`);
+      });
+      unlisteners.push(u1, u2, u3, u4, u5, u6, u7, u8);
     })();
 
     return () => {
@@ -258,15 +271,44 @@ export default function App() {
     clip: ClipMetadata,
     startSecs: number,
     endSecs: number,
-  ): Promise<boolean> => {
+    options?: TrimClipOptions,
+  ): Promise<ClipMetadata | null> => {
     try {
-      const trimmed = await api.trimClip(clip.filePath, startSecs, endSecs);
+      const trimmed = await api.trimClip(
+        clip.filePath,
+        startSecs,
+        endSecs,
+        options?.audioMix,
+      );
       setClips((prev) => [trimmed, ...prev.filter((c) => c.id !== trimmed.id)]);
-      pushToast("success", `Saved ${trimmed.fileName}`);
-      return true;
+      if (!options?.deleteOriginal) {
+        pushToast(
+          "success",
+          options?.audioMix
+            ? `Exported mix ${trimmed.fileName}`
+            : `Saved ${trimmed.fileName}`,
+        );
+      }
+      return trimmed;
     } catch (err) {
       pushToast("error", String(err));
-      return false;
+      return null;
+    }
+  };
+
+  const handleDeleteClipAfterTrim = async (
+    original: ClipMetadata,
+    trimmed: ClipMetadata,
+  ): Promise<void> => {
+    try {
+      await api.deleteClip(original.filePath);
+      setClips((prev) => prev.filter((c) => c.id !== original.id));
+      pushToast("success", `Saved ${trimmed.fileName} & deleted original`);
+    } catch (err) {
+      pushToast(
+        "error",
+        `Saved ${trimmed.fileName}, but could not delete original: ${String(err)}`,
+      );
     }
   };
 
@@ -334,6 +376,8 @@ export default function App() {
           setView(next);
           if (next === "clips") {
             void api.listClips().then(setClips);
+          } else if (next === "audio") {
+            void api.listAudioSources().then(setAudioDiscovered);
           }
         }}
         onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
@@ -350,6 +394,7 @@ export default function App() {
             onDelete={(c) => void handleDeleteClip(c)}
             onOpenFolder={() => void api.openOutputFolder()}
             onTrim={handleTrimClip}
+            onDeleteAfterTrim={handleDeleteClipAfterTrim}
           />
         )}
 
@@ -371,6 +416,10 @@ export default function App() {
             configured={config.audioSources}
             discovered={audioDiscovered}
             meters={meters}
+            autoEnableOutputs={config.autoEnableAudioOutputs}
+            onToggleAutoEnableOutputs={(enabled) =>
+              void handleUpdateConfig({ ...config, autoEnableAudioOutputs: enabled })
+            }
             onRefresh={() => void api.listAudioSources().then(setAudioDiscovered)}
             onGainChange={handleGainChange}
             onMuteToggle={handleMuteToggle}

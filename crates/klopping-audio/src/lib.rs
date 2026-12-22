@@ -1,6 +1,7 @@
 pub mod device_capture;
 pub mod enumerator;
 pub mod mixer;
+pub mod monitor;
 pub mod process_loopback;
 pub mod resampler;
 

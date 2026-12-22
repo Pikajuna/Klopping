@@ -137,14 +137,14 @@ fn list_all_audio_sources_inner() -> Result<Vec<DiscoveredAudioSource>> {
     Ok(out)
 }
 
-unsafe fn device_id(dev: &IMMDevice) -> Option<String> {
+pub(crate) unsafe fn device_id(dev: &IMMDevice) -> Option<String> {
     let pwstr = dev.GetId().ok()?;
     let s = pwstr.to_string().ok();
     CoTaskMemFree(Some(pwstr.0 as *const core::ffi::c_void));
     s
 }
 
-unsafe fn device_friendly_name(dev: &IMMDevice) -> Option<String> {
+pub(crate) unsafe fn device_friendly_name(dev: &IMMDevice) -> Option<String> {
     let store = dev.OpenPropertyStore(STGM_READ).ok()?;
     let prop = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
     let pwstr = PropVariantToStringAlloc(&prop).ok()?;
