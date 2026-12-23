@@ -35,7 +35,17 @@ export const api = {
   getPipelineStatus: () => invoke<PipelineStatus>("get_pipeline_status"),
   saveClip: () => invoke<ClipMetadata>("save_clip"),
   listClips: () => invoke<ClipMetadata[]>("list_clips"),
+  /** Real clip lengths by clip id; slower than `listClips`, so it runs after it. */
+  probeClipDurations: () => invoke<Record<string, number>>("probe_clip_durations"),
+  /** Moves the file to the Recycle Bin. */
   deleteClip: (filePath: string) => invoke<void>("delete_clip", { filePath }),
+  setClipFavorite: (filePath: string, favorite: boolean) =>
+    invoke<void>("set_clip_favorite", { filePath, favorite }),
+  setClipTitle: (filePath: string, title: string) =>
+    invoke<string | null>("set_clip_title", { filePath, title }),
+  setMetersActive: (active: boolean) => invoke<void>("set_meters_active", { active }),
+  exportClipForSharing: (filePath: string, startSecs: number, endSecs: number, maxMb: number) =>
+    invoke<ClipMetadata>("export_clip_for_sharing", { filePath, startSecs, endSecs, maxMb }),
   openOutputFolder: () => invoke<void>("open_output_folder"),
   revealClipInExplorer: (filePath: string) =>
     invoke<void>("reveal_clip_in_explorer", { filePath }),

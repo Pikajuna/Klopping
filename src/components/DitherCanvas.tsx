@@ -258,20 +258,3 @@ export function DitherCanvas({
     />
   );
 }
-
-/**
- * Generates a crisp fixed-width ASCII/Unicode block meter for telemetry readouts.
- * Example: buildAsciiMeter(0.65, 12) => "████████░░░░"
- */
-export function buildAsciiMeter(fraction: number, cells = 12): string {
-  const clamped = Math.max(0, Math.min(1, fraction));
-  const exact = clamped * cells;
-  const full = Math.floor(exact);
-  const rem = exact - full;
-  let out = "█".repeat(full);
-  if (full < cells) {
-    out += rem >= 0.65 ? "▓" : rem >= 0.3 ? "▒" : "░";
-    out += "░".repeat(Math.max(0, cells - full - 1));
-  }
-  return out;
-}

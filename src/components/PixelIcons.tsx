@@ -434,6 +434,55 @@ export function PixelTrim(props: PixelIconProps) {
   );
 }
 
+export function PixelStar({ filled, ...props }: PixelIconProps & { filled?: boolean }) {
+  return (
+    <PixelSvg {...props}>
+      {filled ? (
+        <path d="M7 1h2v3h1v2h5v2h-2v1h-1v2h1v4h-2v-1H9v-1H7v1H5v1H3v-4h1V9H3V8H1V6h5V4h1z" />
+      ) : (
+        <path
+          fillRule="evenodd"
+          d="M7 1h2v3h1v2h5v2h-2v1h-1v2h1v4h-2v-1H9v-1H7v1H5v1H3v-4h1V9H3V8H1V6h5V4h1zM7 5v2H5v1h1v3H5v1h2v-1h2v1h2v-1h-1V8h1V7H9V5z"
+        />
+      )}
+    </PixelSvg>
+  );
+}
+
+export function PixelMore(props: PixelIconProps) {
+  return (
+    <PixelSvg {...props}>
+      <rect x="2" y="7" width="3" height="3" />
+      <rect x="7" y="7" width="3" height="3" />
+      <rect x="12" y="7" width="3" height="3" />
+    </PixelSvg>
+  );
+}
+
+export function PixelShare(props: PixelIconProps) {
+  return (
+    <PixelSvg {...props}>
+      <path d="M7 1h2v1h1v1h1v1h1v2h-2V5H9v5H7V5H6v1H4V4h1V3h1V2h1zM2 9h2v4h8V9h2v6H2z" />
+    </PixelSvg>
+  );
+}
+
+export function PixelPencil(props: PixelIconProps) {
+  return (
+    <PixelSvg {...props}>
+      <path d="M11 1h2v1h1v1h1v2h-1v1h-1v1h-1v1h-1v1h-1v1H9v1H8v1H7v1H6v1H2v-4h1V9h1V8h1V7h1V6h1V5h1V4h1V3h1V2h1zM4 11v1h1v-1z" />
+    </PixelSvg>
+  );
+}
+
+export function PixelFullscreen(props: PixelIconProps) {
+  return (
+    <PixelSvg {...props}>
+      <path d="M2 2h5v2H4v3H2zM9 2h5v5h-2V4H9zM2 9h2v3h3v2H2zM12 9h2v5H9v-2h3z" />
+    </PixelSvg>
+  );
+}
+
 export function PixelChevronDown(props: PixelIconProps) {
   return (
     <PixelSvg {...props}>

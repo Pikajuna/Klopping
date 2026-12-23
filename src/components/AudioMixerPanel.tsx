@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { buildAsciiMeter, DitherCanvas } from "./DitherCanvas";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { DitherCanvas } from "./DitherCanvas";
 import { SettingsBackdrop } from "./SettingsBackdrop";
 import {
   PixelHeadphones,
@@ -9,9 +9,10 @@ import {
   PixelVolumeOn,
   PixelWindow,
 } from "./PixelIcons";
+import { PixelSwitch, ToggleRow } from "./PixelSwitch";
+import { getMeter, subscribeMeters, useMeterFeed, useMeterStates } from "../lib/meters";
 import { normalizeSearch } from "../lib/tauri";
 import type {
-  AudioMeterLevel,
   AudioSourceConfig,
   AudioSourceKind,
   DeviceConnectionState,
@@ -21,7 +22,6 @@ import type {
 interface AudioMixerPanelProps {
   configured: AudioSourceConfig[];
   discovered: DiscoveredAudioSource[];
-  meters: Record<string, AudioMeterLevel>;
   autoEnableOutputs: boolean;
   onToggleAutoEnableOutputs: (enabled: boolean) => void;
   onRefresh: () => void;
@@ -33,11 +33,11 @@ interface AudioMixerPanelProps {
 function kindLabel(kind: AudioSourceKind): string {
   switch (kind) {
     case "deviceRender":
-      return "DESKTOP";
+      return "Output";
     case "deviceCapture":
-      return "MIC";
+      return "Mic";
     case "processLoopback":
-      return "APP";
+      return "App";
   }
 }
 
@@ -52,6 +52,26 @@ function KindIcon({ kind }: { kind: AudioSourceKind }) {
   }
 }
 
+/** Level bar for one source, moved directly so 25 updates a second never re-render the list. */
+function LevelMeter({ id, silent }: { id: string; silent: boolean }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const draw = () => {
+      const level = silent ? 0 : Math.min(1, getMeter(id)?.level ?? 0);
+      if (!ref.current) return;
+      ref.current.style.transform = `scaleX(${level})`;
+      ref.current.dataset.zone = level >= 0.94 ? "clip" : level >= 0.78 ? "warn" : "normal";
+    };
+    draw();
+    return subscribeMeters(draw);
+  }, [id, silent]);
+  return (
+    <div className="vu-track" aria-hidden="true">
+      <div ref={ref} className="vu-fill" />
+    </div>
+  );
+}
+
 interface MergedAudioItem {
   source: AudioSourceConfig;
   isDefault: boolean;
@@ -61,7 +81,6 @@ interface MergedAudioItem {
 export function AudioMixerPanel({
   configured,
   discovered,
-  meters,
   autoEnableOutputs,
   onToggleAutoEnableOutputs,
   onRefresh,
@@ -70,6 +89,8 @@ export function AudioMixerPanel({
   onSourceToggle,
 }: AudioMixerPanelProps) {
   const [filterText, setFilterText] = useState("");
+  useMeterFeed();
+  const meterStates = useMeterStates();
 
   const { mergedSources, activeCount, offlineEnabledCount } = useMemo(() => {
     const discoveredById = new Map<string, DiscoveredAudioSource>();
@@ -96,11 +117,11 @@ export function AudioMixerPanel({
 
     const items: MergedAudioItem[] = Array.from(byId.values()).map((source) => {
       const live = discoveredById.get(source.id);
-      const meter = meters[source.id];
+      const meterState = meterStates[source.id];
       let connection: DeviceConnectionState;
       if (source.enabled) {
-        if (meter) {
-          connection = meter.state;
+        if (meterState) {
+          connection = meterState;
         } else {
           connection = live ? "connected" : "disconnected";
         }
@@ -153,7 +174,7 @@ export function AudioMixerPanel({
       activeCount: active,
       offlineEnabledCount: offlineEnabled,
     };
-  }, [configured, discovered, meters, filterText]);
+  }, [configured, discovered, meterStates, filterText]);
 
   return (
     <div className="prefs-stage">
@@ -167,9 +188,8 @@ export function AudioMixerPanel({
                 Audio Mixer
               </h1>
               <p className="studio-banner-meta mono">
-                [BUS] {activeCount} ACTIVE
-                {offlineEnabledCount > 0 ? ` · ${offlineEnabledCount} OFFLINE` : ""} · 48 KHZ AAC ·{" "}
-                {mergedSources.length} CHANNELS
+                {activeCount} recording
+                {offlineEnabledCount > 0 ? `, ${offlineEnabledCount} unplugged` : ""}
               </p>
             </div>
             <button type="button" className="stl-btn btn-secondary" onClick={onRefresh}>
@@ -180,24 +200,12 @@ export function AudioMixerPanel({
 
           <section className="prefs-section" aria-label="Automatic audio routing">
             <div className="prefs-list">
-              <div className="pref-row">
-                <div className="pref-label-group">
-                  <span className="pref-label">Auto-Enable Active Outputs</span>
-                  <span className="pref-hint">
-                    Automatically enable headphones or speakers when set as Windows default or
-                    playing sustained audio. Existing enabled devices stay on.
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className={`stl-btn ${autoEnableOutputs ? "btn-primary" : "btn-secondary"}`}
-                  aria-pressed={autoEnableOutputs}
-                  aria-label="Auto-Enable Active Outputs"
-                  onClick={() => onToggleAutoEnableOutputs(!autoEnableOutputs)}
-                >
-                  {autoEnableOutputs ? "[ON]" : "[OFF]"}
-                </button>
-              </div>
+              <ToggleRow
+                label="Turn on new outputs automatically"
+                hint="Adds headphones or speakers when they become the Windows default or start playing sound."
+                on={autoEnableOutputs}
+                onToggle={onToggleAutoEnableOutputs}
+              />
             </div>
           </section>
 
@@ -207,7 +215,7 @@ export function AudioMixerPanel({
                 type="search"
                 className="studio-input"
                 style={{ maxWidth: 320 }}
-                placeholder="Filter devices, status, or apps…"
+                placeholder="Search devices and apps"
                 aria-label="Filter audio sources"
                 value={filterText}
                 onChange={(e) => setFilterText(e.target.value)}
@@ -216,18 +224,13 @@ export function AudioMixerPanel({
 
             <div className="mixer-list">
               {mergedSources.length === 0 ? (
-                <div className="rail-empty-ascii mono" style={{ border: 0 }}>
-                  [ NO AUDIO CHANNELS MATCH FILTER ]
+                <div className="rail-empty" style={{ border: 0 }}>
+                  No devices or apps match.
                 </div>
               ) : (
                 mergedSources.map(({ source: src, isDefault, connection }) => {
                   const pct = Math.round(src.volume * 100);
-                  const meter = meters[src.id];
                   const isOnline = connection === "connected";
-                  const level =
-                    src.enabled && !src.muted && isOnline ? Math.min(1, meter?.level ?? 0) : 0;
-                  const vuZone = level >= 0.94 ? "clip" : level >= 0.78 ? "warn" : "normal";
-                  const asciiVu = buildAsciiMeter(level, 14);
 
                   return (
                     <div
@@ -236,15 +239,11 @@ export function AudioMixerPanel({
                       data-enabled={src.enabled ? "true" : "false"}
                       data-connection={connection}
                     >
-                      <button
-                        type="button"
-                        className={`stl-btn ${src.enabled ? "btn-primary" : "btn-secondary"}`}
-                        aria-pressed={src.enabled}
-                        aria-label={src.enabled ? `Disable ${src.name}` : `Enable ${src.name}`}
-                        onClick={() => onSourceToggle({ ...src, enabled: !src.enabled })}
-                      >
-                        {src.enabled ? "[ON]" : "[OFF]"}
-                      </button>
+                      <PixelSwitch
+                        on={src.enabled}
+                        label={`Record ${src.name}`}
+                        onToggle={(enabled) => onSourceToggle({ ...src, enabled })}
+                      />
 
                       <div className="audio-strip-main">
                         <div className="audio-strip-header">
@@ -256,7 +255,7 @@ export function AudioMixerPanel({
                             <span className="tag-chip">{kindLabel(src.kind)}</span>
                             {isDefault && (
                               <span className="tag-chip audio-status-chip" data-status="default">
-                                DEFAULT
+                                Default
                               </span>
                             )}
                             {connection === "reconnecting" && (
@@ -266,7 +265,7 @@ export function AudioMixerPanel({
                                 role="status"
                               >
                                 <span className="status-pulse-dot" aria-hidden="true" />
-                                RECONNECTING
+                                Reconnecting
                               </span>
                             )}
                             {connection === "disconnected" && (
@@ -279,23 +278,23 @@ export function AudioMixerPanel({
                                     : "Device is currently unplugged or inactive"
                                 }
                               >
-                                OFFLINE
+                                Unplugged
                               </span>
                             )}
                           </div>
                           <span
                             className="mono"
                             style={{
-                              fontSize: 11.5,
+                              fontSize: 13,
                               fontWeight: 700,
                               color: src.muted
-                                ? "var(--danger)"
+                                ? "var(--text-secondary)"
                                 : pct > 100
                                   ? "var(--warning-text)"
                                   : "var(--text-secondary)",
                             }}
                           >
-                            {src.muted ? "[MUTED]" : `${pct}%`}
+                            {src.muted ? "Muted" : `${pct}%`}
                           </span>
                         </div>
 
@@ -331,32 +330,17 @@ export function AudioMixerPanel({
                         {src.enabled && !isOnline ? (
                           <div className="audio-offline-note mono" role="status">
                             {connection === "reconnecting"
-                              ? "[ RECONNECTING TO WINDOWS AUDIO… ]"
-                              : "[ UNPLUGGED · WAITING FOR DEVICE TO RETURN ]"}
+                              ? "Reconnecting…"
+                              : "Unplugged. Records again when it is back."}
                           </div>
                         ) : (
-                          <div className="vu-ascii-row" aria-hidden="true">
-                            <span
-                              className="vu-ascii-meter"
-                              data-zone={vuZone}
-                              data-idle={level <= 0.01 ? "true" : "false"}
-                            >
-                              [{asciiVu}]
-                            </span>
-                            <div className="vu-track">
-                              <div
-                                className="vu-fill"
-                                data-zone={vuZone}
-                                style={{ transform: `scaleX(${level})` }}
-                              />
-                            </div>
-                          </div>
+                          <LevelMeter id={src.id} silent={!src.enabled || src.muted || !isOnline} />
                         )}
                       </div>
 
                       <button
                         type="button"
-                        className={`stl-btn ${src.muted ? "btn-destructive" : "btn-secondary"}`}
+                        className={`stl-btn ${src.muted ? "btn-primary" : "btn-secondary"}`}
                         aria-pressed={src.muted}
                         aria-label={src.muted ? `Unmute ${src.name}` : `Mute ${src.name}`}
                         onClick={() => onMuteToggle(src.id, !src.muted)}

@@ -143,7 +143,6 @@ export function SettingsBackdrop({ variant }: SettingsBackdropProps) {
     if (!ctx) return;
 
     const spec = VARIANT_SPECS[variant];
-    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const imgData = ctx.createImageData(CANVAS_W, CANVAS_H);
     const data = imgData.data;
 
@@ -152,62 +151,33 @@ export function SettingsBackdrop({ variant }: SettingsBackdropProps) {
       return isLight ? [12, 12, 12] : [244, 244, 244];
     };
 
-    let ink = getInkColor();
-    let rafId = 0;
-    let lastFrame = 0;
-    const start = performance.now();
-
-    const render = (now: number) => {
-      // Gentle ~12fps drift for calm ambient motion & negligible CPU usage
-      if (now - lastFrame >= 84 || lastFrame === 0) {
-        lastFrame = now;
-        const t = reducedMotion ? 1.4 : (now - start) / 1000;
-        const [r, g, b] = ink;
-
-        for (let y = 0; y < CANVAS_H; y++) {
-          const bayerRow = (y & 3) * 4;
-          const ny = (y / (CANVAS_H - 1)) * 2 - 1;
-          for (let x = 0; x < CANVAS_W; x++) {
-            const nx = (x / (CANVAS_W - 1)) * 2 - 1;
-            const lum = sampleThermalWaves(nx, ny, t, spec);
-            const threshold = BAYER_4X4[bayerRow + (x & 3)];
-            const idx = (y * CANVAS_W + x) * 4;
-            if (lum > threshold) {
-              data[idx] = r;
-              data[idx + 1] = g;
-              data[idx + 2] = b;
-              data[idx + 3] = 255;
-            } else {
-              data[idx + 3] = 0;
-            }
-          }
+    // One still frame: at this opacity motion is barely visible, and drawing it cost CPU
+    // for as long as the tab was open.
+    const render = () => {
+      const [r, g, b] = getInkColor();
+      for (let y = 0; y < CANVAS_H; y++) {
+        const bayerRow = (y & 3) * 4;
+        const ny = (y / (CANVAS_H - 1)) * 2 - 1;
+        for (let x = 0; x < CANVAS_W; x++) {
+          const nx = (x / (CANVAS_W - 1)) * 2 - 1;
+          const lum = sampleThermalWaves(nx, ny, 1.4, spec);
+          const idx = (y * CANVAS_W + x) * 4;
+          data[idx] = r;
+          data[idx + 1] = g;
+          data[idx + 2] = b;
+          data[idx + 3] = lum > BAYER_4X4[bayerRow + (x & 3)] ? 255 : 0;
         }
-        ctx.putImageData(imgData, 0, 0);
       }
-
-      if (!reducedMotion) {
-        rafId = window.requestAnimationFrame(render);
-      }
+      ctx.putImageData(imgData, 0, 0);
     };
 
-    rafId = window.requestAnimationFrame(render);
-
-    const observer = new MutationObserver(() => {
-      ink = getInkColor();
-      lastFrame = 0;
-      if (reducedMotion) {
-        render(performance.now());
-      }
-    });
+    render();
+    const observer = new MutationObserver(render);
     observer.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ["data-theme"],
     });
-
-    return () => {
-      window.cancelAnimationFrame(rafId);
-      observer.disconnect();
-    };
+    return () => observer.disconnect();
   }, [variant]);
 
   return (

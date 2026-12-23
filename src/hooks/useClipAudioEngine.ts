@@ -32,6 +32,9 @@ export interface ClipAudioEngine {
   usingMultiTrackAudio: boolean;
   previewMuted: boolean;
   setPreviewMuted: (muted: boolean) => void;
+  /** Player volume, 0..1. Only affects listening, never saved clips. */
+  previewVolume: number;
+  setPreviewVolume: (volume: number) => void;
   setTrackVolume: (trackIndex: number, volume: number) => void;
   toggleTrackMute: (trackIndex: number) => void;
   toggleTrackSolo: (trackIndex: number) => void;
@@ -41,16 +44,32 @@ export interface ClipAudioEngine {
   releaseAudio: () => void;
 }
 
+const VOLUME_KEY = "player-volume";
+/** Wait this long before analyzing, so clicking through clips does not queue up work. */
+const ANALYZE_DELAY_MS = 200;
+/** How often playing tracks are checked for drift against the video. */
+const SYNC_INTERVAL_MS = 200;
+
+function readStoredVolume(): number {
+  try {
+    const raw = window.localStorage.getItem(VOLUME_KEY);
+    const v = raw === null ? 1 : Number(raw);
+    return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 1;
+  } catch {
+    return 1;
+  }
+}
+
 export function useClipAudioEngine(
   clipPath: string | null,
   videoRef: RefObject<HTMLVideoElement | null>,
-  playbackVersion: number,
 ): ClipAudioEngine {
   const [analysis, setAnalysis] = useState<ClipAudioAnalysis | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mixStates, setMixStates] = useState<TrackMixState[]>([]);
   const [previewMuted, setPreviewMuted] = useState(false);
+  const [previewVolume, setVolumeState] = useState(readStoredVolume);
   const [usingMultiTrackAudio, setUsingMultiTrackAudio] = useState(false);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -89,31 +108,34 @@ export function useClipAudioEngine(
 
     let live = true;
     setLoading(true);
-    api
-      .analyzeClipAudio(clipPath)
-      .then((res) => {
-        if (!live) return;
-        setAnalysis(res);
-        setMixStates(
-          res.tracks.map((t) => ({
-            trackIndex: t.index,
-            volume: 1.0,
-            muted: defaultMutedForTrack(t, res.tracks.length),
-            solo: false,
-          })),
-        );
-        setLoading(false);
-      })
-      .catch((err) => {
-        if (!live) return;
-        setError(String(err));
-        setLoading(false);
-      });
+    const timer = window.setTimeout(() => {
+      api
+        .analyzeClipAudio(clipPath)
+        .then((res) => {
+          if (!live) return;
+          setAnalysis(res);
+          setMixStates(
+            res.tracks.map((t) => ({
+              trackIndex: t.index,
+              volume: 1.0,
+              muted: defaultMutedForTrack(t, res.tracks.length),
+              solo: false,
+            })),
+          );
+          setLoading(false);
+        })
+        .catch((err) => {
+          if (!live) return;
+          setError(String(err));
+          setLoading(false);
+        });
+    }, ANALYZE_DELAY_MS);
 
     return () => {
       live = false;
+      window.clearTimeout(timer);
     };
-  }, [clipPath, playbackVersion, teardownNodes]);
+  }, [clipPath, teardownNodes]);
 
   // Build synchronized <audio> + Web Audio GainNode graph once analysis provides preview paths.
   useEffect(() => {
@@ -212,13 +234,14 @@ export function useClipAudioEngine(
     const video = videoRef.current;
     if (video) {
       video.muted = usingMultiTrackAudio ? true : previewMuted;
+      video.volume = previewVolume;
     }
 
     const ctx = audioCtxRef.current;
     for (const node of nodesRef.current) {
       const st = mixStates.find((s) => s.trackIndex === node.trackIndex);
       const active = !previewMuted && (st ? (anySolo ? st.solo : !st.muted) : false);
-      const targetGain = active && st ? Math.max(0, Math.min(2, st.volume)) : 0;
+      const targetGain = active && st ? Math.max(0, Math.min(2, st.volume)) * previewVolume : 0;
 
       if (node.gainNode && ctx) {
         node.el.muted = false;
@@ -229,14 +252,14 @@ export function useClipAudioEngine(
         node.el.volume = Math.min(1, targetGain);
       }
     }
-  }, [anySolo, mixStates, previewMuted, usingMultiTrackAudio, videoRef]);
+  }, [anySolo, clipPath, mixStates, previewMuted, previewVolume, usingMultiTrackAudio, videoRef]);
 
   // Keep <audio> track elements tightly locked to the <video> clock.
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !usingMultiTrackAudio) return;
 
-    let rafId = 0;
+    let syncTimer = 0;
 
     const syncTimes = (force = false) => {
       const t = video.currentTime;
@@ -262,9 +285,12 @@ export function useClipAudioEngine(
         node.el.playbackRate = video.playbackRate;
         void node.el.play().catch(() => {});
       }
+      window.clearInterval(syncTimer);
+      syncTimer = window.setInterval(keepInSync, SYNC_INTERVAL_MS);
     };
 
     const onPauseOrEnded = () => {
+      window.clearInterval(syncTimer);
       for (const node of nodesRef.current) {
         node.el.pause();
       }
@@ -280,16 +306,13 @@ export function useClipAudioEngine(
       }
     };
 
-    const tick = () => {
-      if (!video.paused && !video.ended) {
-        syncTimes(false);
-        for (const node of nodesRef.current) {
-          if (node.el.paused && node.el.readyState >= 2) {
-            void node.el.play().catch(() => {});
-          }
+    const keepInSync = () => {
+      syncTimes(false);
+      for (const node of nodesRef.current) {
+        if (node.el.paused && node.el.readyState >= 2) {
+          void node.el.play().catch(() => {});
         }
       }
-      rafId = window.requestAnimationFrame(tick);
     };
 
     video.addEventListener("play", onPlay);
@@ -298,10 +321,10 @@ export function useClipAudioEngine(
     video.addEventListener("seeking", onSeek);
     video.addEventListener("seeked", onSeek);
     video.addEventListener("ratechange", onRateChange);
-    rafId = window.requestAnimationFrame(tick);
+    if (!video.paused && !video.ended) onPlay();
 
     return () => {
-      window.cancelAnimationFrame(rafId);
+      window.clearInterval(syncTimer);
       video.removeEventListener("play", onPlay);
       video.removeEventListener("pause", onPauseOrEnded);
       video.removeEventListener("ended", onPauseOrEnded);
@@ -309,7 +332,18 @@ export function useClipAudioEngine(
       video.removeEventListener("seeked", onSeek);
       video.removeEventListener("ratechange", onRateChange);
     };
-  }, [usingMultiTrackAudio, videoRef, clipPath, playbackVersion]);
+  }, [usingMultiTrackAudio, videoRef, clipPath]);
+
+  const setPreviewVolume = useCallback((volume: number) => {
+    const clamped = Math.max(0, Math.min(1, volume));
+    setVolumeState(clamped);
+    setPreviewMuted(clamped === 0);
+    try {
+      window.localStorage.setItem(VOLUME_KEY, String(clamped));
+    } catch {
+      // The volume still applies for this session
+    }
+  }, []);
 
   const setTrackVolume = useCallback((trackIndex: number, volume: number) => {
     const clamped = Math.max(0, Math.min(2, volume));
@@ -382,6 +416,8 @@ export function useClipAudioEngine(
     usingMultiTrackAudio,
     previewMuted,
     setPreviewMuted,
+    previewVolume,
+    setPreviewVolume,
     setTrackVolume,
     toggleTrackMute,
     toggleTrackSolo,

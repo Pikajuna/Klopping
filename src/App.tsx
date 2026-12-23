@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./lib/tauri";
+import { clipTitle, reconcileClips } from "./lib/clips";
+import type { ShareRequest } from "./components/ClipDialogs";
 import { TitleBar, type StudioView } from "./components/TitleBar";
 import { ReplayDock } from "./components/ReplayDock";
 import { CaptureSourceCard } from "./components/CaptureSourceCard";
@@ -10,7 +12,6 @@ import { ClipLibraryView } from "./components/ClipLibraryView";
 import { ToastOverlay } from "./components/ToastOverlay";
 import type {
   AudioAutoEnabledPayload,
-  AudioMeterLevel,
   AudioSourceConfig,
   CaptureSourcesPayload,
   CaptureTarget,
@@ -24,6 +25,9 @@ import type {
 } from "./types/klopping";
 
 type ThemeMode = "dark" | "light";
+
+/** Time to undo a delete before the files go to the Recycle Bin. */
+const UNDO_MS = 6000;
 
 function readInitialTheme(): ThemeMode {
   try {
@@ -52,8 +56,10 @@ export default function App() {
   const [status, setStatus] = useState<PipelineStatus | null>(null);
   const [sources, setSources] = useState<CaptureSourcesPayload>({ monitors: [], windows: [] });
   const [audioDiscovered, setAudioDiscovered] = useState<DiscoveredAudioSource[]>([]);
-  const [meters, setMeters] = useState<Record<string, AudioMeterLevel>>({});
   const [clips, setClips] = useState<ClipMetadata[]>([]);
+  const [clipsLoaded, setClipsLoaded] = useState(false);
+  /** Deleted by the user but still undoable: hidden here, untouched on disk. */
+  const [hiddenIds, setHiddenIds] = useState<ReadonlySet<string>>(new Set());
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [armBusy, setArmBusy] = useState(false);
   const [refreshingSources, setRefreshingSources] = useState(false);
@@ -61,13 +67,43 @@ export default function App() {
   const saveResetTimerRef = useRef<number | null>(null);
   const lastHandledClipIdRef = useRef<string | null>(null);
 
-  const pushToast = useCallback((tone: ToastMessage["tone"], text: string) => {
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    setToasts((prev) => [...prev.slice(-3), { id, tone, text }]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3200);
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
+
+  /** Errors stay until dismissed; messages with a button stay long enough to use it. */
+  const pushToast = useCallback(
+    (tone: ToastMessage["tone"], text: string, action?: ToastMessage["action"]) => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      setToasts((prev) => [
+        // A repeated error replaces its earlier copy instead of stacking up.
+        ...prev.filter((t) => t.tone !== "error" || t.text !== text).slice(-3),
+        { id, tone, text, action },
+      ]);
+      if (tone !== "error") {
+        window.setTimeout(() => dismissToast(id), action ? UNDO_MS : 3200);
+      }
+    },
+    [dismissToast],
+  );
+
+  const refreshClips = useCallback(async () => {
+    try {
+      const list = await api.listClips();
+      setClips((prev) => reconcileClips(prev, list));
+      setClipsLoaded(true);
+      const secs = await api.probeClipDurations();
+      setClips((prev) =>
+        reconcileClips(
+          prev,
+          prev.map((c) => (secs[c.id] ? { ...c, durationHintSecs: secs[c.id] } : c)),
+        ),
+      );
+    } catch (err) {
+      setClipsLoaded(true);
+      pushToast("error", `Could not list clips: ${String(err)}`);
+    }
+  }, [pushToast]);
 
   const scheduleSaveStateReset = useCallback((delayMs: number) => {
     if (saveResetTimerRef.current !== null) {
@@ -89,7 +125,7 @@ export default function App() {
       lastHandledClipIdRef.current = clip.id;
       setClips((prev) => [clip, ...prev.filter((c) => c.id !== clip.id)]);
       setSaveState("saved");
-      pushToast("success", `Saved ${clip.fileName}`);
+      pushToast("success", `Saved ${clipTitle(clip)}`);
       scheduleSaveStateReset(1600);
     },
     [pushToast, scheduleSaveStateReset],
@@ -123,25 +159,21 @@ export default function App() {
   }, []);
 
   const loadAll = useCallback(async () => {
+    const failed = (err: unknown) => pushToast("error", `Startup problem: ${String(err)}`);
+    // Each part shows as soon as it is ready; a big clips folder does not hold up the rest.
+    void refreshClips();
+    void api.listCaptureSources().then(setSources).catch(failed);
+    void api.listAudioSources().then(setAudioDiscovered).catch(failed);
     try {
-      const [cfg, st, cap, aud, clipList] = await Promise.all([
-        api.getConfig(),
-        api.getPipelineStatus(),
-        api.listCaptureSources(),
-        api.listAudioSources(),
-        api.listClips(),
-      ]);
+      const [cfg, st] = await Promise.all([api.getConfig(), api.getPipelineStatus()]);
       setConfig(cfg);
       setStatus(st);
-      setSources(cap);
-      setAudioDiscovered(aud);
-      setClips(clipList);
       const warning = await api.takeStartupWarning();
       if (warning) pushToast("error", warning);
     } catch (err) {
-      pushToast("error", `Startup load error: ${String(err)}`);
+      failed(err);
     }
-  }, [pushToast]);
+  }, [pushToast, refreshClips]);
 
   useEffect(() => {
     void loadAll();
@@ -152,12 +184,6 @@ export default function App() {
     const unlisteners: Array<() => void> = [];
 
     (async () => {
-      const u1 = await listen<AudioMeterLevel[]>("klopping://audio-meters", (ev) => {
-        if (!active) return;
-        const map: Record<string, AudioMeterLevel> = {};
-        for (const m of ev.payload) map[m.id] = m;
-        setMeters(map);
-      });
       const u2 = await listen<PipelineStatus>("klopping://pipeline-status", (ev) => {
         if (active) setStatus(ev.payload);
       });
@@ -195,7 +221,7 @@ export default function App() {
           ev.payload.reason === "windowsDefault" ? "Windows default" : "active audio";
         pushToast("info", `Auto-enabled ${ev.payload.source.name} (${why})`);
       });
-      unlisteners.push(u1, u2, u3, u4, u5, u6, u7, u8);
+      unlisteners.push(u2, u3, u4, u5, u6, u7, u8);
     })();
 
     return () => {
@@ -227,7 +253,7 @@ export default function App() {
       setStatus(nextStatus);
       pushToast(
         "info",
-        nextStatus.running ? `Replay armed · ${nextStatus.encoderName}` : "Replay paused",
+        nextStatus.running ? "Replay is on" : "Replay is off",
       );
     } catch (err) {
       pushToast("error", String(err));
@@ -267,50 +293,128 @@ export default function App() {
     void handleUpdateConfig({ ...config, captureTarget: target });
   };
 
-  const handleTrimClip = async (
-    clip: ClipMetadata,
-    startSecs: number,
-    endSecs: number,
-    options?: TrimClipOptions,
-  ): Promise<ClipMetadata | null> => {
-    try {
-      const trimmed = await api.trimClip(
-        clip.filePath,
-        startSecs,
-        endSecs,
-        options?.audioMix,
-      );
-      setClips((prev) => [trimmed, ...prev.filter((c) => c.id !== trimmed.id)]);
-      if (!options?.deleteOriginal) {
-        pushToast(
-          "success",
-          options?.audioMix
-            ? `Exported mix ${trimmed.fileName}`
-            : `Saved ${trimmed.fileName}`,
-        );
-      }
-      return trimmed;
-    } catch (err) {
-      pushToast("error", String(err));
-      return null;
-    }
-  };
+  /** Hide clips now and move them to the Recycle Bin once the time to undo has passed. */
+  const deleteClips = useCallback(
+    (list: ClipMetadata[], message?: string) => {
+      const ids = list.map((c) => c.id);
+      const setHidden = (hide: boolean) =>
+        setHiddenIds((prev) => {
+          const next = new Set(prev);
+          for (const id of ids) {
+            if (hide) next.add(id);
+            else next.delete(id);
+          }
+          return next;
+        });
+      setHidden(true);
 
-  const handleDeleteClipAfterTrim = async (
-    original: ClipMetadata,
-    trimmed: ClipMetadata,
-  ): Promise<void> => {
-    try {
-      await api.deleteClip(original.filePath);
-      setClips((prev) => prev.filter((c) => c.id !== original.id));
-      pushToast("success", `Saved ${trimmed.fileName} & deleted original`);
-    } catch (err) {
+      const timer = window.setTimeout(async () => {
+        const deleted = new Set<string>();
+        for (const clip of list) {
+          try {
+            await api.deleteClip(clip.filePath);
+            deleted.add(clip.id);
+          } catch (err) {
+            pushToast("error", `${clipTitle(clip)}: ${String(err)}`);
+          }
+        }
+        setClips((prev) => prev.filter((c) => !deleted.has(c.id)));
+        setHidden(false);
+      }, UNDO_MS);
+
       pushToast(
-        "error",
-        `Saved ${trimmed.fileName}, but could not delete original: ${String(err)}`,
+        "info",
+        message ?? (list.length === 1 ? `Deleted ${clipTitle(list[0])}` : `Deleted ${list.length} clips`),
+        {
+          label: "Undo",
+          run: () => {
+            window.clearTimeout(timer);
+            setHidden(false);
+          },
+        },
       );
-    }
-  };
+    },
+    [pushToast],
+  );
+
+  const addClip = useCallback((clip: ClipMetadata) => {
+    setClips((prev) => [clip, ...prev.filter((c) => c.id !== clip.id)]);
+  }, []);
+
+  const handleFavorite = useCallback(
+    (list: ClipMetadata[], favorite: boolean) => {
+      const mark = (ids: Set<string>, value: boolean) =>
+        setClips((prev) => prev.map((c) => (ids.has(c.id) ? { ...c, favorite: value } : c)));
+      mark(new Set(list.map((c) => c.id)), favorite);
+      for (const clip of list) {
+        api.setClipFavorite(clip.filePath, favorite).catch((err) => {
+          mark(new Set([clip.id]), !favorite);
+          pushToast("error", `Could not update favorite: ${String(err)}`);
+        });
+      }
+    },
+    [pushToast],
+  );
+
+  const handleRename = useCallback(
+    async (clip: ClipMetadata, title: string) => {
+      try {
+        const stored = await api.setClipTitle(clip.filePath, title);
+        setClips((prev) => prev.map((c) => (c.id === clip.id ? { ...c, title: stored } : c)));
+      } catch (err) {
+        pushToast("error", `Could not rename the clip: ${String(err)}`);
+      }
+    },
+    [pushToast],
+  );
+
+  const handleTrimClip = useCallback(
+    async (
+      clip: ClipMetadata,
+      startSecs: number,
+      endSecs: number,
+      options: TrimClipOptions,
+    ): Promise<ClipMetadata | null> => {
+      try {
+        const trimmed = await api.trimClip(clip.filePath, startSecs, endSecs, options.audioMix);
+        addClip(trimmed);
+        if (options.deleteOriginal) {
+          if (clip.favorite) handleFavorite([trimmed], true);
+          deleteClips([clip], "Saved new clip, deleted original");
+        } else {
+          pushToast("success", "Saved new clip");
+        }
+        return trimmed;
+      } catch (err) {
+        pushToast("error", String(err));
+        return null;
+      }
+    },
+    [addClip, deleteClips, handleFavorite, pushToast],
+  );
+
+  const handleShare = useCallback(
+    async (request: ShareRequest, maxMb: number): Promise<boolean> => {
+      try {
+        const made = await api.exportClipForSharing(
+          request.clip.filePath,
+          request.startSecs,
+          request.endSecs,
+          maxMb,
+        );
+        addClip(made);
+        pushToast("success", "Copy is ready to share", {
+          label: "Show file",
+          run: () => void api.revealClipInExplorer(made.filePath),
+        });
+        return true;
+      } catch (err) {
+        pushToast("error", String(err));
+        return false;
+      }
+    },
+    [addClip, pushToast],
+  );
 
   const handleGainChange = (id: string, volume: number) => {
     if (!config) return;
@@ -345,37 +449,37 @@ export default function App() {
     const picked = await api.pickOutputDirectory(config.outputDir);
     if (picked) {
       await handleUpdateConfig({ ...config, outputDir: picked });
-      const refreshed = await api.listClips();
-      setClips(refreshed);
+      await refreshClips();
       pushToast("success", `Folder set to ${picked}`);
     }
   };
 
-  const handleDeleteClip = async (clip: ClipMetadata) => {
-    try {
-      await api.deleteClip(clip.filePath);
-      setClips((prev) => prev.filter((c) => c.id !== clip.id));
-      pushToast("info", `Deleted ${clip.fileName}`);
-    } catch (err) {
-      pushToast("error", String(err));
-    }
-  };
+  const visibleClips = useMemo(
+    () => (hiddenIds.size === 0 ? clips : clips.filter((c) => !hiddenIds.has(c.id))),
+    [clips, hiddenIds],
+  );
 
-  const activeAudioCount = config
-    ? config.audioSources.filter((s) => s.enabled && !s.muted).length
-    : 0;
+  // The clip view is memoized; give it handlers that never change.
+  const toggleArmRef = useRef(handleToggleArm);
+  toggleArmRef.current = handleToggleArm;
+  const toggleArm = useCallback(() => void toggleArmRef.current(), []);
+  const refresh = useCallback(() => void refreshClips(), [refreshClips]);
+  const openFolder = useCallback(() => void api.openOutputFolder(), []);
+  const renameClip = useCallback(
+    (clip: ClipMetadata, title: string) => void handleRename(clip, title),
+    [handleRename],
+  );
+  const removeClips = useCallback((list: ClipMetadata[]) => deleteClips(list), [deleteClips]);
 
   return (
     <div className="app-shell">
       <TitleBar
         view={view}
-        clipCount={clips.length}
-        activeAudioCount={activeAudioCount}
         theme={theme}
         onChangeView={(next) => {
           setView(next);
           if (next === "clips") {
-            void api.listClips().then(setClips);
+            refresh();
           } else if (next === "audio") {
             void api.listAudioSources().then(setAudioDiscovered);
           }
@@ -386,15 +490,19 @@ export default function App() {
       <main className="main-content">
         {config && view === "clips" && (
           <ClipLibraryView
-            clips={clips}
-            outputDir={config.outputDir}
+            clips={visibleClips}
+            loading={!clipsLoaded}
             armed={Boolean(status?.running)}
-            onToggleArm={() => void handleToggleArm()}
-            onRefresh={() => void api.listClips().then(setClips)}
-            onDelete={(c) => void handleDeleteClip(c)}
-            onOpenFolder={() => void api.openOutputFolder()}
+            hotkey={config.clipHotkey}
+            replaySecs={config.replayDurationSecs}
+            onToggleArm={toggleArm}
+            onRefresh={refresh}
+            onDelete={removeClips}
+            onRename={renameClip}
+            onFavorite={handleFavorite}
+            onOpenFolder={openFolder}
             onTrim={handleTrimClip}
-            onDeleteAfterTrim={handleDeleteClipAfterTrim}
+            onShare={handleShare}
           />
         )}
 
@@ -415,7 +523,6 @@ export default function App() {
           <AudioMixerPanel
             configured={config.audioSources}
             discovered={audioDiscovered}
-            meters={meters}
             autoEnableOutputs={config.autoEnableAudioOutputs}
             onToggleAutoEnableOutputs={(enabled) =>
               void handleUpdateConfig({ ...config, autoEnableAudioOutputs: enabled })
@@ -448,7 +555,7 @@ export default function App() {
         />
       )}
 
-      <ToastOverlay toasts={toasts} />
+      <ToastOverlay toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 }

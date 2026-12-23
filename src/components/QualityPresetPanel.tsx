@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { DitherCanvas } from "./DitherCanvas";
 import { SettingsBackdrop } from "./SettingsBackdrop";
 import { PixelFolder } from "./PixelIcons";
+import { ToggleRow } from "./PixelSwitch";
 import { HotkeyRecorder } from "./HotkeyRecorder";
 import { UpdatesRow } from "./UpdatesRow";
 import { api, formatBytes, formatDurationCompact, parseDurationSecs } from "../lib/tauri";
@@ -79,33 +80,6 @@ function useEncoderSupport(): EncoderSupport | null {
   return support;
 }
 
-interface ToggleRowProps {
-  label: string;
-  hint: string;
-  on: boolean;
-  onToggle: (next: boolean) => void;
-}
-
-function ToggleRow({ label, hint, on, onToggle }: ToggleRowProps) {
-  return (
-    <div className="pref-row">
-      <div className="pref-label-group">
-        <span className="pref-label">{label}</span>
-        <span className="pref-hint">{hint}</span>
-      </div>
-      <button
-        type="button"
-        className={`stl-btn ${on ? "btn-primary" : "btn-secondary"}`}
-        aria-pressed={on}
-        aria-label={label}
-        onClick={() => onToggle(!on)}
-      >
-        {on ? "[ON]" : "[OFF]"}
-      </button>
-    </div>
-  );
-}
-
 /** Ask the backend how big the replay buffer will get with this config. */
 function useBufferEstimate(config: KloppingConfig): number | null {
   const [bytes, setBytes] = useState<number | null>(null);
@@ -153,9 +127,6 @@ export function QualityPresetPanel({
   const bufferStorage: BufferStorage = config.bufferStorage ?? "auto";
   const keyframeSecs = config.keyframeIntervalSecs ?? 1;
   const currentContainer: VideoContainer = config.container ?? "mp4";
-  const mbpsDisplay = config.customBitrateKbps
-    ? `${Math.round(config.customBitrateKbps / 1000)} MBPS`
-    : `${autoMbps} MBPS AUTO`;
   const isPresetDuration = DURATION_OPTIONS.some((d) => d.secs === config.replayDurationSecs);
   const [customDurationText, setCustomDurationText] = useState(
     isPresetDuration ? "" : formatDurationCompact(config.replayDurationSecs),
@@ -218,15 +189,13 @@ export function QualityPresetPanel({
           <DitherCanvas motif="emblem" width={144} height={64} className="studio-banner-art" />
           <div className="studio-banner-body">
             <h1 id="video-settings-heading" className="studio-banner-title">
-              Encoder &amp; Storage
+              Settings
             </h1>
             <p className="studio-banner-meta mono">
-              [SPEC] {(activePreset?.label ?? "CUSTOM").toUpperCase()} · {config.fps}FPS ·{" "}
-              {codecLabel(config.codec)}/{currentContainer.toUpperCase()} ·{" "}
-              {mbpsDisplay}
+              {activePreset?.label ?? "Custom"}, {config.fps} fps, {codecLabel(config.codec)},
+              keeps the last {formatDurationCompact(config.replayDurationSecs)}
             </p>
           </div>
-          <span className="tag-chip">{formatDurationCompact(config.replayDurationSecs).toUpperCase()} BUF</span>
         </div>
 
         <section className="prefs-section" aria-labelledby="video-settings-heading">
@@ -515,8 +484,12 @@ export function QualityPresetPanel({
                   id="output-dir-input"
                   type="text"
                   className="studio-input mono"
-                  value={config.outputDir}
-                  onChange={(e) => onUpdateConfig({ ...config, outputDir: e.target.value })}
+                  key={config.outputDir}
+                  defaultValue={config.outputDir}
+                  onBlur={(e) => {
+                    const dir = e.target.value.trim();
+                    if (dir && dir !== config.outputDir) onUpdateConfig({ ...config, outputDir: dir });
+                  }}
                 />
                 <button type="button" className="stl-btn btn-secondary" onClick={onPickFolder}>
                   <PixelFolder size={14} />
@@ -533,7 +506,7 @@ export function QualityPresetPanel({
                   Storage Limit (GB)
                 </label>
                 <span className="pref-hint">
-                  Deletes the oldest Klopping clips once the folder passes this size · blank = off
+                  Deletes the oldest clips past this size. Favorites are kept. Empty = off.
                 </span>
               </div>
               <form
@@ -571,7 +544,7 @@ export function QualityPresetPanel({
 
           <div className="prefs-list">
             <ToggleRow
-              label="Arm Replay on Launch"
+              label="Start replay on launch"
               hint="Start buffering as soon as Klopping opens"
               on={config.autoStartBuffer}
               onToggle={(v) => void onUpdateConfig({ ...config, autoStartBuffer: v })}
@@ -583,7 +556,7 @@ export function QualityPresetPanel({
               onToggle={(v) => void onUpdateConfig({ ...config, launchOnStartup: v })}
             />
             <ToggleRow
-              label="Fresh Buffer After Save"
+              label="Fresh buffer after save"
               hint={
                 config.clearBufferAfterSave
                   ? "Each clip starts where the last one ended (no repeated footage)"
@@ -593,7 +566,7 @@ export function QualityPresetPanel({
               onToggle={(v) => void onUpdateConfig({ ...config, clearBufferAfterSave: v })}
             />
             <ToggleRow
-              label="Save Sound"
+              label="Save sound"
               hint="Short blip when a clip is saved"
               on={config.playSaveSound}
               onToggle={(v) => void onUpdateConfig({ ...config, playSaveSound: v })}

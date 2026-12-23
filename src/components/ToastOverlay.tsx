@@ -1,16 +1,17 @@
 import { useEffect, useRef } from "react";
-import { PixelAlert, PixelCheckCircle, PixelInfo } from "./PixelIcons";
+import { PixelAlert, PixelCheckCircle, PixelClose, PixelInfo } from "./PixelIcons";
 import type { ToastMessage } from "../types/klopping";
 
 interface ToastOverlayProps {
   toasts: ToastMessage[];
+  onDismiss: (id: string) => void;
 }
 
 type AriaNotifyDocument = Document & {
   ariaNotify?: (announcement: string, options?: { priority?: "normal" | "high" }) => void;
 };
 
-export function ToastOverlay({ toasts }: ToastOverlayProps) {
+export function ToastOverlay({ toasts, onDismiss }: ToastOverlayProps) {
   const stackRef = useRef<HTMLDivElement>(null);
   const announcedIdsRef = useRef<Set<string>>(new Set());
 
@@ -68,20 +69,30 @@ export function ToastOverlay({ toasts }: ToastOverlayProps) {
               <PixelInfo size={16} style={{ color: "var(--text-primary)" }} />
             )}
           </span>
-          <span
-            className="toast-tag"
-            style={{
-              color:
-                t.tone === "success"
-                  ? "var(--success-text)"
-                  : t.tone === "error"
-                    ? "var(--danger)"
-                    : "var(--text-secondary)",
-            }}
-          >
-            {t.tone === "success" ? "[OK]" : t.tone === "error" ? "[ERR]" : "[SYS]"}
-          </span>
           <span className="toast-text">{t.text}</span>
+          {t.action && (
+            <button
+              type="button"
+              className="stl-btn btn-secondary toast-action"
+              onClick={() => {
+                t.action?.run();
+                onDismiss(t.id);
+              }}
+            >
+              {t.action.label}
+            </button>
+          )}
+          {t.tone === "error" && (
+            <button
+              type="button"
+              className="win-btn toast-close"
+              aria-label="Dismiss"
+              title="Dismiss"
+              onClick={() => onDismiss(t.id)}
+            >
+              <PixelClose size={14} />
+            </button>
+          )}
         </div>
       ))}
     </div>

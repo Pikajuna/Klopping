@@ -162,6 +162,10 @@ export interface ClipMetadata {
   format: string;
   durationHintSecs: number | null;
   gameName: string | null;
+  /** Name the user gave the clip; the file keeps its own name. */
+  title: string | null;
+  /** Favorites are never removed by the storage limit. */
+  favorite: boolean;
 }
 
 export interface AudioTrackMixSpec {
@@ -197,4 +201,5 @@ export interface ToastMessage {
   id: string;
   tone: "success" | "error" | "info";
   text: string;
+  action?: { label: string; run: () => void };
 }
