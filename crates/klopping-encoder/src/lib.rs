@@ -4,6 +4,7 @@ pub mod mf_encoder;
 pub mod mkv_writer;
 pub mod mp4_writer;
 pub mod replay_buffer;
+pub mod share_export;
 pub mod spill;
 pub mod thumbnail;
 

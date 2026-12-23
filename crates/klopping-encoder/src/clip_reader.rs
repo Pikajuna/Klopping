@@ -87,7 +87,7 @@ fn resolved_track_name(container_names: &[String], index: usize, total_tracks: u
     }
 }
 
-fn map(step: &str) -> impl Fn(windows::core::Error) -> KloppingError + '_ {
+pub(crate) fn map(step: &str) -> impl Fn(windows::core::Error) -> KloppingError + '_ {
     move |e| KloppingError::Encoder(format!("{step} failed: {e}"))
 }
 
@@ -136,7 +136,7 @@ fn extract_esds_es_id(stsd: &[u8]) -> Option<u16> {
 /// `ES_ID` when distinct non-zero IDs are present (which equals `tkhd.track_id` in Klopping and
 /// QuickTime MP4s), and otherwise reverse the audio stream order to undo `MFMP4Source`'s reversal.
 /// Non-MP4 containers (e.g., MKV) keep their native stream order.
-fn canonical_audio_track_map(reader: &IMFSourceReader) -> HashMap<u32, usize> {
+pub(crate) fn canonical_audio_track_map(reader: &IMFSourceReader) -> HashMap<u32, usize> {
     let mut audio_streams: Vec<(u32, bool, Option<u16>)> = Vec::new();
     unsafe {
         for idx in 0u32.. {
@@ -205,7 +205,7 @@ fn blob(mt: &IMFMediaType, key: &GUID) -> Vec<u8> {
     }
 }
 
-fn sample_bytes(sample: &IMFSample) -> Result<Bytes> {
+pub(crate) fn sample_bytes(sample: &IMFSample) -> Result<Bytes> {
     unsafe {
         let buffer = sample
             .ConvertToContiguousBuffer()
@@ -664,7 +664,7 @@ pub fn analyze_clip_audio(
 }
 
 /// Convert interleaved 16-bit PCM at `(src_rate, src_channels)` to 48 kHz stereo `i16`.
-fn resample_pcm_to_48k_stereo(raw: &[u8], src_rate: u32, src_channels: u32) -> Vec<i16> {
+pub(crate) fn resample_pcm_to_48k_stereo(raw: &[u8], src_rate: u32, src_channels: u32) -> Vec<i16> {
     let ch = src_channels.max(1) as usize;
     let src_frames = raw.len() / (2 * ch);
     if src_frames == 0 {

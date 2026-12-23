@@ -68,7 +68,7 @@ pub fn init_media_foundation() -> Result<()> {
     Ok(())
 }
 
-fn pack_u64(hi: u32, lo: u32) -> u64 {
+pub(crate) fn pack_u64(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
