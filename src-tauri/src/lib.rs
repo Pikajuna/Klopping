@@ -120,15 +120,19 @@ fn thumbnail_path(app: &AppHandle, clip: &Path) -> Option<PathBuf> {
     Some(thumbnail_dir(app)?.join(format!("{key}.jpg")))
 }
 
+const AUDIO_CACHE_VERSION: &str = "v2";
+
 fn cleanup_clip_audio_cache(app: &AppHandle, key: &str) {
     let Some(dir) = audio_cache_dir(app) else {
         return;
     };
-    let _ = std::fs::remove_file(dir.join(format!("{key}.json")));
-    for i in 0..16 {
-        let p = dir.join(format!("{key}_t{i}.m4a"));
-        if p.exists() {
-            let _ = std::fs::remove_file(p);
+    for prefix in [key.to_string(), format!("{AUDIO_CACHE_VERSION}_{key}")] {
+        let _ = std::fs::remove_file(dir.join(format!("{prefix}.json")));
+        for i in 0..16 {
+            let p = dir.join(format!("{prefix}_t{i}.m4a"));
+            if p.exists() {
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
 }
@@ -545,6 +549,7 @@ async fn analyze_clip_audio(
     let cache_dir = audio_cache_dir(&app)
         .ok_or_else(|| "Could not resolve audio cache directory.".to_string())?;
     let key = clip_cache_key(&clip)
+        .map(|k| format!("{AUDIO_CACHE_VERSION}_{k}"))
         .ok_or_else(|| "Could not read clip metadata for audio analysis.".to_string())?;
 
     tauri::async_runtime::spawn_blocking(move || {
