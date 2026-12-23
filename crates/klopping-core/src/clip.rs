@@ -2,6 +2,7 @@ use crate::config::{QualityPreset, VideoContainer};
 use crate::{KloppingError, Result};
 use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 pub const CLIP_FILE_PREFIX: &str = "Klopping_";
@@ -21,6 +22,12 @@ pub struct ClipMetadata {
     /// Game / app the clip was recorded from, when known.
     #[serde(default)]
     pub game_name: Option<String>,
+    /// Name the user gave the clip in the library.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Favorites are never removed by the storage limit.
+    #[serde(default)]
+    pub favorite: bool,
 }
 
 /// Turn a process name like `"VALORANT-Win64-Shipping.exe"` into a short, filesystem-safe
@@ -175,6 +182,8 @@ pub fn scan_clips(dir: &Path) -> Result<Vec<ClipMetadata>> {
             format: format.to_string(),
             duration_hint_secs: tags.duration_secs,
             game_name: tags.game,
+            title: None,
+            favorite: false,
         });
     }
     clips.sort_by(|a, b| b.created_at.cmp(&a.created_at));
@@ -183,8 +192,14 @@ pub fn scan_clips(dir: &Path) -> Result<Vec<ClipMetadata>> {
 
 /// Delete the oldest Klopping-made clips in `dir` until the Klopping clips there total at
 /// most `max_bytes`. Only files named `Klopping_*.{mp4,mkv,mov}` are ever considered, and
-/// `keep` (the clip that was just saved) is never deleted. Returns the deleted paths.
-pub fn enforce_storage_limit(dir: &Path, max_bytes: u64, keep: Option<&Path>) -> Vec<PathBuf> {
+/// `keep` (the clip that was just saved) and clips whose file name is in `favorites` are never
+/// deleted, though they still count toward the total. Returns the deleted paths.
+pub fn enforce_storage_limit(
+    dir: &Path,
+    max_bytes: u64,
+    keep: Option<&Path>,
+    favorites: &BTreeSet<String>,
+) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -216,7 +231,11 @@ pub fn enforce_storage_limit(dir: &Path, max_bytes: u64, keep: Option<&Path>) ->
         if total <= max_bytes {
             break;
         }
-        if keep.is_some_and(|k| k == path) {
+        let favorite = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| favorites.contains(n));
+        if favorite || keep.is_some_and(|k| k == path) {
             continue;
         }
         if std::fs::remove_file(&path).is_ok() {
@@ -384,7 +403,13 @@ mod tests {
         let newest = mk("Klopping_c.mp4", 100);
         let foreign = mk("holiday.mp4", 999);
 
-        let deleted = enforce_storage_limit(&dir, 2000, Some(&newest));
+        let favorites = BTreeSet::from(["Klopping_a.mp4".to_string()]);
+        let deleted = enforce_storage_limit(&dir, 2000, Some(&newest), &favorites);
+        assert_eq!(deleted, vec![middle.clone()], "favorites are skipped");
+        assert!(oldest.exists());
+
+        let middle = mk("Klopping_b.mp4", 200);
+        let deleted = enforce_storage_limit(&dir, 2000, Some(&newest), &BTreeSet::new());
         assert_eq!(deleted, vec![oldest.clone()]);
         assert!(!oldest.exists());
         assert!(middle.exists());

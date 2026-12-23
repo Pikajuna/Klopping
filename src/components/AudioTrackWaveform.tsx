@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
+import type { Playhead } from "../lib/playhead";
+import { PlayheadLine } from "./PlayheadLine";
 
 interface AudioTrackWaveformProps {
   peaks: number[];
   durationSecs: number;
-  currentTime: number;
+  playhead: Playhead;
   trimStart: number;
   trimEnd: number;
   volume: number;
@@ -21,7 +23,7 @@ interface AudioTrackWaveformProps {
 export function AudioTrackWaveform({
   peaks,
   durationSecs,
-  currentTime,
+  playhead,
   trimStart,
   trimEnd,
   volume,
@@ -74,20 +76,20 @@ export function AudioTrackWaveform({
     ctx.clearRect(0, 0, width, height);
 
     const cs = getComputedStyle(canvas);
-    const accent = cs.getPropertyValue("--accent").trim() || "#f4f4f4";
-    const textSecondary = cs.getPropertyValue("--text-secondary").trim() || "#9c9c9c";
-    const borderSubtle = cs.getPropertyValue("--border-subtle").trim() || "#2c2c2c";
-    const warningText = cs.getPropertyValue("--warning-text").trim() || "#fbbf24";
-    const danger = cs.getPropertyValue("--danger").trim() || "#ef233c";
+    // The resolved tokens use light-dark(), which canvas cannot parse; read the raw colors.
+    const theme = document.documentElement.dataset.theme === "light" ? "light" : "dark";
+    const color = (name: string) => cs.getPropertyValue(`--${name}-${theme}`).trim();
+    const accent = color("accent");
+    const textSecondary = color("text-secondary");
+    const borderSubtle = color("border-subtle");
+    const warningText = color("warning-text");
 
     const dur = Math.max(0.01, durationSecs);
     const startFrac = Math.max(0, Math.min(1, trimStart / dur));
     const endFrac = Math.max(startFrac, Math.min(1, trimEnd / dur));
-    const playFrac = Math.max(0, Math.min(1, currentTime / dur));
 
     const startX = Math.round(startFrac * width);
     const endX = Math.round(endFrac * width);
-    const playX = Math.round(playFrac * width);
     const midY = Math.floor(height / 2);
 
     // Dimmed regions outside the trim selection
@@ -123,7 +125,6 @@ export function AudioTrackWaveform({
         const halfH = Math.max(1, Math.round(clamped * maxHalfH));
 
         const inRange = x >= startX && x <= endX;
-        const beforePlayhead = x <= playX;
 
         if (!audible) {
           ctx.fillStyle = borderSubtle;
@@ -132,9 +133,9 @@ export function AudioTrackWaveform({
         } else if (clipped) {
           ctx.fillStyle = warningText;
         } else if (solo) {
-          ctx.fillStyle = beforePlayhead ? warningText : accent;
+          ctx.fillStyle = warningText;
         } else {
-          ctx.fillStyle = beforePlayhead ? accent : textSecondary;
+          ctx.fillStyle = textSecondary;
         }
 
         ctx.fillRect(x, midY - halfH, barWidth, halfH * 2 + 1);
@@ -149,11 +150,7 @@ export function AudioTrackWaveform({
     if (endX > 0 && endX < width) {
       ctx.fillRect(Math.max(0, endX - 1), 0, 1, height);
     }
-
-    // Playhead vertical cursor
-    ctx.fillStyle = danger;
-    ctx.fillRect(Math.min(width - 2, Math.max(0, playX)), 0, 2, height);
-  }, [peaks, durationSecs, currentTime, trimStart, trimEnd, volume, audible, solo, size, themeTick]);
+  }, [peaks, durationSecs, trimStart, trimEnd, volume, audible, solo, size, themeTick]);
 
   const seekFromClientX = useCallback(
     (clientX: number) => {
@@ -201,6 +198,7 @@ export function AudioTrackWaveform({
       onPointerCancel={handlePointerUp}
     >
       <canvas ref={canvasRef} className="waveform-canvas" />
+      <PlayheadLine playhead={playhead} durationSecs={durationSecs} className="waveform-playhead" />
     </div>
   );
 }

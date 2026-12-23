@@ -30,6 +30,9 @@ minutes of gameplay in memory and writes a clip to disk the moment you press the
   seamlessly when you return.
 - **Clip library.** Cached JPEG thumbnails (hover to preview), real clip durations, game
   names in file names, and lossless keyframe-aligned trimming.
+- **Find and keep clips.** Search, filter by game, sort, rename and favorite clips. Favorites are
+  never removed by the storage limit. Deleted clips go to the Recycle Bin and can be undone.
+- **Share copies.** Make a smaller MP4 of a clip or selection that fits a 10, 50 or 500 MB limit.
 - **Quality of life.** Arm on launch, start with Windows (minimized to the tray), a save
   sound, an in-game HUD toast, an optional storage limit that deletes the oldest clips,
   and a disk-space check before every save.

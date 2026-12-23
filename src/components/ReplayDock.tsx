@@ -1,4 +1,3 @@
-import { buildAsciiMeter } from "./DitherCanvas";
 import { PixelClapper, PixelPlay, PixelStop } from "./PixelIcons";
 import { formatBytes, formatDurationCompact } from "../lib/tauri";
 import type { KloppingConfig, PipelineStatus } from "../types/klopping";
@@ -15,33 +14,22 @@ interface ReplayDockProps {
 function targetLabel(config: KloppingConfig): string {
   switch (config.captureTarget.kind) {
     case "autoFullscreen":
-      return "Auto Fullscreen";
+      return "fullscreen game";
     case "monitor":
-      return `Display ${config.captureTarget.index + 1}`;
+      return `display ${config.captureTarget.index + 1}`;
     case "window":
       return config.captureTarget.processName;
   }
 }
 
-function presetDimensions(config: KloppingConfig, status: PipelineStatus | null): string {
-  if (status?.running) {
-    return `${status.outputWidth}x${status.outputHeight}`;
-  }
-  switch (config.qualityPreset.type) {
-    case "hd720":
-      return "1280x720";
-    case "fullHd1080":
-      return "1920x1080";
-    case "qhd2k":
-      return "2560x1440";
-    case "uhd4k":
-      return "3840x2160";
-    case "native":
-      return "NATIVE";
-    case "custom":
-      return `${config.qualityPreset.width}x${config.qualityPreset.height}`;
-  }
-}
+const PRESET_LABELS: Record<KloppingConfig["qualityPreset"]["type"], string> = {
+  hd720: "720p",
+  fullHd1080: "1080p",
+  qhd2k: "1440p",
+  uhd4k: "4K",
+  native: "Native size",
+  custom: "Custom size",
+};
 
 function codecName(codec: KloppingConfig["codec"]): string {
   return codec === "hevc" ? "HEVC" : codec === "av1" ? "AV1" : "H.264";
@@ -59,11 +47,22 @@ export function ReplayDock({
   const bufferedSecs = Math.round(status?.buffer.bufferedSecs ?? 0);
   const targetSecs = status?.buffer.targetSecs ?? config.replayDurationSecs;
   const fillFraction = armed ? Math.min(1, bufferedSecs / Math.max(1, targetSecs)) : 0;
-  const fillPct = Math.round(fillFraction * 100);
-  const asciiBuffer = buildAsciiMeter(fillFraction, 12);
-  const containerLabel = (config.container ?? "mp4").toUpperCase();
-  const codecLabel = codecName(config.codec);
-  const storageLabel = status?.buffer.onDisk ? "DISK" : "RAM";
+  const headline = !armed
+    ? "Replay is off"
+    : status?.idle
+      ? "Waiting for a game"
+      : `Recording ${status?.activeApp?.replace(/\.exe$/i, "") ?? targetLabel(config)}`;
+  // Everything technical lives in one tooltip instead of on screen.
+  const details = [
+    status?.running ? `${status.outputWidth}x${status.outputHeight}` : null,
+    `${codecName(config.codec)}, ${(config.container ?? "mp4").toUpperCase()}`,
+    armed && status ? `${Math.round(status.measuredFps)} fps measured` : null,
+    armed && status
+      ? `Buffer in ${status.buffer.onDisk ? "temporary files" : "memory"}: ${formatBytes(status.buffer.memoryBytes)} of about ${formatBytes(status.buffer.estimatedFullBytes)}`
+      : null,
+  ]
+    .filter(Boolean)
+    .join("\n");
   const canSave = armed && saveState !== "saving";
 
   return (
@@ -73,71 +72,60 @@ export function ReplayDock({
       aria-label="Replay controls"
       {...({ focusgroup: "toolbar wrap" } as Record<string, string>)}
     >
-      <div className="dock-status" aria-live="polite">
-        <span className="live-badge" data-armed={armed ? "true" : "false"}>
-          <span className="live-dot" data-armed={armed ? "true" : "false"} aria-hidden="true" />
-          <span>{armed ? "REC" : "STBY"}</span>
-        </span>
+      <div className="dock-status" title={details}>
+        <span
+          className="live-dot"
+          data-armed={armed && !status?.idle ? "true" : "false"}
+          aria-hidden="true"
+        />
         <div className="dock-status-text">
-          <span className="dock-status-primary">
-            {armed
-              ? status?.idle
-                ? "Waiting for a game · recording paused"
-                : `${status?.activeApp ?? targetLabel(config)} · ${Math.round(status?.measuredFps ?? config.fps)} FPS`
-              : targetLabel(config)}
-          </span>
-          <span className="dock-status-specs mono">
-            {presetDimensions(config, status)} · {config.fps}fps · {codecLabel}/{containerLabel}
-            {armed && status ? (
-              <span
-                title={`Replay buffer ${status.buffer.onDisk ? "on disk" : "in RAM"} now / estimated when the buffer is full`}
-              >{` · ${storageLabel} ${formatBytes(status.buffer.memoryBytes)} / ~${formatBytes(status.buffer.estimatedFullBytes)}`}</span>
-            ) : null}
+          <span className="dock-status-primary" aria-live="polite">
+            {headline}
           </span>
           {armed && status?.lastError ? (
-            <span className="dock-status-error mono" role="status" title={status.lastError}>
-              ! {status.lastError}
+            <span className="dock-status-error" role="status" title={status.lastError}>
+              {status.lastError}
             </span>
-          ) : null}
+          ) : (
+            <span className="dock-status-specs">
+              {PRESET_LABELS[config.qualityPreset.type]}, {config.fps} fps
+            </span>
+          )}
         </div>
       </div>
 
-      <div className="dock-buffer">
-        <div className="dock-buffer-head mono">
-          <span>BUF [{asciiBuffer}]</span>
-          <span>
-            {armed
-              ? `${formatDurationCompact(bufferedSecs)}/${formatDurationCompact(targetSecs)}`
-              : `0s/${formatDurationCompact(targetSecs)}`}
+      {armed && (
+        <div className="dock-buffer">
+          <span className="dock-buffer-head">
+            {fillFraction >= 1
+              ? `Last ${formatDurationCompact(targetSecs)} ready`
+              : `${formatDurationCompact(bufferedSecs)} of ${formatDurationCompact(targetSecs)} ready`}
           </span>
+          <div
+            className="buffer-track"
+            role="progressbar"
+            aria-label="Replay buffer"
+            aria-valuemin={0}
+            aria-valuemax={targetSecs}
+            aria-valuenow={bufferedSecs}
+          >
+            <div className="buffer-fill" style={{ transform: `scaleX(${fillFraction})` }} />
+          </div>
         </div>
-        <div
-          className="buffer-track"
-          role="progressbar"
-          aria-label="Replay buffer fill"
-          aria-valuemin={0}
-          aria-valuemax={targetSecs}
-          aria-valuenow={armed ? bufferedSecs : 0}
-        >
-          <div className="buffer-fill" style={{ width: `${fillPct}%` }} />
-        </div>
-      </div>
+      )}
 
       <div className="dock-actions" role="group" aria-label="Capture actions">
         <button
           type="button"
-          className={`stl-btn ${armed ? "btn-live" : "btn-secondary"}`}
-          aria-pressed={armed}
+          className="stl-btn btn-secondary"
           aria-disabled={armBusy || undefined}
           onClick={() => {
             if (!armBusy) onToggleArm();
           }}
         >
-          {armed ? <PixelStop size={13} /> : <PixelPlay size={13} />}
-          <span>{armBusy ? (armed ? "Stopping" : "Arming") : armed ? "Stop" : "Arm Replay"}</span>
+          {armed ? <PixelStop size={13} className="stop-icon" /> : <PixelPlay size={13} />}
+          <span>{armBusy ? (armed ? "Stopping…" : "Starting…") : armed ? "Stop" : "Start replay"}</span>
         </button>
-
-        <span className="dock-sep" role="separator" aria-orientation="vertical" />
 
         <button
           type="button"
@@ -167,7 +155,7 @@ export function ReplayDock({
               ? "Saving…"
               : saveState === "saved"
                 ? "Saved"
-                : `Save ${formatDurationCompact(config.replayDurationSecs)}`}
+                : `Save last ${formatDurationCompact(config.replayDurationSecs)}`}
           </span>
           <kbd className="kbd-cap">{config.clipHotkey}</kbd>
         </button>

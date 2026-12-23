@@ -13,6 +13,10 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     KEY_SET_VALUE, REG_SZ,
 };
+use windows::Win32::UI::Shell::{
+    SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+    FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW,
+};
 
 /// Command-line flag passed by the startup entry so Klopping starts hidden in the tray.
 pub const MINIMIZED_FLAG: &str = "--minimized";
@@ -30,6 +34,30 @@ pub fn free_disk_bytes(path: &Path) -> Option<u64> {
     unsafe { GetDiskFreeSpaceExW(PCWSTR(p.as_ptr()), Some(&mut free), None, None) }
         .ok()
         .map(|_| free)
+}
+
+/// Move a file to the Recycle Bin. On drives without one, Windows asks before deleting it for
+/// good (`FOF_WANTNUKEWARNING`).
+pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
+    // `pFrom` is a list: each path ends with NUL and the list ends with a second NUL.
+    let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+    let flags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING;
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: flags.0 as u16,
+        ..Default::default()
+    };
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code != 0 {
+        return Err(format!("Windows could not move the file to the Recycle Bin (code {code})."));
+    }
+    // `SHFILEOPSTRUCTW` is packed on 32-bit targets, so copy the field out before using it.
+    let aborted = op.fAnyOperationsAborted;
+    if aborted.as_bool() || path.exists() {
+        return Err("The clip was not deleted.".into());
+    }
+    Ok(())
 }
 
 pub fn format_bytes(bytes: u64) -> String {

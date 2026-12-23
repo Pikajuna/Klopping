@@ -12,8 +12,6 @@ export type StudioView = "clips" | "sources" | "audio" | "settings";
 
 interface TitleBarProps {
   view: StudioView;
-  clipCount: number;
-  activeAudioCount: number;
   theme: "dark" | "light";
   onChangeView: (view: StudioView) => void;
   onToggleTheme: () => void;
@@ -21,8 +19,6 @@ interface TitleBarProps {
 
 export function TitleBar({
   view,
-  clipCount,
-  activeAudioCount,
   theme,
   onChangeView,
   onToggleTheme,
@@ -48,7 +44,6 @@ export function TitleBar({
           onClick={() => onChangeView("clips")}
         >
           <span>Clips</span>
-          <span className="nav-count">[{clipCount}]</span>
         </button>
         <button
           type="button"
@@ -65,7 +60,6 @@ export function TitleBar({
           onClick={() => onChangeView("audio")}
         >
           <span>Audio</span>
-          {activeAudioCount > 0 && <span className="nav-count">[{activeAudioCount}]</span>}
         </button>
         <button
           type="button"
@@ -82,22 +76,15 @@ export function TitleBar({
       <div className="window-controls">
         <button
           type="button"
-          className="stl-btn theme-toggle-btn"
+          className="win-btn"
           onClick={onToggleTheme}
-          aria-pressed={theme === "light"}
           aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
           title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
         >
           {theme === "dark" ? (
-            <>
-              <PixelSun size={14} />
-              <span>Light</span>
-            </>
+            <PixelSun size={16} />
           ) : (
-            <>
-              <PixelMoon size={14} />
-              <span>Dark</span>
-            </>
+            <PixelMoon size={16} />
           )}
         </button>
         <button

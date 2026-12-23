@@ -12,13 +12,14 @@ use klopping_core::clip::{
 use klopping_core::config::{
     AudioSourceConfig, AudioSourceKind, KloppingConfig, VideoCodec, VideoContainer,
 };
+use klopping_core::library::{library_file_path, ClipLibrary};
 use klopping_encoder::clip_reader::{AudioTrackMixSpec, ClipAudioAnalysis};
 use parking_lot::{Mutex, RwLock};
 use pipeline::{KloppingPipeline, PipelineStatus};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::SystemTime;
 use tauri::menu::{Menu, MenuItem};
@@ -28,6 +29,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tracing_subscriber::EnvFilter;
 
 const GB: u64 = 1024 * 1024 * 1024;
+const VOLUME_SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// Real clip durations keyed by path, invalidated when the file's size or mtime changes.
 type DurationCache = HashMap<PathBuf, (u64, SystemTime, f64)>;
@@ -45,6 +47,29 @@ pub struct AppState {
     /// Serializes audio track inspection/extraction so two calls never race on the same cache files.
     audio_analysis_lock: Mutex<()>,
     updates: updates::UpdateState,
+    library: Mutex<ClipLibrary>,
+    /// The Audio tab is open, so live levels are worth sending to the UI.
+    meters_wanted: AtomicBool,
+    /// Bumped by every volume change; only the last one in a burst writes the config file.
+    volume_save_generation: AtomicU64,
+    /// Tray menu entry that starts/stops the replay buffer.
+    tray_replay_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+}
+
+/// Tell the UI and the tray menu about the pipeline's current state.
+fn publish_status(app: &AppHandle, status: PipelineStatus) {
+    if let Some(item) = app.state::<AppState>().tray_replay_item.lock().as_ref() {
+        let _ = item.set_text(tray_replay_label(status.running));
+    }
+    let _ = app.emit("klopping://pipeline-status", status);
+}
+
+fn tray_replay_label(running: bool) -> &'static str {
+    if running {
+        "Stop Replay"
+    } else {
+        "Start Replay"
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -120,15 +145,19 @@ fn thumbnail_path(app: &AppHandle, clip: &Path) -> Option<PathBuf> {
     Some(thumbnail_dir(app)?.join(format!("{key}.jpg")))
 }
 
+const AUDIO_CACHE_VERSION: &str = "v2";
+
 fn cleanup_clip_audio_cache(app: &AppHandle, key: &str) {
     let Some(dir) = audio_cache_dir(app) else {
         return;
     };
-    let _ = std::fs::remove_file(dir.join(format!("{key}.json")));
-    for i in 0..16 {
-        let p = dir.join(format!("{key}_t{i}.m4a"));
-        if p.exists() {
-            let _ = std::fs::remove_file(p);
+    for prefix in [key.to_string(), format!("{AUDIO_CACHE_VERSION}_{key}")] {
+        let _ = std::fs::remove_file(dir.join(format!("{prefix}.json")));
+        for i in 0..16 {
+            let p = dir.join(format!("{prefix}_t{i}.m4a"));
+            if p.exists() {
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
 }
@@ -226,11 +255,11 @@ async fn update_config(
         let cfg_clone = new_config.clone();
         match tauri::async_runtime::spawn_blocking(move || pl.start(&cfg_clone)).await {
             Ok(Ok(status)) => {
-                let _ = app.emit("klopping://pipeline-status", status);
+                publish_status(&app, status);
             }
             Ok(Err(e)) => {
                 let _ = app.emit("klopping://error", format!("Replay restart failed: {e}"));
-                let _ = app.emit("klopping://pipeline-status", state.pipeline.status());
+                publish_status(&app, state.pipeline.status());
             }
             Err(e) => {
                 let _ = app.emit("klopping://error", format!("Replay restart failed: {e}"));
@@ -258,14 +287,14 @@ fn set_hotkey_capture_mode(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_capture_sources() -> Result<CaptureSourcesPayload, String> {
     let monitors = list_monitors().map_err(|e| e.to_string())?;
     let windows = list_windows().map_err(|e| e.to_string())?;
     Ok(CaptureSourcesPayload { monitors, windows })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_audio_sources(state: State<'_, AppState>) -> Result<Vec<DiscoveredAudioSource>, String> {
     // Manual Scan also wakes any offline/reconnecting capture workers immediately.
     state.pipeline.audio_mixer().reconnect_offline_devices();
@@ -277,6 +306,7 @@ fn list_audio_sources(state: State<'_, AppState>) -> Result<Vec<DiscoveredAudioS
 
 #[tauri::command]
 fn set_audio_source_gain(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     volume: f32,
@@ -287,7 +317,17 @@ fn set_audio_source_gain(
     if let Some(src) = cfg.audio_sources.iter_mut().find(|s| s.id == id) {
         src.volume = clamped;
     }
-    let _ = cfg.save();
+    drop(cfg);
+
+    // Dragging a slider sends dozens of changes; write the file once it settles.
+    let generation = state.volume_save_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(VOLUME_SAVE_DELAY).await;
+        let state = app.state::<AppState>();
+        if state.volume_save_generation.load(Ordering::SeqCst) == generation {
+            let _ = state.config.read().save();
+        }
+    });
     Ok(())
 }
 
@@ -306,7 +346,7 @@ fn set_audio_source_muted(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_audio_source_enabled(
     state: State<'_, AppState>,
     source: AudioSourceConfig,
@@ -343,15 +383,15 @@ async fn start_replay_buffer(
         .await
         .map_err(|e| format!("Replay start task failed: {e}"))?
         .map_err(|e| e.to_string())?;
-    let _ = app.emit("klopping://pipeline-status", status.clone());
+    publish_status(&app, status.clone());
     Ok(status)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn stop_replay_buffer(app: AppHandle, state: State<'_, AppState>) -> PipelineStatus {
     state.pipeline.stop();
     let status = state.pipeline.status();
-    let _ = app.emit("klopping://pipeline-status", status.clone());
+    publish_status(&app, status.clone());
     status
 }
 
@@ -362,7 +402,7 @@ fn get_pipeline_status(state: State<'_, AppState>) -> PipelineStatus {
 
 /// Estimated replay-buffer RAM for a (possibly unsaved) config, using the primary display
 /// size for the "Native" preset.
-#[tauri::command]
+#[tauri::command(async)]
 fn estimate_buffer_memory(config: KloppingConfig) -> u64 {
     let (w, h) = list_monitors()
         .ok()
@@ -409,7 +449,9 @@ fn run_storage_cleanup(app: &AppHandle, cfg: &KloppingConfig, keep: Option<&Path
     if cfg.max_storage_gb == 0 {
         return;
     }
-    let deleted = enforce_storage_limit(&cfg.output_dir, cfg.max_storage_gb as u64 * GB, keep);
+    let favorites = app.state::<AppState>().library.lock().favorites.clone();
+    let deleted =
+        enforce_storage_limit(&cfg.output_dir, cfg.max_storage_gb as u64 * GB, keep, &favorites);
     if !deleted.is_empty() {
         tracing::info!("Storage limit: deleted {} old clip(s)", deleted.len());
         let names: Vec<String> = deleted
@@ -450,7 +492,7 @@ async fn perform_save(app: &AppHandle) -> Result<ClipMetadata, String> {
             let _ = app.emit("klopping://error", e.clone());
         }
     }
-    let _ = app.emit("klopping://pipeline-status", state.pipeline.status());
+    publish_status(&app, state.pipeline.status());
     result
 }
 
@@ -475,16 +517,27 @@ fn clip_duration_cached(state: &AppState, path: &Path) -> Option<f64> {
     Some(secs)
 }
 
+/// List clips quickly. Durations not measured yet come from the file name (or are missing);
+/// the UI follows up with `probe_clip_durations`.
 #[tauri::command]
 async fn list_clips(app: AppHandle) -> Result<Vec<ClipMetadata>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let dir = state.config.read().output_dir.clone();
         let mut clips = scan_clips(&dir).map_err(|e| e.to_string())?;
-        for clip in &mut clips {
-            if let Some(secs) = clip_duration_cached(&state, Path::new(&clip.file_path)) {
-                clip.duration_hint_secs = Some(secs.round().max(1.0) as u32);
+        {
+            let durations = state.duration_cache.lock();
+            for clip in &mut clips {
+                if let Some((len, _, secs)) = durations.get(Path::new(&clip.file_path)) {
+                    if *len == clip.size_bytes {
+                        clip.duration_hint_secs = Some(secs.round().max(1.0) as u32);
+                    }
+                }
             }
+        }
+        let library = state.library.lock();
+        for clip in &mut clips {
+            library.apply(clip);
         }
         Ok(clips)
     })
@@ -492,6 +545,77 @@ async fn list_clips(app: AppHandle) -> Result<Vec<ClipMetadata>, String> {
     .map_err(|e| format!("Clip scan failed: {e}"))?
 }
 
+/// Real durations (seconds) by clip id. Opens every clip not measured yet, so it can take a
+/// while on a large folder.
+#[tauri::command]
+async fn probe_clip_durations(app: AppHandle) -> Result<HashMap<String, u32>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let dir = state.config.read().output_dir.clone();
+        let clips = scan_clips(&dir).map_err(|e| e.to_string())?;
+        Ok(clips
+            .into_iter()
+            .filter_map(|c| {
+                let secs = clip_duration_cached(&state, Path::new(&c.file_path))?;
+                Some((c.id, secs.round().max(1.0) as u32))
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| format!("Clip scan failed: {e}"))?
+}
+
+fn clip_file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+#[tauri::command(async)]
+fn set_clip_favorite(
+    state: State<'_, AppState>,
+    file_path: String,
+    favorite: bool,
+) -> Result<(), String> {
+    let path = checked_clip_path(&state, &file_path)?;
+    let mut library = state.library.lock();
+    library.set_favorite(&clip_file_name(&path), favorite);
+    library.save(&library_file_path()).map_err(|e| e.to_string())
+}
+
+/// Give a clip a display title (blank removes it). The file itself keeps its name.
+#[tauri::command(async)]
+fn set_clip_title(
+    state: State<'_, AppState>,
+    file_path: String,
+    title: String,
+) -> Result<Option<String>, String> {
+    let path = checked_clip_path(&state, &file_path)?;
+    let mut library = state.library.lock();
+    let stored = library.set_title(&clip_file_name(&path), &title);
+    library.save(&library_file_path()).map_err(|e| e.to_string())?;
+    Ok(stored)
+}
+
+/// The Audio tab turns live level updates on while it is open.
+#[tauri::command]
+fn set_meters_active(state: State<'_, AppState>, active: bool) {
+    state.meters_wanted.store(active, Ordering::Relaxed);
+}
+
+/// Whether another handle (e.g. the player) still blocks deleting this file.
+fn file_is_locked(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE_ACCESS: u32 = 0x0001_0000;
+    const SHARE_ALL: u32 = 0x7;
+    std::fs::OpenOptions::new()
+        .access_mode(DELETE_ACCESS)
+        .share_mode(SHARE_ALL)
+        .open(path)
+        .is_err_and(|e| e.raw_os_error() == Some(32))
+}
+
+/// Move a clip to the Recycle Bin and drop its cached thumbnail and audio previews.
 #[tauri::command]
 async fn delete_clip(app: AppHandle, file_path: String) -> Result<(), String> {
     let state = app.state::<AppState>();
@@ -501,26 +625,15 @@ async fn delete_clip(app: AppHandle, file_path: String) -> Result<(), String> {
 
     tauri::async_runtime::spawn_blocking(move || {
         // WebView2 may release the <video>/<audio> file handle a few milliseconds after unmount.
-        let mut last_err = None;
-        for attempt in 0..8 {
-            match std::fs::remove_file(&path) {
-                Ok(()) => {
-                    last_err = None;
-                    break;
-                }
-                Err(e) if e.raw_os_error() == Some(32) && attempt < 7 => {
-                    last_err = Some(e);
-                    std::thread::sleep(std::time::Duration::from_millis(80));
-                }
-                Err(e) => {
-                    last_err = Some(e);
-                    break;
-                }
+        let mut result = system::move_to_recycle_bin(&path);
+        for _ in 0..7 {
+            if result.is_ok() || !file_is_locked(&path) {
+                break;
             }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            result = system::move_to_recycle_bin(&path);
         }
-        if let Some(e) = last_err {
-            return Err(format!("Failed deleting clip: {e}"));
-        }
+        result.map_err(|e| format!("Failed deleting clip: {e}"))?;
         if let Some(thumb) = thumb {
             let _ = std::fs::remove_file(thumb);
         }
@@ -545,6 +658,7 @@ async fn analyze_clip_audio(
     let cache_dir = audio_cache_dir(&app)
         .ok_or_else(|| "Could not resolve audio cache directory.".to_string())?;
     let key = clip_cache_key(&clip)
+        .map(|k| format!("{AUDIO_CACHE_VERSION}_{k}"))
         .ok_or_else(|| "Could not read clip metadata for audio analysis.".to_string())?;
 
     tauri::async_runtime::spawn_blocking(move || {
@@ -610,7 +724,7 @@ fn open_clip_external(state: State<'_, AppState>, file_path: String) -> Result<(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn prepare_clip_for_playback(state: State<'_, AppState>, file_path: String) -> Result<bool, String> {
     let path = checked_clip_path(&state, &file_path)?;
     let is_isobmff = path
@@ -653,6 +767,7 @@ async fn trim_clip(
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "Klopping_clip".into());
+    let source_name = clip_file_name(&input);
     let approx = (end_secs - start_secs).round().max(1.0) as u32;
     let tag = if audio_mix.is_some() { "mix" } else { "trim" };
     let output = unique_clip_path(&dir, &format!("{stem}_{tag}_{approx}s.{ext}"));
@@ -672,15 +787,77 @@ async fn trim_clip(
     .map_err(|e| format!("Trim task failed: {e}"))?
     .map_err(|e| e.to_string())?;
 
-    let mut clip = scan_clips(&dir)
+    finish_derived_clip(&app, &source_name, &output, written_secs)
+}
+
+/// Look up a clip file just made from `source_name`, give it the same title, and apply the
+/// storage limit.
+fn finish_derived_clip(
+    app: &AppHandle,
+    source_name: &str,
+    output: &Path,
+    written_secs: f64,
+) -> Result<ClipMetadata, String> {
+    let state = app.state::<AppState>();
+    let cfg = state.config.read().clone();
+    let mut clip = scan_clips(&cfg.output_dir)
         .map_err(|e| e.to_string())?
         .into_iter()
         .find(|c| Path::new(&c.file_path) == output)
-        .ok_or_else(|| "Trimmed clip was written but could not be found.".to_string())?;
+        .ok_or_else(|| "The new clip was written but could not be found.".to_string())?;
     clip.duration_hint_secs = Some(written_secs.round().max(1.0) as u32);
-    let cfg = state.config.read().clone();
-    run_storage_cleanup(&app, &cfg, Some(&output));
+    {
+        let mut library = state.library.lock();
+        if let Some(title) = library.titles.get(source_name).cloned() {
+            library.set_title(&clip.file_name, &title);
+            let _ = library.save(&library_file_path());
+        }
+        library.apply(&mut clip);
+    }
+    run_storage_cleanup(app, &cfg, Some(output));
     Ok(clip)
+}
+
+/// Re-encode part of a clip into a new MP4 of at most `max_mb`, for upload limits.
+#[tauri::command]
+async fn export_clip_for_sharing(
+    app: AppHandle,
+    file_path: String,
+    start_secs: f64,
+    end_secs: f64,
+    max_mb: u32,
+) -> Result<ClipMetadata, String> {
+    let state = app.state::<AppState>();
+    let input = checked_clip_path(&state, &file_path)?;
+    let dir = state.config.read().output_dir.clone();
+    let source_name = clip_file_name(&input);
+    let stem = input
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Klopping_clip".into());
+    let max_mb = max_mb.clamp(1, 2000);
+    let output = unique_clip_path(&dir, &format!("{stem}_share-{max_mb}MB.mp4"));
+
+    let out_clone = output.clone();
+    let progress_app = app.clone();
+    let written_secs = tauri::async_runtime::spawn_blocking(move || {
+        let _priority = pipeline::BelowNormalPriority::enter();
+        klopping_encoder::share_export::export_for_sharing(
+            &input,
+            &out_clone,
+            start_secs,
+            end_secs,
+            max_mb as u64 * 1024 * 1024,
+            &mut |fraction| {
+                let _ = progress_app.emit("klopping://export-progress", fraction);
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("Export task failed: {e}"))?
+    .map_err(|e| e.to_string())?;
+
+    finish_derived_clip(&app, &source_name, &output, written_secs)
 }
 
 fn register_clip_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
@@ -758,7 +935,7 @@ fn show_main_window(app: &AppHandle) {
         let _ = w.show();
         let _ = w.set_focus();
         let status = app.state::<AppState>().pipeline.status();
-        let _ = app.emit("klopping://pipeline-status", status);
+        publish_status(&app, status);
     }
 }
 
@@ -786,6 +963,10 @@ pub fn run() {
         thumbnail_lock: Mutex::new(()),
         audio_analysis_lock: Mutex::new(()),
         updates: updates::UpdateState::default(),
+        library: Mutex::new(ClipLibrary::load(&library_file_path())),
+        meters_wanted: AtomicBool::new(false),
+        volume_save_generation: AtomicU64::new(0),
+        tray_replay_item: Mutex::new(None),
     };
 
     tauri::Builder::default()
@@ -805,6 +986,8 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.hide();
                     let app = window.app_handle();
+                    // Stops clip playback; otherwise its sound would keep going from the tray.
+                    let _ = app.emit("klopping://window-hidden", ());
                     let state = app.state::<AppState>();
                     if state.hotkey_paused.swap(false, Ordering::SeqCst) {
                         let current = state.config.read().clip_hotkey.clone();
@@ -856,7 +1039,7 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     match tauri::async_runtime::spawn_blocking(move || pl.start(&cfg)).await {
                         Ok(Ok(status)) => {
-                            let _ = handle.emit("klopping://pipeline-status", status);
+                            publish_status(&handle, status);
                         }
                         Ok(Err(e)) => {
                             tracing::warn!("Auto-start of replay buffer failed: {e}");
@@ -874,7 +1057,15 @@ pub fn run() {
             let show_item = MenuItem::with_id(app, "show", "Open Klopping", true, None::<&str>)?;
             let clip_item = MenuItem::with_id(app, "clip", "Save Instant Clip", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit Klopping", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &clip_item, &quit_item])?;
+            let replay_item = MenuItem::with_id(
+                app,
+                "toggle-replay",
+                tray_replay_label(pipeline.is_running()),
+                true,
+                None::<&str>,
+            )?;
+            let menu = Menu::with_items(app, &[&show_item, &clip_item, &replay_item, &quit_item])?;
+            *app.state::<AppState>().tray_replay_item.lock() = Some(replay_item);
 
             if let Some(icon) = app.default_window_icon().cloned() {
                 let _ = TrayIconBuilder::new()
@@ -892,7 +1083,24 @@ pub fn run() {
                                 let _ = perform_save(&h).await;
                             });
                         }
+                        "toggle-replay" => {
+                            let h = app.clone();
+                            tauri::async_runtime::spawn_blocking(move || {
+                                let state = h.state::<AppState>();
+                                if state.pipeline.is_running() {
+                                    state.pipeline.stop();
+                                } else {
+                                    let cfg = state.config.read().clone();
+                                    if let Err(e) = state.pipeline.start(&cfg) {
+                                        let _ = h.emit("klopping://error", e.to_string());
+                                    }
+                                }
+                                publish_status(&h, state.pipeline.status());
+                            });
+                        }
                         "quit" => {
+                            // A volume change may still be waiting for its delayed save.
+                            let _ = app.state::<AppState>().config.read().save();
                             app.state::<AppState>().audio_monitor.lock().take();
                             app.state::<AppState>().pipeline.stop();
                             app.exit(0);
@@ -1014,11 +1222,13 @@ pub fn run() {
                     if !window_visible {
                         continue;
                     }
-                    if !pl.is_running() {
-                        pl.audio_mixer().poll_meters_when_idle();
+                    // Levels are only shown on the Audio tab.
+                    if handle.state::<AppState>().meters_wanted.load(Ordering::Relaxed) {
+                        if !pl.is_running() {
+                            pl.audio_mixer().poll_meters_when_idle();
+                        }
+                        let _ = handle.emit("klopping://audio-meters", pl.meter_snapshot());
                     }
-                    let meters = pl.meter_snapshot();
-                    let _ = handle.emit("klopping://audio-meters", meters);
                     if tick % 12 == 0 {
                         let status = pl.status();
                         let _ = handle.emit("klopping://pipeline-status", status);
@@ -1045,6 +1255,10 @@ pub fn run() {
             estimate_buffer_memory,
             save_clip,
             list_clips,
+            probe_clip_durations,
+            set_clip_favorite,
+            set_clip_title,
+            set_meters_active,
             delete_clip,
             open_output_folder,
             reveal_clip_in_explorer,
@@ -1052,6 +1266,7 @@ pub fn run() {
             prepare_clip_for_playback,
             analyze_clip_audio,
             trim_clip,
+            export_clip_for_sharing,
             get_encoder_support,
             get_clip_thumbnail,
             updates::check_for_update,

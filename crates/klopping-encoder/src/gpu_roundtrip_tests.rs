@@ -126,6 +126,24 @@ fn hardware_encode_mux_and_decode_roundtrip() {
         let written = clip_reader::trim_clip(&mp4, &trimmed, 1.0, 2.5, VideoContainer::Mp4)
             .unwrap_or_else(|e| panic!("{codec:?} trim: {e}"));
         assert!(written > 0.5, "{codec:?} trimmed {written}s");
+
+        if codec == VideoCodec::H264 {
+            // A 2-second part of the clip must fit 300 KB and still decode to the same colour.
+            let shared = dir.join("shared.mp4");
+            let limit = 300 * 1024;
+            let mut last = 0.0;
+            crate::share_export::export_for_sharing(&mp4, &shared, 0.5, 2.5, limit, &mut |p| last = p)
+                .expect("share export");
+            assert!(std::fs::metadata(&shared).unwrap().len() <= limit);
+            assert_eq!(last, 1.0);
+            let dur = clip_reader::probe_duration_secs(&shared).expect("probe shared");
+            assert!((1.6..=2.4).contains(&dur), "shared duration {dur}");
+            let frame = thumbnail::decode_frame(&shared, 0.5).expect("decode shared");
+            let center = ((frame.height / 2 * frame.width + frame.width / 2) * 4) as usize;
+            for (got, want) in frame.bgra[center..center + 3].iter().zip(COLOR) {
+                assert!((*got as i32 - want as i32).abs() <= 20, "shared colour {got} vs {want}");
+            }
+        }
         tested += 1;
     }
 

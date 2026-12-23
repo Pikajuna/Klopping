@@ -12,7 +12,7 @@
   border-radius: var(--stl-radius-xs);
   border: 1px solid var(--border-strong);
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   letter-spacing: 0.02em;
   cursor: pointer;
@@ -222,13 +222,10 @@ dialog.studio-dialog:modal {
   overscroll-behavior: contain;
 }
 
-dialog.studio-dialog.studio-dialog--delete {
-  margin: auto auto 92px auto;
-  max-width: min(336px, 88vw);
-}
-
 /* Native [popover="auto"] context menu animation (modern-web-guidance: menu) */
 .clip-context-popover {
+  position: fixed;
+  inset: auto;
   margin: 0;
   padding: 0;
   border: 2px solid var(--border-strong);
@@ -237,22 +234,6 @@ dialog.studio-dialog.studio-dialog--delete {
   color: var(--text-primary);
   box-shadow: var(--stl-shadow-3), var(--stl-specular);
   overflow: visible;
-}
-
-@supports (position-area: block-end) {
-  .clip-context-popover {
-    position-area: block-end span-inline-end;
-    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
-    inset: auto;
-  }
-}
-
-@supports not (position-area: block-end) {
-  .clip-context-popover {
-    position: fixed;
-    inset: auto;
-    margin: 0;
-  }
 }
 
 @media (prefers-reduced-motion: no-preference) {

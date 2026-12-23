@@ -740,6 +740,8 @@ impl KloppingPipeline {
             format: config.container.label().to_string(),
             duration_hint_secs: Some(rounded_secs),
             game_name: app_name.as_deref().and_then(sanitize_app_tag),
+            title: None,
+            favorite: false,
         })
     }
 }
