@@ -13,10 +13,11 @@ import {
 } from "../lib/clips";
 import type { ClipMetadata } from "../types/klopping";
 
-/** Rounded to whole MB: cards are for scanning, the header has the exact size. */
+/** Rounded: cards are for scanning, the header has the exact size. */
 function formatSize(bytes: number): string {
   const mb = bytes / 1024 ** 2;
-  return mb >= 1 && mb < 1000 ? `${Math.round(mb)} MB` : formatBytes(bytes);
+  if (mb < 1) return formatBytes(bytes);
+  return mb < 1000 ? `${Math.round(mb)} MB` : `${(mb / 1024).toFixed(1)} GB`;
 }
 
 /** Hover this long before a preview starts, so moving across the list opens no videos. */

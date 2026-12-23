@@ -538,7 +538,7 @@ export function ClipTimelineDock({
             ) : (
               trackCount > 1 && (
                 <p className="tracks-footer-hint">
-                  Master is the full mix. It starts muted here so you don't hear everything twice.
+                  The first track is the full mix. It starts muted so you don't hear everything twice.
                 </p>
               )
             )}

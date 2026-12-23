@@ -653,9 +653,10 @@ input[type="range"].studio-slider.transport-volume {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 196px;
+  max-height: max(196px, 36vh);
   overflow-y: auto;
-  padding-right: 2px;
+  /* A scrollbar would make the waveforms narrower than the scrub bar above them. */
+  scrollbar-width: none;
 }
 
 .track-lane-row {
