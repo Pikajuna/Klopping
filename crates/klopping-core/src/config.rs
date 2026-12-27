@@ -60,7 +60,8 @@ impl QualityPreset {
             0..=35 => 0.72,
             36..=65 => 1.0,
             66..=125 => 1.45,
-            _ => 1.65,
+            126..=155 => 1.65,
+            _ => 1.9,
         };
         ((base_60 as f64) * fps_factor).round() as u32
     }
@@ -244,7 +245,7 @@ pub struct KloppingConfig {
     #[serde(default = "default_true")]
     pub auto_start_buffer: bool,
     /// Launch Klopping (minimized to tray) when the user signs in to Windows.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub launch_on_startup: bool,
     /// Play a short confirmation sound when a clip is saved.
     #[serde(default = "default_true")]
@@ -291,7 +292,7 @@ impl Default for KloppingConfig {
             auto_enable_audio_outputs: true,
             clear_buffer_after_save: true,
             auto_start_buffer: true,
-            launch_on_startup: false,
+            launch_on_startup: true,
             play_save_sound: true,
             max_storage_gb: 0,
             keyframe_interval_secs: 1,
@@ -300,6 +301,8 @@ impl Default for KloppingConfig {
     }
 }
 
+pub const MIN_FPS: u32 = 15;
+pub const MAX_FPS: u32 = 240;
 pub const MIN_REPLAY_DURATION_SECS: u32 = 5;
 pub const MAX_REPLAY_DURATION_SECS: u32 = 1800;
 
@@ -309,12 +312,7 @@ impl KloppingConfig {
         self.config_version = CURRENT_CONFIG_VERSION;
         self.max_storage_gb = self.max_storage_gb.min(MAX_STORAGE_LIMIT_GB);
         self.keyframe_interval_secs = self.keyframe_interval_secs.clamp(1, 2);
-        self.fps = match self.fps {
-            0..=45 => 30,
-            46..=90 => 60,
-            91..=132 => 120,
-            _ => 144,
-        };
+        self.fps = self.fps.clamp(MIN_FPS, MAX_FPS);
         self.replay_duration_secs = self
             .replay_duration_secs
             .clamp(MIN_REPLAY_DURATION_SECS, MAX_REPLAY_DURATION_SECS);
@@ -501,10 +499,32 @@ mod tests {
             ..Default::default()
         };
         cfg.normalize();
-        assert_eq!(cfg.fps, 120);
+        assert_eq!(cfg.fps, 118);
         assert_eq!(cfg.replay_duration_secs, MAX_REPLAY_DURATION_SECS);
         assert_eq!(cfg.clip_hotkey, "Alt+F10");
         assert_eq!(cfg.audio_sources[0].volume, 2.0);
+    }
+
+    #[test]
+    fn clamps_custom_fps_to_supported_range() {
+        let mut low = KloppingConfig { fps: 5, ..Default::default() };
+        low.normalize();
+        assert_eq!(low.fps, MIN_FPS);
+
+        let mut custom = KloppingConfig { fps: 90, ..Default::default() };
+        custom.normalize();
+        assert_eq!(custom.fps, 90);
+
+        let mut high = KloppingConfig { fps: 500, ..Default::default() };
+        high.normalize();
+        assert_eq!(high.fps, MAX_FPS);
+    }
+
+    #[test]
+    fn defaults_enable_startup_and_auto_replay() {
+        let cfg = KloppingConfig::default();
+        assert!(cfg.auto_start_buffer);
+        assert!(cfg.launch_on_startup);
     }
 
     #[test]
@@ -535,7 +555,7 @@ mod tests {
         assert!(cfg.clear_buffer_after_save);
         assert!(cfg.auto_enable_audio_outputs);
         assert!(cfg.auto_start_buffer);
-        assert!(!cfg.launch_on_startup);
+        assert!(cfg.launch_on_startup);
         assert_eq!(cfg.max_storage_gb, 0);
         assert_eq!(cfg.keyframe_interval_secs, 1);
         assert_eq!(cfg.buffer_storage, BufferStorage::Auto);

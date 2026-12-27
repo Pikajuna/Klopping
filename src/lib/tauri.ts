@@ -102,6 +102,26 @@ export function normalizeSearch(raw: string): string {
   return raw.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
+export const MIN_FPS = 15;
+export const MAX_FPS = 240;
+
+/**
+ * Postel's Law framerate parser: accepts "90", "90fps", "90 fps", "165 Hz", " 75 ".
+ * Returns clamped integer fps [15, 240] or null if unparseable or non-positive.
+ */
+export function parseCustomFps(raw: string): number | null {
+  const clean = raw.trim().toLowerCase();
+  if (!clean) return null;
+
+  const match = clean.match(/^(\d+(?:\.\d+)?)\s*(?:fps|hz)?$/);
+  if (!match) return null;
+
+  const value = Math.round(Number(match[1]));
+  if (!Number.isFinite(value) || value <= 0) return null;
+
+  return Math.min(MAX_FPS, Math.max(MIN_FPS, value));
+}
+
 export const MIN_REPLAY_SECS = 5;
 export const MAX_REPLAY_SECS = 1800;
 

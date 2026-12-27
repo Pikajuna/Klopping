@@ -1,11 +1,19 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { DitherCanvas } from "./DitherCanvas";
 import { SettingsBackdrop } from "./SettingsBackdrop";
 import { PixelFolder } from "./PixelIcons";
 import { ToggleRow } from "./PixelSwitch";
 import { HotkeyRecorder } from "./HotkeyRecorder";
 import { UpdatesRow } from "./UpdatesRow";
-import { api, formatBytes, formatDurationCompact, parseDurationSecs } from "../lib/tauri";
+import {
+  api,
+  formatBytes,
+  formatDurationCompact,
+  MAX_FPS,
+  MIN_FPS,
+  parseCustomFps,
+  parseDurationSecs,
+} from "../lib/tauri";
 import type {
   BufferStorage,
   EncoderSupport,
@@ -109,7 +117,8 @@ function useBufferEstimate(config: KloppingConfig): number | null {
 
 function calcAutoMbps(presetType: QualityPreset["type"], fps: number, codec: VideoCodec): number {
   const base = PRESETS.find((p) => p.preset.type === presetType)?.baseMbps ?? 20;
-  const factor = fps <= 35 ? 0.72 : fps <= 65 ? 1.0 : fps <= 125 ? 1.45 : 1.65;
+  const factor =
+    fps <= 35 ? 0.72 : fps <= 65 ? 1.0 : fps <= 125 ? 1.45 : fps <= 155 ? 1.65 : 1.9;
   // AV1 reaches the same quality with less bitrate (matches the backend's codec factor).
   const codecFactor = codec === "av1" ? 0.7 : 1.0;
   return Math.round(base * factor * codecFactor);
@@ -127,6 +136,13 @@ export function QualityPresetPanel({
   const bufferStorage: BufferStorage = config.bufferStorage ?? "auto";
   const keyframeSecs = config.keyframeIntervalSecs ?? 1;
   const currentContainer: VideoContainer = config.container ?? "mp4";
+  const isPresetFps = FPS_OPTIONS.includes(config.fps);
+  const [customFpsText, setCustomFpsText] = useState(isPresetFps ? "" : String(config.fps));
+  const [customFpsError, setCustomFpsError] = useState(false);
+  const [customFpsSaved, setCustomFpsSaved] = useState(false);
+  const skipFpsBlurCommitRef = useRef(false);
+  const customFpsSavedTimerRef = useRef<number | null>(null);
+  const customFpsInputRef = useRef<HTMLInputElement>(null);
   const isPresetDuration = DURATION_OPTIONS.some((d) => d.secs === config.replayDurationSecs);
   const [customDurationText, setCustomDurationText] = useState(
     isPresetDuration ? "" : formatDurationCompact(config.replayDurationSecs),
@@ -151,6 +167,58 @@ export function QualityPresetPanel({
     setStorageText(gb ? String(gb) : "");
     if (gb !== config.maxStorageGb) {
       void onUpdateConfig({ ...config, maxStorageGb: gb });
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (customFpsSavedTimerRef.current !== null) {
+        window.clearTimeout(customFpsSavedTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const matchesPreset = FPS_OPTIONS.includes(config.fps);
+    setCustomFpsText(matchesPreset ? "" : String(config.fps));
+    setCustomFpsError(false);
+  }, [config.fps]);
+
+  const commitCustomFps = (fromSubmit = false) => {
+    const trimmed = customFpsText.trim();
+    if (!trimmed) {
+      setCustomFpsError(false);
+      if (!FPS_OPTIONS.includes(config.fps)) {
+        setCustomFpsText(String(config.fps));
+      }
+      return;
+    }
+    const parsed = parseCustomFps(trimmed);
+    if (parsed === null) {
+      setCustomFpsError(true);
+      if (fromSubmit) {
+        customFpsInputRef.current?.focus();
+      }
+      return;
+    }
+    setCustomFpsError(false);
+    setCustomFpsText(FPS_OPTIONS.includes(parsed) ? "" : String(parsed));
+    if (parsed !== config.fps) {
+      void onUpdateConfig({ ...config, fps: parsed });
+      if (!FPS_OPTIONS.includes(parsed)) {
+        if (customFpsSavedTimerRef.current !== null) {
+          window.clearTimeout(customFpsSavedTimerRef.current);
+        }
+        setCustomFpsSaved(true);
+        customFpsSavedTimerRef.current = window.setTimeout(() => {
+          customFpsSavedTimerRef.current = null;
+          setCustomFpsSaved(false);
+        }, 320);
+      }
+    }
+    if (fromSubmit) {
+      skipFpsBlurCommitRef.current = true;
+      customFpsInputRef.current?.blur();
     }
   };
 
@@ -231,7 +299,19 @@ export function QualityPresetPanel({
 
             <div className="pref-row">
               <div className="pref-label-group">
-                <span className="pref-label">Framerate</span>
+                <label htmlFor="custom-fps-input" className="pref-label">
+                  Framerate
+                </label>
+                <span
+                  id="custom-fps-hint"
+                  className="pref-hint mono"
+                  data-tone={customFpsError ? "warning" : undefined}
+                  role={customFpsError ? "alert" : undefined}
+                >
+                  {customFpsError
+                    ? `Error: Enter a framerate from ${MIN_FPS} to ${MAX_FPS} fps.`
+                    : `Active: ${config.fps} fps · Custom: ${MIN_FPS}–${MAX_FPS}`}
+                </span>
               </div>
               <div className="segmented" role="group" aria-label="Framerate">
                 {FPS_OPTIONS.map((fps) => (
@@ -240,11 +320,76 @@ export function QualityPresetPanel({
                     type="button"
                     className="stl-btn seg-btn mono"
                     aria-pressed={config.fps === fps}
-                    onClick={() => onUpdateConfig({ ...config, fps })}
+                    onPointerDown={() => {
+                      skipFpsBlurCommitRef.current = true;
+                    }}
+                    onClick={() => {
+                      skipFpsBlurCommitRef.current = false;
+                      setCustomFpsError(false);
+                      setCustomFpsText("");
+                      void onUpdateConfig({ ...config, fps });
+                    }}
                   >
                     {fps}
                   </button>
                 ))}
+                <form
+                  className="seg-custom-form"
+                  onClick={() => customFpsInputRef.current?.focus()}
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    commitCustomFps(true);
+                  }}
+                >
+                  <input
+                    ref={customFpsInputRef}
+                    id="custom-fps-input"
+                    name="customFps"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    enterKeyHint="done"
+                    maxLength={8}
+                    className="seg-input mono"
+                    data-active={!isPresetFps ? "true" : "false"}
+                    data-state={
+                      customFpsError ? "error" : customFpsSaved ? "saved" : "idle"
+                    }
+                    aria-invalid={customFpsError ? "true" : "false"}
+                    aria-describedby="custom-fps-hint"
+                    placeholder="Custom"
+                    value={customFpsText}
+                    onFocus={(e) => {
+                      if (!isPresetFps) {
+                        e.currentTarget.select();
+                      }
+                    }}
+                    onChange={(e) => {
+                      setCustomFpsText(e.target.value);
+                      if (customFpsError) setCustomFpsError(false);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing) return;
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        skipFpsBlurCommitRef.current = true;
+                        setCustomFpsError(false);
+                        setCustomFpsText(isPresetFps ? "" : String(config.fps));
+                        e.currentTarget.blur();
+                      }
+                    }}
+                    onBlur={() => {
+                      if (skipFpsBlurCommitRef.current) {
+                        skipFpsBlurCommitRef.current = false;
+                        return;
+                      }
+                      commitCustomFps(false);
+                    }}
+                  />
+                </form>
               </div>
             </div>
 

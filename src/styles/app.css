@@ -1513,6 +1513,80 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
   color: var(--text-secondary);
 }
 
+/* Editable last segment for custom framerate entry (Law 14: 44px vertical hit area) */
+.seg-custom-form {
+  display: inline-flex;
+  align-items: center;
+  position: relative;
+  padding: 3px 0;
+  margin: -3px 0;
+  cursor: text;
+}
+
+.seg-input {
+  width: 78px;
+  min-height: 38px;
+  padding: 0 8px;
+  border-radius: var(--stl-radius-xs);
+  border: 1px dashed var(--border-subtle);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 700;
+  text-align: center;
+  cursor: text;
+  transition:
+    background-color var(--stl-dur-fast) var(--stl-ease-out),
+    border-color var(--stl-dur-fast) var(--stl-ease-out),
+    color var(--stl-dur-fast) var(--stl-ease-out),
+    transform var(--stl-dur-instant) var(--stl-ease-spring);
+}
+
+.seg-input::placeholder {
+  color: var(--text-secondary);
+  opacity: 1;
+}
+
+.seg-input:hover {
+  color: var(--text-primary);
+  background: var(--surface-hover);
+  border-style: solid;
+  border-color: var(--border-strong);
+}
+
+.seg-input:focus {
+  background: var(--surface-1);
+  border-style: solid;
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.seg-input[data-active="true"]:not(:focus) {
+  background: var(--accent);
+  border-style: solid;
+  border-color: var(--accent);
+  color: var(--accent-contrast);
+}
+
+.seg-input[data-active="true"]:not(:focus):hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.seg-input[data-state="error"] {
+  border-style: solid;
+  border-color: var(--danger);
+  color: var(--danger);
+  background: var(--surface-1);
+}
+
+@media (pointer: coarse) {
+  .seg-input {
+    min-height: var(--stl-hit-coarse);
+    width: 86px;
+  }
+}
+
 /* ==================== Audio Mixer Rows + ASCII VU Meters ==================== */
 .mixer-toolbar {
   display: flex;
