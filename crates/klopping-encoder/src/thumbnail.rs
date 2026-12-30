@@ -13,7 +13,7 @@ use std::path::Path;
 use windows::core::{Interface, GUID, PCWSTR, PROPVARIANT};
 use windows::Win32::Foundation::GENERIC_WRITE;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng, GUID_WICPixelFormat24bppBGR,
     IWICBitmapFrameEncode, IWICImagingFactory, WICBitmapEncoderNoCache,
 };
 use windows::Win32::Media::MediaFoundation::{
@@ -25,6 +25,8 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::StructuredStorage::IPropertyBag2;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::UI::Shell::SHDefExtractIconW;
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
 
 fn map(step: &'static str) -> impl Fn(windows::core::Error) -> KloppingError {
     move |e| KloppingError::Encoder(format!("Thumbnail: {step} failed: {e}"))
@@ -168,7 +170,12 @@ fn downscale_to_bgr(frame: &Frame, out_w: u32, out_h: u32) -> Vec<u8> {
     out
 }
 
-fn write_jpeg(path: &Path, width: u32, height: u32, bgr: &[u8]) -> Result<()> {
+/// Create the image file `path` and let `write` fill its only frame.
+fn write_image(
+    path: &Path,
+    container: &GUID,
+    write: impl FnOnce(&IWICImagingFactory, &IWICBitmapFrameEncode) -> Result<()>,
+) -> Result<()> {
     let target = wide(path);
     unsafe {
         let factory: IWICImagingFactory =
@@ -179,8 +186,8 @@ fn write_jpeg(path: &Path, width: u32, height: u32, bgr: &[u8]) -> Result<()> {
             .InitializeFromFilename(PCWSTR(target.as_ptr()), GENERIC_WRITE.0)
             .map_err(map("open output"))?;
         let encoder = factory
-            .CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())
-            .map_err(map("create JPEG encoder"))?;
+            .CreateEncoder(container, std::ptr::null())
+            .map_err(map("create image encoder"))?;
         encoder
             .Initialize(&stream, WICBitmapEncoderNoCache)
             .map_err(map("init encoder"))?;
@@ -191,16 +198,61 @@ fn write_jpeg(path: &Path, width: u32, height: u32, bgr: &[u8]) -> Result<()> {
             .map_err(map("create frame"))?;
         let frame = frame.ok_or_else(|| KloppingError::Encoder("Thumbnail: no WIC frame".into()))?;
         frame.Initialize(props.as_ref()).map_err(map("init frame"))?;
+        write(&factory, &frame)?;
+        frame.Commit().map_err(map("commit frame"))?;
+        encoder.Commit().map_err(map("commit image"))?;
+    }
+    Ok(())
+}
+
+fn write_jpeg(path: &Path, width: u32, height: u32, bgr: &[u8]) -> Result<()> {
+    write_image(path, &GUID_ContainerFormatJpeg, |_, frame| unsafe {
         frame.SetSize(width, height).map_err(map("set size"))?;
         let mut format = GUID_WICPixelFormat24bppBGR;
         frame.SetPixelFormat(&mut format).map_err(map("set pixel format"))?;
         frame
             .WritePixels(height, width * 3, bgr)
-            .map_err(map("write pixels"))?;
-        frame.Commit().map_err(map("commit frame"))?;
-        encoder.Commit().map_err(map("commit image"))?;
+            .map_err(map("write pixels"))
+    })
+}
+
+/// Save through a temporary file, so a failed write never leaves half an image behind.
+fn save_atomically(out: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent)?;
     }
+    let tmp = crate::mp4_writer::part_path(out);
+    if let Err(e) = write(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, out)?;
     Ok(())
+}
+
+/// Save the icon of the program `exe` as a PNG of `size` x `size` pixels.
+pub fn save_app_icon(exe: &Path, out: &Path, size: u16) -> Result<()> {
+    init_media_foundation()?;
+    let source = wide(exe);
+    let mut icon = HICON::default();
+    unsafe {
+        SHDefExtractIconW(PCWSTR(source.as_ptr()), 0, 0, Some(&mut icon), None, size as u32)
+            .ok()
+            .map_err(map("read app icon"))?;
+    }
+    if icon.is_invalid() {
+        return Err(KloppingError::Encoder("The app has no icon".into()));
+    }
+    let saved = save_atomically(out, |tmp| {
+        write_image(tmp, &GUID_ContainerFormatPng, |factory, frame| unsafe {
+            let bitmap = factory.CreateBitmapFromHICON(icon).map_err(map("convert icon"))?;
+            frame.WriteSource(&bitmap, std::ptr::null()).map_err(map("write icon"))
+        })
+    });
+    unsafe {
+        let _ = DestroyIcon(icon);
+    }
+    saved
 }
 
 /// Write a JPEG thumbnail (at most `max_width` wide) of the frame in the middle of `clip`.
@@ -209,16 +261,7 @@ pub fn generate_thumbnail(clip: &Path, out: &Path, max_width: u32) -> Result<()>
     let out_w = frame.width.min(max_width.max(16));
     let out_h = ((frame.height as u64 * out_w as u64) / frame.width as u64).max(1) as u32;
     let bgr = downscale_to_bgr(&frame, out_w, out_h);
-    if let Some(parent) = out.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = crate::mp4_writer::part_path(out);
-    if let Err(e) = write_jpeg(&tmp, out_w, out_h, &bgr) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    std::fs::rename(&tmp, out)?;
-    Ok(())
+    save_atomically(out, |tmp| write_jpeg(tmp, out_w, out_h, &bgr))
 }
 
 #[cfg(test)]
@@ -234,6 +277,21 @@ mod tests {
             bgra: vec![0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255],
         };
         assert_eq!(downscale_to_bgr(&frame, 1, 1), vec![127, 127, 127]);
+    }
+
+    #[test]
+    fn saves_an_app_icon_as_png() {
+        let out = std::env::temp_dir().join(format!("klopping-icon-{}.png", std::process::id()));
+        let windows = std::env::var("SystemRoot").unwrap();
+        save_app_icon(&Path::new(&windows).join("explorer.exe"), &out, 64).expect("icon is saved");
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(&bytes[1..4], b"PNG");
+        // Width and height from the PNG header.
+        assert_eq!((bytes[19], bytes[23]), (64, 64));
+        std::fs::remove_file(&out).unwrap();
+
+        assert!(save_app_icon(Path::new("C:\\missing.exe"), &out, 64).is_err());
+        assert!(!out.exists());
     }
 
     #[test]

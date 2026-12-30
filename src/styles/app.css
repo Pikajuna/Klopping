@@ -1191,6 +1191,122 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
   color: var(--accent-contrast);
 }
 
+.game-icon {
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  object-fit: contain;
+}
+
+.game-icon--none {
+  display: grid;
+  place-items: center;
+  background: var(--surface-3);
+  color: var(--text-primary);
+  font-size: 16px;
+  font-weight: 800;
+}
+
+/* Lists of the library filters, drawn by the page so that they can hold icons */
+@supports (appearance: base-select) {
+  .rail-select,
+  .rail-select::picker(select) {
+    appearance: base-select;
+    border-radius: 0;
+  }
+
+  .rail-select {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .rail-select > button {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .rail-select > button .game-icon {
+    width: 24px;
+    height: 24px;
+  }
+
+  .rail-select-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .rail-select::picker-icon {
+    content: "";
+    flex-shrink: 0;
+    width: 7px;
+    height: 7px;
+    margin: -4px 3px 0 auto;
+    border: solid currentColor;
+    border-width: 0 2px 2px 0;
+    transform: rotate(45deg);
+  }
+
+  .rail-select::picker(select) {
+    min-width: max(anchor-size(width), 184px);
+    max-height: min(560px, 75vh);
+    margin-top: 4px;
+    padding: 4px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-1);
+    color: var(--text-primary);
+    box-shadow: var(--shadow-float);
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+
+  .rail-select:has(.game-icon)::picker(select) {
+    min-width: 320px;
+  }
+
+  .rail-select option {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 48px;
+    padding: 0 12px;
+    font-size: 16px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color var(--stl-dur-instant) var(--stl-ease-out);
+  }
+
+  .rail-select option::checkmark {
+    order: 1;
+    margin-left: auto;
+  }
+
+  .rail-select option:is(:hover, :focus-visible) {
+    background: var(--surface-hover);
+  }
+
+  .rail-select option:focus-visible {
+    outline: 2px solid var(--stl-focus-color);
+    outline-offset: -2px;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .rail-select:open::picker(select) {
+      animation: klop-list-in var(--stl-dur-fast) var(--stl-ease-out);
+    }
+  }
+}
+
+@keyframes klop-list-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+}
+
 .clip-list {
   padding: 0 16px 12px;
 }

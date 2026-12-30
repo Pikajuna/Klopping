@@ -49,6 +49,10 @@ const VOLUME_KEY = "player-volume";
 const ANALYZE_DELAY_MS = 200;
 /** How often playing tracks are checked for drift against the video. */
 const SYNC_INTERVAL_MS = 200;
+/** Drift allowed while playing; smaller corrections would be heard more than the drift. */
+const DRIFT_TOLERANCE_SECS = 0.08;
+/** Drift allowed when tracks start, where a correction is not heard. */
+const START_TOLERANCE_SECS = 0.02;
 
 function readStoredVolume(): number {
   try {
@@ -261,14 +265,24 @@ export function useClipAudioEngine(
 
     let syncTimer = 0;
 
-    const syncTimes = (force = false) => {
+    // False while the picture waits for a seek or for data. Its clock stands still then, so
+    // tracks left playing would be pulled back to the same moment over and over.
+    const isAdvancing = () =>
+      !video.paused &&
+      !video.ended &&
+      !video.seeking &&
+      video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA;
+
+    const syncTimes = (tolerance: number) => {
       const t = video.currentTime;
-      for (const node of nodesRef.current) {
-        const dur = node.el.duration;
+      for (const { el } of nodesRef.current) {
+        // A track that is still seeking reports its target; correcting it restarts the seek.
+        if (el.seeking) continue;
+        const dur = el.duration;
         const clamped = Number.isFinite(dur) ? Math.min(t, Math.max(0, dur - 0.02)) : t;
-        if (force || Math.abs(node.el.currentTime - clamped) > 0.08) {
+        if (Math.abs(el.currentTime - clamped) > tolerance) {
           try {
-            node.el.currentTime = clamped;
+            el.currentTime = clamped;
           } catch {
             // Ignore seek before metadata loaded
           }
@@ -276,28 +290,44 @@ export function useClipAudioEngine(
       }
     };
 
+    const pauseTracks = () => {
+      for (const node of nodesRef.current) node.el.pause();
+    };
+
+    const follow = (tolerance: number) => {
+      if (!isAdvancing()) {
+        pauseTracks();
+        return;
+      }
+      syncTimes(tolerance);
+      for (const { el } of nodesRef.current) {
+        // Playing a finished track would restart it from the beginning.
+        const finished = el.ended && video.currentTime >= el.duration - 0.02;
+        if (el.paused && !finished) void el.play().catch(() => {});
+      }
+    };
+
+    const onAdvance = () => follow(START_TOLERANCE_SECS);
+
     const onPlay = () => {
       if (audioCtxRef.current?.state === "suspended") {
         void audioCtxRef.current.resume();
       }
-      syncTimes(true);
-      for (const node of nodesRef.current) {
-        node.el.playbackRate = video.playbackRate;
-        void node.el.play().catch(() => {});
-      }
+      onRateChange();
+      onAdvance();
       window.clearInterval(syncTimer);
-      syncTimer = window.setInterval(keepInSync, SYNC_INTERVAL_MS);
+      syncTimer = window.setInterval(() => follow(DRIFT_TOLERANCE_SECS), SYNC_INTERVAL_MS);
     };
 
     const onPauseOrEnded = () => {
       window.clearInterval(syncTimer);
-      for (const node of nodesRef.current) {
-        node.el.pause();
-      }
+      pauseTracks();
     };
 
-    const onSeek = () => {
-      syncTimes(true);
+    const onSeeked = () => {
+      // Cue the tracks even when paused, so pressing play starts them without a delay.
+      if (!video.seeking) syncTimes(START_TOLERANCE_SECS);
+      onAdvance();
     };
 
     const onRateChange = () => {
@@ -306,30 +336,25 @@ export function useClipAudioEngine(
       }
     };
 
-    const keepInSync = () => {
-      syncTimes(false);
-      for (const node of nodesRef.current) {
-        if (node.el.paused && node.el.readyState >= 2) {
-          void node.el.play().catch(() => {});
-        }
-      }
-    };
-
     video.addEventListener("play", onPlay);
+    video.addEventListener("playing", onAdvance);
     video.addEventListener("pause", onPauseOrEnded);
     video.addEventListener("ended", onPauseOrEnded);
-    video.addEventListener("seeking", onSeek);
-    video.addEventListener("seeked", onSeek);
+    video.addEventListener("seeking", pauseTracks);
+    video.addEventListener("waiting", pauseTracks);
+    video.addEventListener("seeked", onSeeked);
     video.addEventListener("ratechange", onRateChange);
     if (!video.paused && !video.ended) onPlay();
 
     return () => {
       window.clearInterval(syncTimer);
       video.removeEventListener("play", onPlay);
+      video.removeEventListener("playing", onAdvance);
       video.removeEventListener("pause", onPauseOrEnded);
       video.removeEventListener("ended", onPauseOrEnded);
-      video.removeEventListener("seeking", onSeek);
-      video.removeEventListener("seeked", onSeek);
+      video.removeEventListener("seeking", pauseTracks);
+      video.removeEventListener("waiting", pauseTracks);
+      video.removeEventListener("seeked", onSeeked);
       video.removeEventListener("ratechange", onRateChange);
     };
   }, [usingMultiTrackAudio, videoRef, clipPath]);

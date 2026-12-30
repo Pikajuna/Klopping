@@ -70,6 +70,9 @@ export const api = {
   /** Cached JPEG thumbnail path, or null when the clip cannot be decoded on this PC. */
   getClipThumbnail: (filePath: string) =>
     invoke<string | null>("get_clip_thumbnail", { filePath }),
+  /** Icon paths by `gameName`. Games whose program cannot be found are left out. */
+  getAppIcons: (games: string[]) =>
+    invoke<Record<string, string>>("get_app_icons", { games }),
   checkForUpdate: () => invoke<UpdateInfo | null>("check_for_update"),
   installUpdate: () => invoke<void>("install_update"),
 
