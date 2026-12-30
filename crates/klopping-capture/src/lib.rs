@@ -1,4 +1,5 @@
 pub mod auto_fullscreen;
+mod cursor;
 pub mod d3d;
 pub mod desktop_dup;
 pub mod enumerator;

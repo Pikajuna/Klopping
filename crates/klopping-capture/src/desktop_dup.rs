@@ -1,3 +1,4 @@
+use crate::cursor::PointerOverlay;
 use crate::d3d::D3DContext;
 use crate::{CapturedFrame, VideoFrameSource};
 use klopping_core::{KloppingError, Result};
@@ -49,9 +50,11 @@ pub struct DesktopDuplicationSource {
     /// AcquireNextFrame makes that call wait for the next screen refresh.
     frame_held: bool,
     /// Texture holding the latest desktop image: the held duplication surface itself, or
-    /// `staging_tex` for surfaces that are not plain BGRA.
+    /// `staging_tex` while the mouse pointer is drawn on it and for surfaces that are not
+    /// plain BGRA.
     current_tex: Option<ID3D11Texture2D>,
     staging_tex: Option<ID3D11Texture2D>,
+    pointer: PointerOverlay,
     width: u32,
     height: u32,
     has_initial_frame: bool,
@@ -88,6 +91,7 @@ impl DesktopDuplicationSource {
             frame_held: false,
             current_tex: None,
             staging_tex: None,
+            pointer: PointerOverlay::new(d3d),
             width,
             height,
             has_initial_frame: false,
@@ -224,8 +228,9 @@ impl DesktopDuplicationSource {
     }
 
     /// Point `current_tex` at a freshly acquired surface. Plain BGRA surfaces are used in
-    /// place (the frame stays held until the next acquire); anything else is copied into a
-    /// staging texture of the same format and the frame is released immediately.
+    /// place (the frame stays held until the next acquire) unless the mouse pointer has to be
+    /// drawn on them; anything else is copied into a staging texture of the same format and
+    /// the frame is released immediately.
     fn take_acquired_surface(&mut self, tex: ID3D11Texture2D) {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe {
@@ -234,7 +239,10 @@ impl DesktopDuplicationSource {
         self.width = desc.Width.max(1);
         self.height = desc.Height.max(1);
 
-        if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM && desc.ArraySize == 1 {
+        if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+            && desc.ArraySize == 1
+            && !self.pointer.is_visible()
+        {
             self.current_tex = Some(tex);
             self.frame_held = true;
             self.has_initial_frame = true;
@@ -256,6 +264,7 @@ impl DesktopDuplicationSource {
             unsafe {
                 self.d3d.context.CopyResource(staging, &tex);
             }
+            self.pointer.draw(staging);
             self.current_tex = Some(staging.clone());
             self.has_initial_frame = true;
         }
@@ -305,9 +314,11 @@ impl VideoFrameSource for DesktopDuplicationSource {
         match acquire {
             Ok(()) => {
                 self.consecutive_recover_failures = 0;
-                // LastPresentTime == 0 means only the mouse pointer moved: the desktop image
-                // is unchanged, so there is nothing new to scale or encode.
-                let image_updated = frame_info.LastPresentTime != 0 || !self.has_initial_frame;
+                // LastPresentTime == 0 means only the mouse pointer changed. The surface still
+                // holds the whole desktop image, so the pointer can be redrawn on a fresh copy.
+                let pointer_changed = self.pointer.update(&dup, &frame_info);
+                let image_updated =
+                    frame_info.LastPresentTime != 0 || pointer_changed || !self.has_initial_frame;
                 let surface = resource
                     .filter(|_| image_updated)
                     .and_then(|res| res.cast::<ID3D11Texture2D>().ok());
