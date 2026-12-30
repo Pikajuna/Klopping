@@ -54,7 +54,7 @@ impl QualityPreset {
                     12_000
                 }
             }
-            QualityPreset::Custom { bitrate_kbps, .. } => return (*bitrate_kbps).clamp(2_000, 150_000),
+            QualityPreset::Custom { bitrate_kbps, .. } => return (*bitrate_kbps).clamp(2_000, MAX_BITRATE_KBPS),
         };
         let fps_factor = match fps {
             0..=35 => 0.72,
@@ -74,6 +74,33 @@ impl QualityPreset {
             QualityPreset::Uhd4k => "4K",
             QualityPreset::Native => "Native",
             QualityPreset::Custom { .. } => "Custom",
+        }
+    }
+}
+
+/// Highest video bitrate Klopping records with, automatic or typed in.
+pub const MAX_BITRATE_KBPS: u32 = 150_000;
+
+/// How much bitrate automatic mode spends. Measured on Minecraft footage, this decides
+/// picture quality far more than the encoder's own speed presets do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ClipQuality {
+    Compact,
+    #[default]
+    Balanced,
+    High,
+    Maximum,
+}
+
+impl ClipQuality {
+    /// Bitrate relative to the resolution's recommended bitrate.
+    pub fn bitrate_factor(&self) -> f64 {
+        match self {
+            ClipQuality::Compact => 0.6,
+            ClipQuality::Balanced => 1.0,
+            ClipQuality::High => 1.6,
+            ClipQuality::Maximum => 2.4,
         }
     }
 }
@@ -227,6 +254,9 @@ pub struct KloppingConfig {
     pub codec: VideoCodec,
     #[serde(default)]
     pub container: VideoContainer,
+    /// Bitrate level used while `custom_bitrate_kbps` is unset.
+    #[serde(default)]
+    pub clip_quality: ClipQuality,
     pub custom_bitrate_kbps: Option<u32>,
     pub replay_duration_secs: u32,
     pub output_dir: PathBuf,
@@ -283,6 +313,7 @@ impl Default for KloppingConfig {
             fps: 60,
             codec: VideoCodec::H264,
             container: VideoContainer::Mp4,
+            clip_quality: ClipQuality::Balanced,
             custom_bitrate_kbps: None,
             replay_duration_secs: 30,
             output_dir: default_output_dir(),
@@ -307,6 +338,22 @@ pub const MIN_REPLAY_DURATION_SECS: u32 = 5;
 pub const MAX_REPLAY_DURATION_SECS: u32 = 1800;
 
 impl KloppingConfig {
+    /// Video bitrate for a capture source of this size: the typed-in bitrate if there is
+    /// one, otherwise the recommended one scaled by codec and clip quality.
+    pub fn video_bitrate_kbps(&self, native_w: u32, native_h: u32) -> u32 {
+        if let Some(kbps) = self.custom_bitrate_kbps {
+            return kbps;
+        }
+        let base = self.quality_preset.recommended_bitrate_kbps(self.fps, native_w, native_h);
+        // A custom resolution carries its own bitrate, so the quality level does not apply.
+        let quality = match self.quality_preset {
+            QualityPreset::Custom { .. } => 1.0,
+            _ => self.clip_quality.bitrate_factor(),
+        };
+        let kbps = (base as f64 * self.codec.bitrate_factor() * quality).round() as u32;
+        kbps.min(MAX_BITRATE_KBPS)
+    }
+
     /// Postel's Law normalization: forgive noisy/out-of-range user inputs before persisting.
     pub fn normalize(&mut self) {
         self.config_version = CURRENT_CONFIG_VERSION;
@@ -317,7 +364,7 @@ impl KloppingConfig {
             .replay_duration_secs
             .clamp(MIN_REPLAY_DURATION_SECS, MAX_REPLAY_DURATION_SECS);
         if let Some(br) = self.custom_bitrate_kbps {
-            self.custom_bitrate_kbps = Some(br.clamp(2_000, 150_000));
+            self.custom_bitrate_kbps = Some(br.clamp(2_000, MAX_BITRATE_KBPS));
         }
         let trimmed_hotkey = self.clip_hotkey.trim();
         if trimmed_hotkey.is_empty() {
@@ -605,6 +652,39 @@ mod tests {
         let bytes = serde_json::to_vec(&cfg).unwrap();
         let back = parse_config_bytes(&bytes).unwrap();
         assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn clip_quality_scales_automatic_bitrate_only() {
+        let kbps = |quality, preset: QualityPreset, fps, custom| {
+            KloppingConfig {
+                clip_quality: quality,
+                quality_preset: preset,
+                fps,
+                custom_bitrate_kbps: custom,
+                ..Default::default()
+            }
+            .video_bitrate_kbps(1920, 1080)
+        };
+        let hd = || QualityPreset::FullHd1080;
+        assert_eq!(kbps(ClipQuality::Compact, hd(), 144, None), 19_800);
+        assert_eq!(kbps(ClipQuality::Balanced, hd(), 144, None), 33_000);
+        assert_eq!(kbps(ClipQuality::High, hd(), 144, None), 52_800);
+        assert_eq!(kbps(ClipQuality::Maximum, hd(), 144, None), 79_200);
+        // Capped, and a typed-in bitrate or custom resolution wins over the level.
+        assert_eq!(kbps(ClipQuality::Maximum, QualityPreset::Uhd4k, 144, None), MAX_BITRATE_KBPS);
+        assert_eq!(kbps(ClipQuality::Maximum, hd(), 144, Some(25_000)), 25_000);
+        let custom = QualityPreset::Custom { width: 1600, height: 900, bitrate_kbps: 18_000 };
+        assert_eq!(kbps(ClipQuality::Maximum, custom, 144, None), 18_000);
+    }
+
+    #[test]
+    fn config_without_clip_quality_keeps_its_bitrate() {
+        let mut json = serde_json::to_value(KloppingConfig::default()).unwrap();
+        assert_eq!(json["clipQuality"], "balanced");
+        json.as_object_mut().unwrap().remove("clipQuality");
+        let cfg = parse_config_bytes(&serde_json::to_vec(&json).unwrap()).unwrap();
+        assert_eq!(cfg, KloppingConfig::default());
     }
 
     #[test]

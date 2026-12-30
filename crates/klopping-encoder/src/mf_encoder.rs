@@ -139,6 +139,8 @@ pub struct HardwareVideoEncoder {
     /// Async MFTs only: METransformNeedInput events received but not yet answered with
     /// ProcessInput. Each one is a slot the encoder has free for another frame.
     input_credits: u32,
+    /// When `poll_ready` first found no free input slot, to tell a busy encoder from a dead one.
+    starved_since: Option<std::time::Instant>,
 }
 
 unsafe impl Send for HardwareVideoEncoder {}
@@ -358,6 +360,7 @@ impl HardwareVideoEncoder {
             output_buf_size,
             seq_header,
             input_credits: 0,
+            starved_since: None,
         })
     }
 
@@ -531,6 +534,45 @@ impl HardwareVideoEncoder {
             }
         }
         Vec::new()
+    }
+
+    /// Whether the encoder can take another frame, waiting at most `max_wait` for a free slot.
+    /// Finished packets are appended to `produced` either way. Live capture skips the frame on
+    /// `false` instead of stalling, so an overloaded encoder costs single frames rather than
+    /// long freezes. Errors when the encoder has accepted nothing for `ASYNC_INPUT_TIMEOUT`.
+    pub fn poll_ready(
+        &mut self,
+        max_wait: std::time::Duration,
+        produced: &mut Vec<EncodedVideoPacket>,
+    ) -> Result<bool> {
+        if !self.is_async {
+            return Ok(true);
+        }
+        let Some(gen) = self.event_gen.clone() else {
+            return Err(KloppingError::Encoder("Async MFT missing event generator".into()));
+        };
+        let frame_dur = HNS_PER_SEC / (self.fps.max(1) as i64);
+        let started = std::time::Instant::now();
+        loop {
+            self.pump_async_events(&gen, frame_dur, produced)?;
+            if self.input_credits > 0 {
+                self.starved_since = None;
+                return Ok(true);
+            }
+            let left = max_wait.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(std::time::Duration::from_millis(1)));
+        }
+        let since = *self.starved_since.get_or_insert(started);
+        if since.elapsed() >= ASYNC_INPUT_TIMEOUT {
+            self.starved_since = None;
+            return Err(KloppingError::Encoder(
+                "Hardware encoder stopped accepting frames".into(),
+            ));
+        }
+        Ok(false)
     }
 
     pub fn encode_nv12_frame(

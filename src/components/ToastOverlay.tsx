@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { PixelAlert, PixelCheckCircle, PixelClose, PixelInfo } from "./PixelIcons";
+import { IconAlert, IconCheckCircle, IconClose, IconInfo } from "./Icons";
 import type { ToastMessage } from "../types/klopping";
 
 interface ToastOverlayProps {
@@ -62,11 +62,11 @@ export function ToastOverlay({ toasts, onDismiss }: ToastOverlayProps) {
         <div key={t.id} className="toast-item stl-toast">
           <span className="stl-toast-badge" aria-hidden="true">
             {t.tone === "success" ? (
-              <PixelCheckCircle size={16} style={{ color: "var(--success-text)" }} />
+              <IconCheckCircle size={16} style={{ color: "var(--success-text)" }} />
             ) : t.tone === "error" ? (
-              <PixelAlert size={16} style={{ color: "var(--danger)" }} />
+              <IconAlert size={16} style={{ color: "var(--danger)" }} />
             ) : (
-              <PixelInfo size={16} style={{ color: "var(--text-primary)" }} />
+              <IconInfo size={16} style={{ color: "var(--text-primary)" }} />
             )}
           </span>
           <span className="toast-text">{t.text}</span>
@@ -90,7 +90,7 @@ export function ToastOverlay({ toasts, onDismiss }: ToastOverlayProps) {
               title="Dismiss"
               onClick={() => onDismiss(t.id)}
             >
-              <PixelClose size={14} />
+              <IconClose size={14} />
             </button>
           )}
         </div>

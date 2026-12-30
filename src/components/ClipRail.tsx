@@ -1,7 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
-import { PixelFolder, PixelRefresh, PixelStar } from "./PixelIcons";
-import { api, formatBytes, formatDurationCompact } from "../lib/tauri";
+import { ClipThumb } from "./ClipThumb";
+import { IconClose, IconFolder, IconRefresh, IconStar } from "./Icons";
+import { formatBytes } from "../lib/tauri";
 import {
   clipDay,
   clipTime,
@@ -18,78 +19,6 @@ function formatSize(bytes: number): string {
   const mb = bytes / 1024 ** 2;
   if (mb < 1) return formatBytes(bytes);
   return mb < 1000 ? `${Math.round(mb)} MB` : `${(mb / 1024).toFixed(1)} GB`;
-}
-
-/** Hover this long before a preview starts, so moving across the list opens no videos. */
-const PREVIEW_DELAY_MS = 250;
-
-/** Cached picture of the clip; hovering plays a silent preview. */
-function ClipThumb({ clip }: { clip: ClipMetadata }) {
-  const boxRef = useRef<HTMLDivElement>(null);
-  const hoverTimerRef = useRef(0);
-  const [visible, setVisible] = useState(false);
-  // undefined = still loading, null = this PC cannot make a thumbnail for the clip
-  const [thumb, setThumb] = useState<string | null | undefined>(undefined);
-  const [previewing, setPreviewing] = useState(false);
-
-  useEffect(() => {
-    const el = boxRef.current;
-    if (!el || visible) return;
-    const io = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) setVisible(true);
-      },
-      { rootMargin: "200px" },
-    );
-    io.observe(el);
-    return () => io.disconnect();
-  }, [visible]);
-
-  useEffect(() => {
-    if (!visible) return;
-    let live = true;
-    api
-      .getClipThumbnail(clip.filePath)
-      .then((path) => live && setThumb(path ? api.clipMediaUrl(path) : null))
-      .catch(() => live && setThumb(null));
-    return () => {
-      live = false;
-    };
-  }, [visible, clip.filePath, clip.sizeBytes]);
-
-  useEffect(() => () => window.clearTimeout(hoverTimerRef.current), []);
-
-  return (
-    <div
-      ref={boxRef}
-      className="clip-thumb-box"
-      aria-hidden="true"
-      onMouseEnter={() => {
-        hoverTimerRef.current = window.setTimeout(() => setPreviewing(true), PREVIEW_DELAY_MS);
-      }}
-      onMouseLeave={() => {
-        window.clearTimeout(hoverTimerRef.current);
-        setPreviewing(false);
-      }}
-    >
-      {thumb && <img className="clip-thumb-video" src={thumb} alt="" decoding="async" />}
-      {visible && (previewing || thumb === null) && (
-        <video
-          className="clip-thumb-video clip-thumb-preview"
-          muted
-          playsInline
-          autoPlay={previewing}
-          loop={previewing}
-          preload="metadata"
-          src={`${api.clipMediaUrl(clip.filePath)}#t=0.1`}
-        />
-      )}
-      {clip.favorite && <PixelStar size={16} filled className="clip-thumb-star" />}
-      {clip.durationHintSecs ? (
-        <span className="clip-thumb-dur">{formatDurationCompact(clip.durationHintSecs)}</span>
-      ) : null}
-    </div>
-  );
 }
 
 interface ClipCardProps {
@@ -117,7 +46,7 @@ const ClipCard = memo(function ClipCard({ clip, active, picked, onClick, onMenu 
         <span className="clip-row-info">
           <span className="clip-row-name">{clipTitle(clip)}</span>
           <span className="clip-row-meta">
-            {clipTime(clip)} · {formatSize(clip.sizeBytes)}
+            {clipTime(clip)}, {formatSize(clip.sizeBytes)}
           </span>
           {variant && <span className="clip-row-meta">{variant}</span>}
         </span>
@@ -127,6 +56,8 @@ const ClipCard = memo(function ClipCard({ clip, active, picked, onClick, onMenu 
 });
 
 interface ClipRailProps {
+  open: boolean;
+  onClose: () => void;
   clips: ClipMetadata[];
   loading: boolean;
   activeId: string | null;
@@ -140,6 +71,8 @@ interface ClipRailProps {
 
 /** Searchable clip list, grouped by day. Ctrl- or Shift-click picks several clips. */
 export const ClipRail = memo(function ClipRail({
+  open,
+  onClose,
   clips,
   loading,
   activeId,
@@ -156,6 +89,11 @@ export const ClipRail = memo(function ClipRail({
   const [sort, setSort] = useState<ClipSort>("newest");
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
   const anchorRef = useRef<string | null>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (open) searchRef.current?.focus({ preventScroll: true });
+  }, [open]);
 
   const games = useMemo(
     () => [...new Set(clips.map((c) => c.gameName).filter((g): g is string => Boolean(g)))].sort(),
@@ -218,10 +156,19 @@ export const ClipRail = memo(function ClipRail({
   const filtering = Boolean(query.trim() || activeGame || favoritesOnly);
 
   return (
-    <aside className="clip-rail" aria-label="Clip library">
+    <aside
+      id="clip-library"
+      className="clip-rail"
+      aria-label="Clip library"
+      hidden={!open}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") onClose();
+      }}
+    >
       <div className="clip-rail-header">
         <div className="rail-row">
           <input
+            ref={searchRef}
             type="search"
             className="studio-input rail-search"
             placeholder="Search clips"
@@ -237,7 +184,16 @@ export const ClipRail = memo(function ClipRail({
             title="Favorites only"
             onClick={() => setFavoritesOnly((v) => !v)}
           >
-            <PixelStar size={16} filled={favoritesOnly} />
+            <IconStar size={16} filled={favoritesOnly} />
+          </button>
+          <button
+            type="button"
+            className="win-btn"
+            aria-label="Close clip library"
+            title="Close (Esc)"
+            onClick={onClose}
+          >
+            <IconClose size={14} />
           </button>
         </div>
         <div className="rail-row">
@@ -323,7 +279,7 @@ export const ClipRail = memo(function ClipRail({
             title={allFavorite ? "Remove from favorites" : "Add to favorites"}
             onClick={() => onFavoriteMany(pickedClips, !allFavorite)}
           >
-            <PixelStar size={16} filled={allFavorite} />
+            <IconStar size={16} filled={allFavorite} />
           </button>
           <button type="button" className="stl-btn btn-ghost" onClick={clearPicked}>
             Cancel
@@ -342,7 +298,7 @@ export const ClipRail = memo(function ClipRail({
       ) : (
         <div className="rail-footer">
           <span className="rail-footer-text">
-            {shown.length} {shown.length === 1 ? "clip" : "clips"} · {formatBytes(totalBytes)}
+            {shown.length} {shown.length === 1 ? "clip" : "clips"}, {formatBytes(totalBytes)}
           </span>
           <button
             type="button"
@@ -351,7 +307,7 @@ export const ClipRail = memo(function ClipRail({
             title="Open clips folder"
             onClick={onOpenFolder}
           >
-            <PixelFolder size={16} />
+            <IconFolder size={16} />
           </button>
           <button
             type="button"
@@ -360,7 +316,7 @@ export const ClipRail = memo(function ClipRail({
             title="Refresh"
             onClick={onRefresh}
           >
-            <PixelRefresh size={16} />
+            <IconRefresh size={16} />
           </button>
         </div>
       )}

@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { DitherCanvas } from "./DitherCanvas";
-import { SettingsBackdrop } from "./SettingsBackdrop";
-import { PixelFolder } from "./PixelIcons";
-import { ToggleRow } from "./PixelSwitch";
+import { IconFolder } from "./Icons";
+import { ToggleRow } from "./Switch";
 import { HotkeyRecorder } from "./HotkeyRecorder";
 import { UpdatesRow } from "./UpdatesRow";
 import {
@@ -16,8 +14,10 @@ import {
 } from "../lib/tauri";
 import type {
   BufferStorage,
+  ClipQuality,
   EncoderSupport,
   KloppingConfig,
+  MonitorInfo,
   QualityPreset,
   VideoCodec,
   VideoContainer,
@@ -25,6 +25,7 @@ import type {
 
 interface QualityPresetPanelProps {
   config: KloppingConfig;
+  monitors: MonitorInfo[];
   onUpdateConfig: (next: KloppingConfig) => Promise<boolean>;
   onPickFolder: () => void;
   onOpenFolder: () => void;
@@ -37,6 +38,16 @@ const PRESETS: Array<{ preset: QualityPreset; label: string; dims: string; baseM
   { preset: { type: "uhd4k" }, label: "4K", dims: "3840x2160", baseMbps: 60 },
   { preset: { type: "native" }, label: "Native", dims: "Source", baseMbps: 36 },
 ];
+
+/** Bitrate levels; factors match the backend's ClipQuality. */
+const QUALITIES: Array<{ value: ClipQuality; label: string; note: string; factor: number }> = [
+  { value: "compact", label: "Compact", note: "Small files, softer in fast motion", factor: 0.6 },
+  { value: "balanced", label: "Balanced", note: "Good quality at a moderate size", factor: 1 },
+  { value: "high", label: "High", note: "Cleaner fast motion", factor: 1.6 },
+  { value: "maximum", label: "Max", note: "Best for editing, large files", factor: 2.4 },
+];
+const DEFAULT_QUALITY: ClipQuality = "balanced";
+const MAX_MBPS = 150;
 
 const FPS_OPTIONS = [30, 60, 120, 144];
 const CONTAINERS: Array<{ value: VideoContainer; label: string; note: string }> = [
@@ -68,6 +79,23 @@ const STORAGE_OPTIONS: Array<{ value: BufferStorage; label: string; note: string
   { value: "disk", label: "Disk", note: "Temporary files; Windows keeps what fits in RAM" },
 ];
 
+/** Pixels per second above which many GPUs' video encoders fall behind (about 4K at 80 fps). */
+const HEAVY_PIXELS_PER_SEC = 3840 * 2160 * 80;
+
+const PRESET_SIZES: Partial<Record<QualityPreset["type"], { width: number; height: number }>> = {
+  hd720: { width: 1280, height: 720 },
+  fullHd1080: { width: 1920, height: 1080 },
+  qhd2k: { width: 2560, height: 1440 },
+  uhd4k: { width: 3840, height: 2160 },
+};
+
+/** The display being captured; for windows and games, the largest one they could be on. */
+function sourceDisplay(config: KloppingConfig, monitors: MonitorInfo[]): MonitorInfo | undefined {
+  const target = config.captureTarget;
+  if (target.kind === "monitor") return monitors.find((m) => m.index === target.index);
+  return [...monitors].sort((a, b) => b.width * b.height - a.width * a.height)[0];
+}
+
 function codecLabel(codec: VideoCodec): string {
   return CODECS.find((c) => c.value === codec)?.label ?? "H.264";
 }
@@ -95,6 +123,7 @@ function useBufferEstimate(config: KloppingConfig): number | null {
     config.qualityPreset,
     config.fps,
     config.codec,
+    config.clipQuality,
     config.customBitrateKbps,
     config.replayDurationSecs,
     config.audioSources.filter((s) => s.enabled).length,
@@ -115,24 +144,62 @@ function useBufferEstimate(config: KloppingConfig): number | null {
   return bytes;
 }
 
-function calcAutoMbps(presetType: QualityPreset["type"], fps: number, codec: VideoCodec): number {
-  const base = PRESETS.find((p) => p.preset.type === presetType)?.baseMbps ?? 20;
+function calcAutoMbps(
+  presetType: QualityPreset["type"],
+  fps: number,
+  codec: VideoCodec,
+  qualityFactor: number,
+  display: MonitorInfo | undefined,
+): number {
+  let base = PRESETS.find((p) => p.preset.type === presetType)?.baseMbps ?? 20;
+  if (presetType === "native" && display) {
+    // Native follows the source's size (matches the backend).
+    const pixels = display.width * display.height;
+    base =
+      pixels >= 3840 * 2160 ? 60 : pixels >= 2560 * 1440 ? 36 : pixels >= 1920 * 1080 ? 20 : 12;
+  }
   const factor =
     fps <= 35 ? 0.72 : fps <= 65 ? 1.0 : fps <= 125 ? 1.45 : fps <= 155 ? 1.65 : 1.9;
   // AV1 reaches the same quality with less bitrate (matches the backend's codec factor).
   const codecFactor = codec === "av1" ? 0.7 : 1.0;
-  return Math.round(base * factor * codecFactor);
+  return Math.min(MAX_MBPS, Math.round(base * factor * codecFactor * qualityFactor));
 }
 
 export function QualityPresetPanel({
   config,
+  monitors,
   onUpdateConfig,
   onPickFolder,
   onOpenFolder,
 }: QualityPresetPanelProps) {
   const activePreset = PRESETS.find((p) => p.preset.type === config.qualityPreset.type);
-  const autoMbps = calcAutoMbps(config.qualityPreset.type, config.fps, config.codec);
   const encoderSupport = useEncoderSupport();
+  const display = sourceDisplay(config, monitors);
+  const quality =
+    QUALITIES.find((q) => q.value === config.clipQuality) ??
+    QUALITIES.find((q) => q.value === DEFAULT_QUALITY)!;
+  const autoMbps = calcAutoMbps(
+    config.qualityPreset.type,
+    config.fps,
+    config.codec,
+    quality.factor,
+    display,
+  );
+  const activeMbps = config.customBitrateKbps
+    ? Math.round(config.customBitrateKbps / 1000)
+    : autoMbps;
+  const outputSize =
+    config.qualityPreset.type === "custom"
+      ? config.qualityPreset
+      : (PRESET_SIZES[config.qualityPreset.type] ?? display);
+  const upscales =
+    display !== undefined &&
+    outputSize !== undefined &&
+    outputSize.width > display.width &&
+    outputSize.height > display.height;
+  const heavy =
+    outputSize !== undefined &&
+    outputSize.width * outputSize.height * config.fps > HEAVY_PIXELS_PER_SEC;
   const bufferStorage: BufferStorage = config.bufferStorage ?? "auto";
   const keyframeSecs = config.keyframeIntervalSecs ?? 1;
   const currentContainer: VideoContainer = config.container ?? "mp4";
@@ -250,16 +317,14 @@ export function QualityPresetPanel({
 
   return (
     <div className="prefs-stage">
-      <SettingsBackdrop variant="settings" />
       <div className="scroll-pane prefs-scroll">
         <div className="prefs-container">
-        <div className="studio-banner">
-          <DitherCanvas motif="emblem" width={144} height={64} className="studio-banner-art" />
-          <div className="studio-banner-body">
-            <h1 id="video-settings-heading" className="studio-banner-title">
+        <div className="view-header">
+          <div className="view-header-text">
+            <h1 id="video-settings-heading" className="view-title">
               Settings
             </h1>
-            <p className="studio-banner-meta mono">
+            <p className="view-meta">
               {activePreset?.label ?? "Custom"}, {config.fps} fps, {codecLabel(config.codec)},
               keeps the last {formatDurationCompact(config.replayDurationSecs)}
             </p>
@@ -275,12 +340,15 @@ export function QualityPresetPanel({
             <div className="pref-row">
               <div className="pref-label-group">
                 <span className="pref-label">Resolution</span>
-                <span className="pref-hint mono">
-                  {activePreset?.dims ?? "Custom"} ·{" "}
-                  {config.customBitrateKbps
-                    ? `${Math.round(config.customBitrateKbps / 1000)} Mbps`
-                    : `${autoMbps} Mbps auto`}
+                <span className="pref-hint tnum">
+                  {activePreset?.dims ?? "Custom"}
                 </span>
+                {upscales && (
+                  <span className="pref-hint" data-tone="warning">
+                    Larger than your {display.width}x{display.height} display: more GPU load, no
+                    extra detail
+                  </span>
+                )}
               </div>
               <div className="segmented" role="group" aria-label="Resolution">
                 {PRESETS.map((item) => (
@@ -299,12 +367,44 @@ export function QualityPresetPanel({
 
             <div className="pref-row">
               <div className="pref-label-group">
+                <span className="pref-label">Quality</span>
+                <span className="pref-hint" aria-live="polite">
+                  {config.customBitrateKbps
+                    ? "Custom bitrate set below. Pick a level to go back to automatic"
+                    : quality.value === DEFAULT_QUALITY
+                      ? `${quality.note} (default)`
+                      : quality.note}
+                </span>
+                <span className="pref-hint tnum">
+                  {activeMbps} Mbps · ~{formatBytes((activeMbps * 1e6 * 60) / 8)} per minute
+                </span>
+              </div>
+              <div className="segmented" role="group" aria-label="Clip quality">
+                {QUALITIES.map((q) => (
+                  <button
+                    key={q.value}
+                    type="button"
+                    className="stl-btn seg-btn"
+                    aria-pressed={!config.customBitrateKbps && quality.value === q.value}
+                    title={q.note}
+                    onClick={() =>
+                      onUpdateConfig({ ...config, clipQuality: q.value, customBitrateKbps: null })
+                    }
+                  >
+                    {q.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="pref-row">
+              <div className="pref-label-group">
                 <label htmlFor="custom-fps-input" className="pref-label">
                   Framerate
                 </label>
                 <span
                   id="custom-fps-hint"
-                  className="pref-hint mono"
+                  className="pref-hint tnum"
                   data-tone={customFpsError ? "warning" : undefined}
                   role={customFpsError ? "alert" : undefined}
                 >
@@ -312,13 +412,18 @@ export function QualityPresetPanel({
                     ? `Error: Enter a framerate from ${MIN_FPS} to ${MAX_FPS} fps.`
                     : `Active: ${config.fps} fps · Custom: ${MIN_FPS}–${MAX_FPS}`}
                 </span>
+                {heavy && (
+                  <span className="pref-hint" data-tone="warning">
+                    May be too much for your GPU at this resolution: clips can skip frames
+                  </span>
+                )}
               </div>
               <div className="segmented" role="group" aria-label="Framerate">
                 {FPS_OPTIONS.map((fps) => (
                   <button
                     key={fps}
                     type="button"
-                    className="stl-btn seg-btn mono"
+                    className="stl-btn seg-btn tnum"
                     aria-pressed={config.fps === fps}
                     onPointerDown={() => {
                       skipFpsBlurCommitRef.current = true;
@@ -353,7 +458,7 @@ export function QualityPresetPanel({
                     spellCheck={false}
                     enterKeyHint="done"
                     maxLength={8}
-                    className="seg-input mono"
+                    className="seg-input tnum"
                     data-active={!isPresetFps ? "true" : "false"}
                     data-state={
                       customFpsError ? "error" : customFpsSaved ? "saved" : "idle"
@@ -405,7 +510,7 @@ export function QualityPresetPanel({
                   <button
                     key={c.value}
                     type="button"
-                    className="stl-btn seg-btn mono"
+                    className="stl-btn seg-btn tnum"
                     aria-pressed={currentContainer === c.value}
                     onClick={() => onUpdateConfig({ ...config, container: c.value })}
                   >
@@ -437,7 +542,7 @@ export function QualityPresetPanel({
                     <button
                       key={c.value}
                       type="button"
-                      className="stl-btn seg-btn mono"
+                      className="stl-btn seg-btn tnum"
                       aria-pressed={config.codec === c.value}
                       disabled={unsupported && config.codec !== c.value}
                       title={unsupported ? `No ${c.label} hardware encoder on this PC` : c.note}
@@ -464,7 +569,7 @@ export function QualityPresetPanel({
                   <button
                     key={secs}
                     type="button"
-                    className="stl-btn seg-btn mono"
+                    className="stl-btn seg-btn tnum"
                     aria-pressed={keyframeSecs === secs}
                     onClick={() => onUpdateConfig({ ...config, keyframeIntervalSecs: secs })}
                   >
@@ -479,14 +584,14 @@ export function QualityPresetPanel({
                 <label htmlFor="custom-bitrate" className="pref-label">
                   Bitrate (Mbps)
                 </label>
-                <span className="pref-hint">Blank uses preset auto ({autoMbps} Mbps)</span>
+                <span className="pref-hint">Overrides Quality. Blank uses {quality.label} ({autoMbps} Mbps)</span>
               </div>
               <input
                 id="custom-bitrate"
                 type="number"
                 min={2}
-                max={150}
-                className="studio-input mono"
+                max={MAX_MBPS}
+                className="studio-input tnum"
                 style={{ width: 140 }}
                 placeholder={`Auto (${autoMbps})`}
                 value={config.customBitrateKbps ? Math.round(config.customBitrateKbps / 1000) : ""}
@@ -515,7 +620,7 @@ export function QualityPresetPanel({
                 <label htmlFor="custom-duration-input" className="pref-label">
                   Buffer Length
                 </label>
-                <span className="pref-hint mono">
+                <span className="pref-hint tnum">
                   Active: {formatDurationCompact(config.replayDurationSecs)} · Custom: 45s, 7m, 2:30 (5s–30m)
                 </span>
                 {estimateBytes !== null && (() => {
@@ -524,7 +629,7 @@ export function QualityPresetPanel({
                     (bufferStorage === "auto" && estimateBytes > AUTO_DISK_BUFFER_BYTES);
                   const warn = !onDisk && estimateBytes >= LARGE_BUFFER_BYTES;
                   return (
-                    <span className="pref-hint mono" data-tone={warn ? "warning" : undefined}>
+                    <span className="pref-hint tnum" data-tone={warn ? "warning" : undefined}>
                       {onDisk ? "Disk" : "RAM"} when full: ~{formatBytes(estimateBytes)}
                       {warn
                         ? " · large — use Disk storage or lower length, resolution or bitrate"
@@ -539,7 +644,7 @@ export function QualityPresetPanel({
                     <button
                       key={d.secs}
                       type="button"
-                      className="stl-btn seg-btn mono"
+                      className="stl-btn seg-btn tnum"
                       aria-pressed={config.replayDurationSecs === d.secs}
                       onClick={() => onUpdateConfig({ ...config, replayDurationSecs: d.secs })}
                     >
@@ -558,7 +663,7 @@ export function QualityPresetPanel({
                     id="custom-duration-input"
                     type="text"
                     inputMode="text"
-                    className="studio-input mono custom-duration-input"
+                    className="studio-input tnum custom-duration-input"
                     data-state={customDurationError ? "error" : undefined}
                     aria-invalid={customDurationError || undefined}
                     aria-label="Custom replay buffer length"
@@ -589,7 +694,7 @@ export function QualityPresetPanel({
                   <button
                     key={o.value}
                     type="button"
-                    className="stl-btn seg-btn mono"
+                    className="stl-btn seg-btn tnum"
                     aria-pressed={bufferStorage === o.value}
                     onClick={() => onUpdateConfig({ ...config, bufferStorage: o.value })}
                   >
@@ -628,7 +733,7 @@ export function QualityPresetPanel({
                 <input
                   id="output-dir-input"
                   type="text"
-                  className="studio-input mono"
+                  className="studio-input tnum"
                   key={config.outputDir}
                   defaultValue={config.outputDir}
                   onBlur={(e) => {
@@ -637,7 +742,7 @@ export function QualityPresetPanel({
                   }}
                 />
                 <button type="button" className="stl-btn btn-secondary" onClick={onPickFolder}>
-                  <PixelFolder size={14} />
+                  <IconFolder size={14} />
                   <span>Browse</span>
                 </button>
                 <button type="button" className="stl-btn btn-secondary" onClick={onOpenFolder}>
@@ -666,7 +771,7 @@ export function QualityPresetPanel({
                   type="number"
                   min={0}
                   max={10000}
-                  className="studio-input mono custom-duration-input"
+                  className="studio-input tnum custom-duration-input"
                   placeholder="Off"
                   value={storageText}
                   onChange={(e) => setStorageText(e.target.value)}

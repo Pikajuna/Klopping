@@ -13,41 +13,92 @@ body,
   overflow: hidden;
   background: transparent;
   color: var(--text-primary);
-  font-family: var(--font-mono);
+  font-family: var(--font-ui);
   -webkit-font-smoothing: antialiased;
 }
 
-/* 3-Band Clean 1-Bit Studio Shell: Header (48px) | Content (1fr) | Replay Dock (68px) */
+/* The logo's cut corners, for the things that matter most on screen. A clip path also clips
+   outlines, so focus is drawn inside in the element's own text color. */
+.btn-primary,
+.clip-row,
+.clip-thumb-box,
+.source-item,
+.prefs-list,
+.mixer-list {
+  clip-path: var(--cut-shape);
+}
+
+:is(.btn-primary, .clip-row, .source-item, .strip-all):focus-visible {
+  outline-color: currentColor;
+  outline-offset: -5px;
+}
+
+/* Header | content | replay dock */
 .app-shell {
+  --strip-height: 104px;
   display: grid;
-  grid-template-rows: 48px 1fr 68px;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 52px minmax(0, 1fr) auto;
   height: 100vh;
   background: var(--bg-canvas);
   border: 1px solid var(--border-strong);
-  border-radius: var(--stl-radius-outer);
   overflow: hidden;
 }
 
-.mono {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
+/* Clips: the player fills the window, and the header and save button float over it */
+.app-shell[data-view="clips"] > .main-content {
+  grid-area: 1 / 1 / -1 / -1;
 }
 
-.dither-canvas {
-  display: block;
-  image-rendering: pixelated;
-  image-rendering: crisp-edges;
+.app-shell[data-view="clips"] > :is(.titlebar, .replay-dock) {
+  z-index: 2;
+}
+
+.app-shell[data-view="clips"] > .titlebar {
+  grid-area: 1 / 1;
+  background: transparent;
+}
+
+.app-shell[data-view="clips"] .top-nav-btn,
+.app-shell[data-view="clips"] > .titlebar .win-btn {
+  color: var(--text-primary);
+}
+
+.app-shell[data-view="clips"] > .replay-dock {
+  grid-area: 3 / 1;
+}
+
+/* Playing with the mouse still: only the picture is left */
+.titlebar,
+.replay-dock,
+.theater-controls,
+.theater-pane::before {
+  transition: opacity var(--stl-dur-medium) var(--stl-ease-out);
+}
+
+.app-shell:has(.theater-pane[data-idle="true"])
+  :is(.titlebar, .replay-dock, .theater-controls),
+.theater-pane[data-idle="true"]::before {
+  opacity: 0;
+}
+
+.theater-pane[data-idle="true"] {
+  background: #000000;
+  cursor: none;
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
 }
 
 /* ==================== Top Studio Header ==================== */
 .titlebar {
   display: grid;
-  grid-template-columns: auto minmax(0, auto) minmax(24px, 1fr) auto;
+  grid-template-columns: auto max-content minmax(24px, 1fr) minmax(0, auto) auto;
   align-items: center;
   gap: var(--stl-space-4);
   padding: 0 var(--stl-space-2) 0 var(--stl-space-4);
   background: var(--bg-chrome);
-  border-bottom: 1px solid var(--border-strong);
   user-select: none;
 }
 
@@ -59,11 +110,6 @@ body,
   cursor: default;
 }
 
-.brand-logo,
-.brand-title {
-  pointer-events: none;
-}
-
 .titlebar-drag-spacer {
   height: 100%;
   width: 100%;
@@ -71,20 +117,19 @@ body,
 }
 
 .brand-logo {
+  pointer-events: none;
   width: 26px;
   height: 26px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--accent);
-  filter: drop-shadow(2px 2px 0 var(--pixel-shadow));
+  color: var(--text-primary);
   flex-shrink: 0;
 }
 
 @media (forced-colors: active) {
   .brand-logo {
     color: CanvasText;
-    filter: none;
   }
 }
 
@@ -98,15 +143,6 @@ body,
   padding: 0 !important;
   border: 0 !important;
   white-space: nowrap !important;
-}
-
-.brand-title {
-  font-family: var(--font-pixel);
-  font-size: 16px;
-  font-weight: 400;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--text-primary);
 }
 
 /* Inline Primary Navigation */
@@ -133,9 +169,9 @@ body,
   border: 0;
   background: transparent;
   color: var(--text-secondary);
-  font-family: var(--font-mono);
-  font-size: 13px;
-  font-weight: 600;
+  font-family: var(--font-ui);
+  font-size: 15px;
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
   flex: none;
@@ -145,17 +181,17 @@ body,
 
 .top-nav-btn:hover {
   color: var(--text-primary);
-  background: var(--dither-pattern-checker);
 }
 
 .top-nav-btn[aria-current="page"] {
   color: var(--text-primary);
+  font-weight: 700;
 }
 
 .top-nav-btn[aria-current="page"]::after {
   content: "";
   position: absolute;
-  inset: auto 6px 0 6px;
+  inset: auto 14px 4px 14px;
   border-block-end: 3px solid var(--text-primary);
 }
 
@@ -168,28 +204,24 @@ body,
 .win-btn {
   min-width: 44px;
   min-height: 44px;
-  border: 1px solid transparent;
+  border: 0;
   background: transparent;
   color: var(--text-secondary);
-  border-radius: var(--stl-radius-xs);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   transition: background-color var(--stl-dur-instant) var(--stl-ease-out),
-    color var(--stl-dur-instant) var(--stl-ease-out),
-    border-color var(--stl-dur-instant) var(--stl-ease-out);
+    color var(--stl-dur-instant) var(--stl-ease-out);
 }
 
 .win-btn:hover {
-  background: var(--surface-2);
-  border-color: var(--border-subtle);
+  background: var(--surface-hover);
   color: var(--text-primary);
 }
 
 .win-btn.win-close:hover {
-  background: var(--danger);
-  border-color: var(--danger);
+  background: var(--danger-fill);
   color: var(--danger-contrast);
 }
 
@@ -208,133 +240,347 @@ body,
   overflow-y: auto;
 }
 
-/* ==================== Clip-First 1-Bit Media Studio ==================== */
+/* ==================== Clips: list and player ==================== */
 .studio-split {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 340px;
+  grid-template-columns: minmax(0, 1fr);
   height: 100%;
   min-height: 0;
 }
 
+/* Always wider than the header's navigation, so that sits on the panel and not across its edge */
+.studio-split[data-library="open"] {
+  grid-template-columns: clamp(392px, 34vw, 560px) minmax(0, 1fr);
+}
+
+/* The video sits behind everything else. While trimming or mixing it gets its own space
+   instead, so nothing covers the picture being edited. */
 .theater-pane {
+  position: relative;
   display: flex;
   flex-direction: column;
+  justify-content: flex-end;
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
   background: var(--bg-canvas);
+}
+
+/* Keeps the header readable over bright footage */
+.theater-pane::before {
+  content: "";
+  position: absolute;
+  z-index: 1;
+  inset: 0 0 auto;
+  height: 116px;
+  background: linear-gradient(
+    color-mix(in srgb, var(--bg-canvas) 88%, transparent),
+    color-mix(in srgb, var(--bg-canvas) 62%, transparent) 45%,
+    transparent
+  );
+  pointer-events: none;
+}
+
+.theater-pane[data-editing="true"]::before {
+  display: none;
 }
 
 .theater-pane[data-fullscreen="true"] {
   position: fixed;
   inset: 0;
   z-index: 50;
+  background: #000000;
 }
 
-.theater-pane[data-fullscreen="true"] .clip-header {
+.theater-pane[data-fullscreen="true"] :is(.clip-header, .clip-strip),
+.theater-pane[data-fullscreen="true"]::before {
   display: none;
 }
 
-/* Clip title and its actions, above the video */
-.clip-header {
+.theater-stage {
+  position: absolute;
+  inset: 0;
   display: flex;
   align-items: center;
-  gap: var(--stl-space-2);
-  padding: 10px var(--stl-space-4);
+  justify-content: center;
+}
+
+.theater-pane[data-editing="true"] .theater-stage {
+  position: relative;
+  inset: auto;
+  flex: 1;
+  min-height: 0;
+  margin-top: 52px;
+}
+
+.theater-video-wrap {
+  position: absolute;
+  inset: 0;
+  container-type: size;
+  user-select: none;
+}
+
+/* Never cropped: what does not fit the window's shape is left empty at the bottom, where the
+   controls are. */
+.theater-video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  object-position: 50% 0;
+  display: block;
+}
+
+.theater-pane:is([data-editing="true"], [data-fullscreen="true"]) .theater-video {
+  object-position: 50% 50%;
+}
+
+/* Shows that a click plays the clip; the click itself lands on the video */
+.stage-play {
+  --cut: 18px;
+  position: absolute;
+  /* At most the middle of a 16:9 picture, for windows much taller than the video */
+  inset: min(38%, 28cqw) auto auto 50%;
+  translate: -50% -50%;
+  width: 88px;
+  height: 88px;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--bg-canvas) 78%, transparent);
+  color: var(--text-primary);
+  clip-path: var(--cut-shape);
+  pointer-events: none;
+  transition:
+    opacity var(--stl-dur-fast) var(--stl-ease-out),
+    scale var(--stl-dur-medium) var(--stl-ease-spring);
+}
+
+.theater-pane:is([data-editing="true"], [data-fullscreen="true"]) .stage-play {
+  top: 50%;
+}
+
+.stage-play[data-playing="true"] {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .stage-play[data-playing="true"] {
+    scale: 1.2;
+  }
+}
+
+/* Title, actions, scrub bar and filmstrip. The fade belongs to the block, so it always reaches
+   as high as the content does; clicks between the controls go through to the video. */
+.theater-controls {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 96px var(--stl-space-6) 18px;
+  background: linear-gradient(
+    transparent,
+    color-mix(in srgb, var(--bg-canvas) 70%, transparent) 92px,
+    color-mix(in srgb, var(--bg-canvas) 88%, transparent) 172px,
+    var(--bg-canvas) 236px
+  );
+  pointer-events: none;
+}
+
+.theater-controls > * > * {
+  pointer-events: auto;
+}
+
+.theater-pane[data-editing="true"] .theater-controls {
+  padding-top: 12px;
+  background: none;
+}
+
+.clip-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px var(--stl-space-4);
 }
 
 .clip-header-text {
-  flex: 1;
+  /* The actions move to their own row before the title gets cut short */
+  flex: 1 1 340px;
   min-width: 0;
 }
 
 .clip-header-title {
   margin: 0;
-  font-size: 16px;
-  font-weight: 700;
-  line-height: 1.35;
+  font-size: clamp(30px, 3.9vw, 52px);
+  font-weight: 800;
+  font-stretch: 112%;
+  letter-spacing: -0.025em;
+  line-height: 1.12;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* While editing, the picture needs the room more than the title does */
+.theater-pane[data-editing="true"] .clip-header-title {
+  font-size: 24px;
 }
 
 .clip-header-meta {
-  margin: 2px 0 0;
-  font-size: 13px;
-  color: var(--text-secondary);
+  margin: 4px 0 0;
+  font-size: 15px;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.win-btn[aria-pressed="true"] {
-  color: var(--text-primary);
+.clip-header-actions {
+  display: flex;
+  gap: 8px;
 }
 
-.theater-stage {
+/* Button that may sit on top of the video */
+.btn-overlay {
+  padding: 0 16px;
+  background: color-mix(in srgb, var(--surface-3) 88%, transparent);
+}
+
+.btn-overlay[aria-label] {
+  padding: 0;
+}
+
+.btn-overlay:hover {
+  background: var(--border-strong);
+}
+
+.btn-overlay[aria-expanded="true"] {
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+
+/* Filmstrip; the space on the right belongs to the save button */
+.clip-strip {
+  display: flex;
+  gap: 8px;
+  height: var(--strip-height);
+  margin-right: 264px;
+}
+
+.strip-all {
+  --cut: 12px;
+  flex: none;
+  flex-direction: column;
+  width: 76px;
+  height: 80px;
+  font-size: 13px;
+  background: var(--surface-2);
+  clip-path: var(--cut-shape);
+}
+
+.strip-all:hover {
+  background: var(--surface-hover);
+}
+
+.strip-all[aria-expanded="true"] {
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+
+.strip-list {
+  display: flex;
+  gap: 4px;
   flex: 1;
-  min-height: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: #000000;
-  position: relative;
-  overflow: hidden;
-}
-
-.theater-video-wrap {
-  position: relative;
-  width: 100%;
-  height: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-x: auto;
+  scrollbar-width: none;
   user-select: none;
 }
 
-.theater-video {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  background: #000000;
+.strip-list[data-dragging="true"],
+.strip-list[data-dragging="true"] .strip-clip {
+  cursor: grabbing;
+}
+
+/* Clips far outside the strip are not laid out or painted */
+.strip-item {
+  flex: none;
+  content-visibility: auto;
+  contain-intrinsic-size: 141px var(--strip-height);
+}
+
+.strip-clip {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 141px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* The frame's own shape is the selection ring around the picture */
+.strip-frame {
+  --cut: 12px;
   display: block;
+  padding: 4px;
+  clip-path: var(--cut-shape);
+  transition: background-color var(--stl-dur-instant) var(--stl-ease-out);
 }
 
-.stage-play-flash {
+.strip-frame .clip-thumb-box {
+  width: 133px;
+  height: 72px;
+}
+
+/* The strip clips outlines, so keyboard focus is a second ring inside the picture */
+.strip-clip:focus-visible {
+  outline: none;
+}
+
+.strip-clip:focus-visible .clip-thumb-box::after {
+  content: "";
   position: absolute;
-  inset: 50% auto auto 50%;
-  transform: translate(-50%, -50%);
-  width: 56px;
-  height: 56px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(6, 6, 6, 0.84);
-  color: #ffffff;
-  border: 2px solid #ffffff;
-  box-shadow: 4px 4px 0 #000000;
-  pointer-events: none;
+  inset: 0;
+  border: 3px solid var(--bg-canvas);
+  outline: 3px solid var(--stl-focus-color);
+  outline-offset: -6px;
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  .stage-play-flash {
-    animation: klop-stage-flash 240ms var(--stl-ease-out) both;
-  }
+/* No player controls in between when a clip cannot be played */
+.clip-header + .clip-strip {
+  margin-top: 10px;
 }
 
-@keyframes klop-stage-flash {
-  0% {
-    opacity: 0;
-    transform: translate(-50%, -50%) scale3d(0.84, 1.12, 1);
-  }
-  40% {
-    opacity: 1;
-    transform: translate(-50%, -50%) scale3d(1.04, 0.96, 1);
-  }
-  100% {
-    opacity: 0;
-    transform: translate(-50%, -50%) scale3d(1.14, 1.14, 1);
-  }
+.strip-when {
+  padding-left: 4px;
+  white-space: nowrap;
+}
+
+.strip-clip:is(:hover, [data-context-open="true"]) {
+  color: var(--text-primary);
+}
+
+.strip-clip:hover .strip-frame {
+  background: var(--border-strong);
+}
+
+.strip-clip[aria-current="true"] {
+  color: var(--text-primary);
+  font-weight: 700;
+}
+
+.strip-clip[aria-current="true"] .strip-frame {
+  background: var(--accent);
 }
 
 .theater-empty {
@@ -348,99 +594,118 @@ body,
   color: var(--text-secondary);
   width: 100%;
   height: 100%;
-  background-color: var(--bg-canvas);
 }
 
-.theater-dither-art {
-  width: 160px;
-  height: 88px;
+.theater-empty-mark {
+  color: var(--surface-3);
 }
 
 .theater-empty-title {
   margin: 0;
-  font-family: var(--font-pixel);
-  font-size: 16px;
-  font-weight: 400;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  font-size: 28px;
+  font-weight: 800;
+  font-stretch: 112%;
+  letter-spacing: -0.02em;
   color: var(--text-primary);
 }
 
 .theater-empty-sub {
   margin: 0;
-  font-size: 13px;
+  font-size: 15px;
   color: var(--text-secondary);
-  max-width: 48ch;
-  line-height: 1.55;
+  max-width: 44ch;
+  line-height: 1.5;
 }
 
 .theater-error {
+  --cut: 20px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: 14px;
-  padding: 28px;
+  padding: 32px;
   max-width: 440px;
+  font-size: 15px;
+  line-height: 1.5;
   text-align: center;
-  color: #ffffff;
-  border: 2px solid var(--danger);
-  background: #0a0a0a;
-  box-shadow: 4px 4px 0 var(--danger);
+  color: var(--text-primary);
+  background: var(--surface-1);
+  clip-path: var(--cut-shape);
 }
 
 /* ==================== Unified Custom Player, Trim Timeline & Multi-Track Drawer ==================== */
 .timeline-dock {
   --timeline-gutter: 236px;
-  display: flex;
-  flex-direction: column;
-  background: var(--bg-canvas);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 14px;
   user-select: none;
 }
 
-.transport-bar {
-  display: flex;
-  align-items: center;
+/* Trimming and mixing: the scrub bar gets a full row, lined up with the waveforms below it,
+   and everything stays clear of the save button. */
+.timeline-dock[data-panel="true"] {
+  grid-template-columns: auto auto;
   justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 4px var(--stl-space-4) 10px;
+  margin-right: 264px;
+}
+
+.timeline-dock[data-panel="true"] > :is(.timeline-ruler-row, .tracks-drawer, .trim-panel) {
+  grid-column: 1 / -1;
+}
+
+.timeline-dock[data-panel="true"] > .timeline-ruler-row {
+  order: 1;
+}
+
+.timeline-dock[data-panel="true"] > :is(.tracks-drawer, .trim-panel) {
+  order: 2;
+}
+
+.theater-pane[data-fullscreen="true"] .timeline-dock {
+  margin-right: 0;
 }
 
 .transport-group {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
   min-width: 0;
 }
 
-.transport-play-btn {
-  min-width: 44px;
-  min-height: 44px;
-  padding: 0 12px;
+.transport-group .win-btn {
+  color: var(--text-primary);
+}
+
+/* Lines the outer icons up with the title and the buttons above, not their hit areas */
+.transport-group > .win-btn:first-child {
+  margin-inline-start: -14px;
+}
+
+.transport-group > .win-btn:last-child {
+  margin-inline-end: -14px;
 }
 
 .transport-timecode {
-  font-size: 13px;
+  font-size: 15px;
   font-weight: 700;
-  margin-inline: 4px;
   white-space: nowrap;
 }
 
-.transport-time-dur {
-  color: var(--text-secondary);
-  font-weight: 600;
+.transport-group--end .transport-timecode {
+  margin-inline-end: 6px;
 }
 
 .transport-toggle {
-  padding: 0 12px;
-  border-color: transparent;
+  padding: 0 14px;
   background: transparent;
   color: var(--text-secondary);
 }
 
 .transport-toggle:hover {
-  background: var(--surface-2);
+  background: var(--surface-hover);
   color: var(--text-primary);
 }
 
@@ -462,8 +727,8 @@ input[type="range"].studio-slider.transport-volume {
 }
 
 .mix-dirty-dot {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   background: var(--warning-text);
   flex-shrink: 0;
 }
@@ -473,7 +738,7 @@ input[type="range"].studio-slider.transport-volume {
   display: grid;
   grid-template-columns: 1fr;
   align-items: stretch;
-  padding: 10px var(--stl-space-4) 6px;
+  padding: 6px 0;
 }
 
 .timeline-ruler-row[data-aligned="true"] {
@@ -490,8 +755,6 @@ input[type="range"].studio-slider.transport-volume {
 .timeline-track {
   position: relative;
   height: 32px;
-  border: 1px solid var(--border-strong);
-  background: var(--surface-2);
   cursor: pointer;
   touch-action: none;
 }
@@ -508,12 +771,37 @@ input[type="range"].studio-slider.transport-volume {
   cursor: ew-resize;
 }
 
+/* The visible bar: slim for scrubbing, full height while there is a range to trim */
+.timeline-progress {
+  position: absolute;
+  inset: 11px 0;
+  overflow: hidden;
+  background: var(--surface-3);
+}
+
+.timeline-track:hover .timeline-progress {
+  inset: 9px 0;
+}
+
+.timeline-track[data-trimming] .timeline-progress {
+  inset: 0;
+}
+
+.playhead-layer.timeline-progress-fill::before {
+  inset: 0 100% 0 -100%;
+  width: 100%;
+  background: var(--accent);
+}
+
+.timeline-track[data-trimming] .timeline-progress-fill::before {
+  opacity: 0.45;
+}
+
 .timeline-mask {
   position: absolute;
   top: 0;
   bottom: 0;
-  background-color: rgba(0, 0, 0, 0.56);
-  background-image: var(--dither-pattern-checker);
+  background: color-mix(in srgb, var(--bg-canvas) 72%, transparent);
   pointer-events: none;
 }
 
@@ -527,12 +815,7 @@ input[type="range"].studio-slider.transport-volume {
   bottom: 0;
   border-top: 3px solid var(--accent);
   border-bottom: 3px solid var(--accent);
-  background: rgba(255, 255, 255, 0.06);
   pointer-events: none;
-}
-
-:root[data-theme="light"] .timeline-selection {
-  background: rgba(12, 12, 12, 0.08);
 }
 
 /* Spans the whole bar and slides by transform, so moving it never causes layout */
@@ -541,6 +824,11 @@ input[type="range"].studio-slider.transport-volume {
   inset: 0;
   z-index: 3;
   pointer-events: none;
+}
+
+/* The first layer fills the bar behind the trim range */
+.timeline-progress-fill {
+  z-index: 0;
 }
 
 .playhead-layer::before {
@@ -552,17 +840,13 @@ input[type="range"].studio-slider.transport-volume {
 }
 
 .timeline-playhead {
-  top: -4px;
-  bottom: -4px;
+  top: 1px;
+  bottom: 1px;
 }
 
-.timeline-playhead-cap {
-  position: absolute;
-  top: -2px;
-  left: -5px;
-  width: 10px;
-  height: 6px;
-  background: var(--text-primary);
+.timeline-playhead::before {
+  inset-inline-start: -2px;
+  width: 4px;
 }
 
 /* Draggable Trim Start / End Handles (Law 14: >= 44px hit target via ::after) */
@@ -573,8 +857,6 @@ input[type="range"].studio-slider.transport-volume {
   width: 12px;
   margin-left: -6px;
   background: var(--accent);
-  border: 1px solid var(--accent-contrast);
-  box-shadow: var(--stl-shadow-1);
   cursor: ew-resize;
   z-index: 4;
   display: flex;
@@ -619,12 +901,10 @@ input[type="range"].studio-slider.transport-volume {
   bottom: calc(100% + 8px);
   left: 50%;
   transform: translateX(-50%);
-  padding: 2px 6px;
+  padding: 3px 8px;
   background: var(--accent);
   color: var(--accent-contrast);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--stl-shadow-1);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 700;
   white-space: nowrap;
   pointer-events: none;
@@ -632,8 +912,7 @@ input[type="range"].studio-slider.transport-volume {
 
 /* Collapsible Multi-Track Audio Waveforms & Per-Track Mixer Drawer */
 .tracks-drawer {
-  border-top: 1px solid var(--border-subtle);
-  padding: 8px var(--stl-space-4);
+  padding: 4px 0 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -672,12 +951,10 @@ input[type="range"].studio-slider.transport-volume {
   flex-direction: column;
   justify-content: center;
   gap: 4px;
-  padding: 5px 8px;
-  border: 1px solid var(--border-subtle);
+  padding: 5px 10px;
   background: var(--surface-1);
   min-width: 0;
-  transition: border-color var(--stl-dur-fast) var(--stl-ease-out),
-    opacity var(--stl-dur-fast) var(--stl-ease-out);
+  transition: opacity var(--stl-dur-fast) var(--stl-ease-out);
 }
 
 .track-lane-row[data-audible="false"] .track-lane-controls {
@@ -685,8 +962,7 @@ input[type="range"].studio-slider.transport-volume {
 }
 
 .track-lane-row[data-solo="true"] .track-lane-controls {
-  border-color: var(--warning-text);
-  box-shadow: inset 3px 0 0 var(--warning-text);
+  box-shadow: inset 4px 0 0 var(--warning-text);
 }
 
 .track-lane-head {
@@ -697,7 +973,7 @@ input[type="range"].studio-slider.transport-volume {
 }
 
 .track-lane-name {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 700;
   color: var(--text-primary);
   white-space: nowrap;
@@ -735,10 +1011,8 @@ input[type="range"].studio-slider.transport-volume {
   padding: 0;
   font-size: 12px;
   font-weight: 800;
-  background: var(--surface-2);
-  border-color: var(--border-strong);
-  color: var(--text-secondary);
-  box-shadow: none;
+  background: var(--surface-3);
+  color: var(--text-primary);
   flex-shrink: 0;
 }
 
@@ -749,20 +1023,17 @@ input[type="range"].studio-slider.transport-volume {
 }
 
 .track-sm-btn:hover {
-  color: var(--text-primary);
-  border-color: var(--accent);
+  background: var(--surface-hover);
 }
 
 .track-solo-btn[aria-pressed="true"] {
   background: var(--warning);
-  border-color: var(--warning-text);
   color: #ffffff;
 }
 
 .track-mute-btn[aria-pressed="true"] {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--accent-contrast);
+  background: var(--text-primary);
+  color: var(--bg-canvas);
 }
 
 input[type="range"].studio-slider.track-vol-slider {
@@ -785,7 +1056,6 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
 .waveform-lane {
   position: relative;
   min-height: 54px;
-  border: 1px solid var(--border-subtle);
   background: var(--surface-1);
   overflow: hidden;
   cursor: pointer;
@@ -793,14 +1063,17 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
 }
 
 .waveform-lane:hover {
-  border-color: var(--accent);
+  background: var(--surface-2);
 }
 
+/* Out of flow, so the canvas follows the lane's height instead of stretching it */
 .waveform-canvas {
-  display: block;
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
-  image-rendering: crisp-edges;
+  /* Read by the drawing code: the canvas cannot resolve the accent token itself */
+  color: var(--accent);
 }
 
 .tracks-footer {
@@ -819,9 +1092,8 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
 
 .tracks-empty {
   padding: 12px;
-  border: 1px dashed var(--border-strong);
   background: var(--surface-1);
-  font-size: 12px;
+  font-size: 14px;
   color: var(--text-secondary);
   text-align: center;
 }
@@ -831,8 +1103,7 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 10px var(--stl-space-4);
-  border-top: 1px solid var(--border-subtle);
+  padding: 4px 0 0;
 }
 
 .trim-row {
@@ -868,20 +1139,37 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
   text-align: right;
 }
 
-/* Clip Browser Rail (Right Sidebar) */
+/* Clip list */
+.clip-rail[hidden] {
+  display: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .clip-rail {
+    animation: klop-rail-in var(--stl-dur-medium) var(--stl-ease-out);
+  }
+}
+
+@keyframes klop-rail-in {
+  from {
+    opacity: 0;
+    transform: translateX(-24px);
+  }
+}
+
 .clip-rail {
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--bg-chrome);
-  border-left: 1px solid var(--border-subtle);
+  padding-top: 52px;
+  background: var(--bg-canvas);
 }
 
 .clip-rail-header {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 12px;
+  padding: 12px 16px 8px;
 }
 
 .rail-row {
@@ -895,17 +1183,16 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
 }
 
 .rail-row > .win-btn {
-  border-color: var(--border-subtle);
+  background: var(--surface-2);
 }
 
 .rail-row > .win-btn[aria-pressed="true"] {
   background: var(--accent);
-  border-color: var(--accent);
   color: var(--accent-contrast);
 }
 
 .clip-list {
-  padding: 0 12px 12px;
+  padding: 0 16px 12px;
 }
 
 .clip-day {
@@ -914,10 +1201,10 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
   z-index: 2;
   margin: 0;
   padding: 10px 0 8px;
-  background: var(--bg-chrome);
-  font-size: 13px;
+  background: var(--bg-canvas);
+  font-size: 15px;
   font-weight: 700;
-  color: var(--text-secondary);
+  color: var(--text-primary);
 }
 
 .clip-group-list {
@@ -929,23 +1216,22 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
 /* Rows far off screen are not laid out or painted */
 .clip-item {
   content-visibility: auto;
-  contain-intrinsic-size: auto 90px;
+  contain-intrinsic-size: auto 106px;
 }
 
 .clip-row {
   display: grid;
-  grid-template-columns: 128px minmax(0, 1fr);
-  gap: 10px;
+  grid-template-columns: 160px minmax(0, 1fr);
+  gap: 16px;
   align-items: center;
   width: 100%;
   padding: 8px;
-  border: 1px solid transparent;
+  border: 0;
   background: transparent;
   color: var(--text-primary);
   font-family: inherit;
   text-align: left;
   cursor: pointer;
-  outline-offset: -2px;
   transition: background-color var(--stl-dur-instant) var(--stl-ease-out);
 }
 
@@ -954,26 +1240,25 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
 }
 
 .clip-row[aria-current="true"] {
-  background: var(--surface-3);
-  box-shadow: inset 4px 0 0 var(--accent);
+  background: var(--accent);
+  color: var(--accent-contrast);
 }
 
 .clip-row[data-context-open="true"] {
   background: var(--surface-hover);
-  border-color: var(--accent);
-  box-shadow: var(--stl-shadow-1);
 }
 
 .clip-row[data-picked="true"] {
   background: var(--surface-3);
-  border-color: var(--accent);
+  color: var(--text-primary);
+  box-shadow: inset 5px 0 0 var(--accent);
 }
 
 .clip-thumb-star {
   position: absolute;
-  top: 3px;
-  left: 3px;
-  padding: 2px;
+  top: 0;
+  right: 0;
+  padding: 3px;
   background: #000000;
   color: #ffffff;
 }
@@ -983,13 +1268,12 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
   align-items: center;
   gap: 4px;
   min-height: 52px;
-  padding: 0 8px 0 16px;
-  border-top: 1px solid var(--border-subtle);
+  padding: 0 16px 6px;
 }
 
 .rail-footer-text {
   flex: 1;
-  font-size: 13px;
+  font-size: 14px;
   color: var(--text-secondary);
 }
 
@@ -1010,27 +1294,23 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
   width: 100%;
   min-height: var(--stl-hit-min);
   padding: 0 12px;
-  border: 1px solid transparent;
-  border-radius: var(--stl-radius-xs);
+  border: 0;
   background: transparent;
   color: var(--text-primary);
-  font-family: var(--font-mono);
-  font-size: 13px;
+  font-family: var(--font-ui);
+  font-size: 14px;
   font-weight: 600;
   text-align: left;
   cursor: pointer;
   transition:
     background-color var(--stl-dur-instant) var(--stl-ease-out),
     color var(--stl-dur-instant) var(--stl-ease-out),
-    border-color var(--stl-dur-instant) var(--stl-ease-out),
     transform var(--stl-dur-instant) var(--stl-ease-spring);
 }
 
 .clip-menu-item:hover,
 .clip-menu-item:focus-visible {
-  background: var(--surface-2);
-  border-color: var(--border-strong);
-  color: var(--text-primary);
+  background: var(--surface-hover);
 }
 
 .clip-menu-item:active {
@@ -1043,8 +1323,7 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
 
 .clip-menu-item--destructive:hover,
 .clip-menu-item--destructive:focus-visible {
-  background: var(--danger);
-  border-color: var(--danger);
+  background: var(--danger-fill);
   color: var(--danger-contrast);
 }
 
@@ -1056,9 +1335,8 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
 
 .clip-thumb-box {
   position: relative;
-  width: 128px;
-  height: 72px;
-  border-radius: var(--stl-radius-xs);
+  width: 160px;
+  height: 90px;
   overflow: hidden;
   background: #000000;
   flex-shrink: 0;
@@ -1079,15 +1357,14 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
 
 .clip-thumb-dur {
   position: absolute;
-  right: 3px;
-  bottom: 3px;
-  padding: 1px 4px;
-  border-radius: 0;
+  left: 0;
+  bottom: 0;
+  padding: 2px 6px;
   background: #000000;
   color: #ffffff;
-  font-family: var(--font-mono);
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .clip-row-info {
@@ -1102,42 +1379,35 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 1.3;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.25;
   overflow: hidden;
   overflow-wrap: anywhere;
 }
 
 .tag-chip {
-  font-family: var(--font-mono);
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 600;
   line-height: 1.25;
-  padding: 1px 5px;
-  border-radius: var(--stl-radius-xs);
-  border: 1px solid var(--border-subtle);
+  padding: 3px 7px;
   background: var(--badge-bg);
   color: var(--text-primary);
   flex-shrink: 0;
 }
 
+.clip-row[aria-current="true"]:not([data-picked]) .clip-row-meta {
+  color: inherit;
+}
+
 .clip-row-meta {
-  font-size: 12px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
   line-height: 1.3;
   color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.rail-empty-ascii {
-  padding: 24px 14px;
-  text-align: center;
-  font-size: 12px;
-  color: var(--text-secondary);
-  border: 1px dashed var(--border-strong);
-  background: var(--surface-1);
 }
 
 .rail-empty {
@@ -1151,7 +1421,7 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
   color: var(--text-secondary);
 }
 
-/* ==================== Secondary Studio Views (Sources / Audio / Settings) ==================== */
+/* ==================== Sources, Audio and Settings ==================== */
 .prefs-stage {
   position: relative;
   flex: 1;
@@ -1167,91 +1437,40 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
   z-index: 1;
 }
 
-.settings-backdrop {
-  position: absolute;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  overflow: hidden;
-  user-select: none;
-}
-
-.settings-backdrop-canvas {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  opacity: 0.075;
-  /* Strongly attenuate behind the central settings column so foreground controls stay calm & legible */
-  -webkit-mask-image: radial-gradient(
-    ellipse 58% 72% at 50% 48%,
-    rgba(0, 0, 0, 0.08) 0%,
-    rgba(0, 0, 0, 0.45) 56%,
-    rgba(0, 0, 0, 1) 100%
-  );
-  mask-image: radial-gradient(
-    ellipse 58% 72% at 50% 48%,
-    rgba(0, 0, 0, 0.08) 0%,
-    rgba(0, 0, 0, 0.45) 56%,
-    rgba(0, 0, 0, 1) 100%
-  );
-}
-
-:root[data-theme="light"] .settings-backdrop-canvas {
-  opacity: 0.065;
-}
-
 .prefs-container {
-  max-width: 840px;
+  max-width: 860px;
   width: 100%;
   margin: 0 auto;
-  padding: var(--stl-space-5) var(--stl-space-6) var(--stl-space-6);
+  padding: var(--stl-space-5) var(--stl-space-6) 40px;
   display: flex;
   flex-direction: column;
-  gap: var(--stl-space-5);
+  gap: 28px;
 }
 
-/* Compact 1-Bit Dithered View Banner */
-.studio-banner {
-  display: grid;
-  grid-template-columns: 144px 1fr auto;
+.view-header {
+  display: flex;
   align-items: center;
   gap: var(--stl-space-4);
-  padding: 10px 14px;
-  border: 2px solid var(--border-strong);
-  background: var(--surface-1);
-  box-shadow: var(--stl-shadow-2);
 }
 
-.studio-banner-art {
-  width: 144px;
-  height: 64px;
-  border: 1px solid var(--border-strong);
-}
-
-.studio-banner-body {
+.view-header-text {
+  flex: 1;
   min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
 }
 
-.studio-banner-title {
+.view-title {
   margin: 0;
-  font-family: var(--font-pixel);
-  font-size: 16px;
-  font-weight: 400;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--text-primary);
+  font-size: 36px;
+  font-weight: 800;
+  font-stretch: 112%;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
 }
 
-.studio-banner-meta {
-  margin: 0;
-  font-size: 12px;
+.view-meta {
+  margin: 4px 0 0;
+  font-size: 15px;
   color: var(--text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .prefs-section {
@@ -1264,26 +1483,21 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding-bottom: 8px;
-  border-bottom: 2px solid var(--border-strong);
-  margin-bottom: 12px;
+  margin-bottom: 10px;
 }
 
 .prefs-section-title {
   margin: 0;
-  font-size: 14px;
+  font-size: 18px;
   font-weight: 700;
   color: var(--text-primary);
 }
 
 .prefs-list {
+  --cut: 16px;
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--stl-radius-xs);
   background: var(--surface-1);
-  box-shadow: var(--stl-shadow-1);
-  overflow: hidden;
 }
 
 .pref-row {
@@ -1291,8 +1505,8 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
   align-items: center;
   justify-content: space-between;
   gap: var(--stl-space-4);
-  padding: 12px 16px;
-  min-height: 58px;
+  padding: 12px 20px;
+  min-height: 64px;
   border-bottom: 1px solid var(--border-subtle);
   flex-wrap: wrap;
 }
@@ -1309,13 +1523,14 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
 }
 
 .pref-label {
-  font-size: 13px;
+  font-size: 15px;
   font-weight: 700;
   color: var(--text-primary);
 }
 
 .pref-hint {
-  font-size: 12px;
+  font-size: 13px;
+  line-height: 1.4;
   color: var(--text-secondary);
 }
 
@@ -1323,8 +1538,8 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
   flex-wrap: nowrap;
 }
 
-/* Square on/off switch; the 44px button is the hit area, ::before draws the track */
-.pixel-switch {
+/* On/off switch; the 44px button is the hit area, ::before draws the track */
+.switch {
   position: relative;
   flex: none;
   width: 52px;
@@ -1335,46 +1550,52 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
   cursor: pointer;
 }
 
-.pixel-switch::before {
+.switch::before {
   content: "";
   position: absolute;
-  inset: 11px 4px;
-  border: 1px solid var(--border-strong);
+  --cut: 6px;
+  inset: 9px 0;
   background: var(--surface-3);
+  clip-path: var(--cut-shape);
   transition: background-color var(--stl-dur-fast) var(--stl-ease-out);
 }
 
-.pixel-switch-thumb {
+.switch-thumb {
+  --cut: 4px;
   position: absolute;
-  top: 15px;
-  left: 8px;
-  width: 14px;
-  height: 14px;
+  top: 13px;
+  left: 4px;
+  width: 18px;
+  height: 18px;
   background: var(--text-secondary);
+  clip-path: var(--cut-shape);
   transition: transform var(--stl-dur-fast) var(--stl-ease-spring);
 }
 
-.pixel-switch[aria-checked="true"]::before {
+.switch[aria-checked="true"]::before {
   background: var(--accent);
-  border-color: var(--accent);
 }
 
-.pixel-switch[aria-checked="true"] .pixel-switch-thumb {
+.switch[aria-checked="true"] .switch-thumb {
   background: var(--accent-contrast);
-  transform: translateX(22px);
+  transform: translateX(26px);
 }
 
-.pixel-switch:hover::before {
-  border-color: var(--text-primary);
+.switch:hover::before {
+  background: var(--border-strong);
 }
 
-.pixel-switch:disabled {
+.switch[aria-checked="true"]:hover::before {
+  background: var(--accent-hover);
+}
+
+.switch:disabled {
   opacity: 0.4;
   cursor: not-allowed;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pixel-switch-thumb,
+  .switch-thumb,
   .buffer-fill,
   .vu-fill {
     transition: none;
@@ -1382,11 +1603,11 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
 }
 
 @media (forced-colors: active) {
-  .pixel-switch-thumb {
+  .switch-thumb {
     background: CanvasText;
   }
 
-  .pixel-switch[aria-checked="true"] .pixel-switch-thumb {
+  .switch[aria-checked="true"] .switch-thumb {
     background: Highlight;
   }
 }
@@ -1403,32 +1624,25 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 10px 14px;
-  min-height: 58px;
-  border-radius: var(--stl-radius-xs);
-  border: 1px solid var(--border-strong);
+  padding: 10px 18px;
+  min-height: 64px;
   background: var(--surface-1);
   color: var(--text-primary);
   text-align: left;
   width: 100%;
-  box-shadow: var(--stl-shadow-1);
 }
 
 .source-item:hover:not(:disabled) {
-  background: var(--surface-2);
-  border-color: var(--accent);
+  background: var(--surface-hover);
 }
 
 .source-item[aria-pressed="true"] {
   background: var(--accent);
-  border-color: var(--accent);
   color: var(--accent-contrast);
-  box-shadow: var(--stl-shadow-2);
 }
 
 .source-item[aria-pressed="true"] .source-item-sub {
-  opacity: 0.8;
-  color: var(--accent-contrast);
+  color: inherit;
 }
 
 .source-item-body {
@@ -1440,7 +1654,7 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
 }
 
 .source-item-title {
-  font-size: 13px;
+  font-size: 15px;
   font-weight: 700;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1448,22 +1662,21 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
 }
 
 .source-item-sub {
-  font-size: 12px;
+  font-size: 13px;
+  font-weight: 500;
   color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-/* Crisp Pixel Segmented Control */
+/* Segmented control */
 .segmented {
   display: inline-flex;
   flex-wrap: wrap;
   gap: 2px;
   padding: 3px;
-  border-radius: var(--stl-radius-xs);
-  background: var(--surface-2);
-  border: 1px solid var(--border-strong);
+  background: var(--surface-3);
 }
 
 .segmented--fill {
@@ -1476,13 +1689,11 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
 
 .seg-btn {
   min-height: 38px;
-  padding: 0 11px;
-  border-radius: var(--stl-radius-xs);
-  border: 1px solid transparent;
+  padding: 0 13px;
   background: transparent;
-  color: var(--text-secondary);
-  font-size: 12px;
-  font-weight: 700;
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 600;
   position: relative;
 }
 
@@ -1493,24 +1704,20 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
 }
 
 .seg-btn:hover {
-  color: var(--text-primary);
-  background: var(--surface-hover);
-  border-color: var(--border-subtle);
+  background: var(--border-strong);
 }
 
 .seg-btn[aria-pressed="true"] {
   background: var(--accent);
-  border-color: var(--accent);
   color: var(--accent-contrast);
 }
 
 /* Option this PC cannot use (e.g. AV1 without an AV1 hardware encoder). */
 .seg-btn:disabled {
-  opacity: 0.4;
+  opacity: 0.45;
   cursor: not-allowed;
   background: transparent;
-  border-color: transparent;
-  color: var(--text-secondary);
+  color: var(--text-primary);
 }
 
 /* Editable last segment for custom framerate entry (Law 14: 44px vertical hit area) */
@@ -1527,12 +1734,12 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
   width: 78px;
   min-height: 38px;
   padding: 0 8px;
-  border-radius: var(--stl-radius-xs);
-  border: 1px dashed var(--border-subtle);
+  border: 1px solid transparent;
   background: transparent;
   color: var(--text-primary);
-  font-size: 12px;
-  font-weight: 700;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
   text-align: center;
   cursor: text;
   transition:
@@ -1543,41 +1750,32 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
 }
 
 .seg-input::placeholder {
-  color: var(--text-secondary);
-  opacity: 1;
+  color: var(--text-primary);
+  opacity: 0.8;
 }
 
 .seg-input:hover {
-  color: var(--text-primary);
-  background: var(--surface-hover);
-  border-style: solid;
-  border-color: var(--border-strong);
+  background: var(--border-strong);
 }
 
 .seg-input:focus {
-  background: var(--surface-1);
-  border-style: solid;
+  background: var(--bg-canvas);
   border-color: var(--accent);
-  color: var(--text-primary);
 }
 
 .seg-input[data-active="true"]:not(:focus) {
   background: var(--accent);
-  border-style: solid;
-  border-color: var(--accent);
   color: var(--accent-contrast);
 }
 
 .seg-input[data-active="true"]:not(:focus):hover {
   background: var(--accent-hover);
-  border-color: var(--accent-hover);
 }
 
 .seg-input[data-state="error"] {
-  border-style: solid;
   border-color: var(--danger);
   color: var(--danger);
-  background: var(--surface-1);
+  background: var(--bg-canvas);
 }
 
 @media (pointer: coarse) {
@@ -1587,7 +1785,7 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
   }
 }
 
-/* ==================== Audio Mixer Rows + ASCII VU Meters ==================== */
+/* ==================== Audio Sources and Level Meters ==================== */
 .mixer-toolbar {
   display: flex;
   align-items: center;
@@ -1598,13 +1796,10 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
 }
 
 .mixer-list {
+  --cut: 16px;
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--stl-radius-xs);
   background: var(--surface-1);
-  box-shadow: var(--stl-shadow-1);
-  overflow: hidden;
 }
 
 .audio-strip {
@@ -1612,7 +1807,7 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
   grid-template-columns: 52px minmax(0, 1fr) auto;
   gap: var(--stl-space-4);
   align-items: center;
-  padding: 12px 14px;
+  padding: 14px 20px;
   border-bottom: 1px solid var(--border-subtle);
   transition: opacity var(--stl-dur-fast) var(--stl-ease-out);
 }
@@ -1653,7 +1848,7 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
 
 .audio-strip-name {
   font-weight: 700;
-  font-size: 13px;
+  font-size: 15px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1668,17 +1863,15 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
 }
 
 .audio-status-chip[data-status="default"] {
-  border-color: var(--accent);
-  color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-contrast);
 }
 
 .audio-status-chip[data-status="reconnecting"] {
-  border-color: var(--warning-text);
   color: var(--warning-text);
 }
 
 .audio-status-chip[data-status="disconnected"] {
-  border-color: var(--border-subtle);
   color: var(--text-secondary);
 }
 
@@ -1706,23 +1899,19 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
 }
 
 .audio-offline-note {
-  font-size: 12px;
-  letter-spacing: 0.04em;
+  font-size: 13px;
   color: var(--text-secondary);
   line-height: 1.2;
 }
 
 .vu-track {
   height: 6px;
-  border-radius: 0;
-  border: 1px solid var(--border-subtle);
-  background: var(--dither-pattern-checker);
+  background: var(--surface-3);
   overflow: hidden;
 }
 
 .vu-fill {
   height: 100%;
-  border-radius: 0;
   background: var(--success-text);
   transform-origin: left center;
   transition: transform 60ms var(--stl-ease-out), background-color 90ms var(--stl-ease-out);
@@ -1736,12 +1925,10 @@ input[type="range"].studio-slider.track-vol-slider::-moz-range-thumb {
   background: var(--danger);
 }
 
-/* Native Range Slider (crisp square pixel fader) */
+/* Native range slider */
 input[type="range"].studio-slider {
   --slider-track-size: 6px;
   --slider-thumb-size: 16px;
-  --slider-track-radius: 0px;
-  --slider-thumb-radius: 0px;
   --slider-track-color: var(--surface-3);
   --slider-fill-color: var(--accent);
   --slider-thumb-color: var(--accent);
@@ -1774,8 +1961,6 @@ input[type="range"].studio-slider {
 
 input[type="range"].studio-slider::-webkit-slider-runnable-track {
   block-size: var(--slider-track-size);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--slider-track-radius);
   background: linear-gradient(
     var(--slider-direction),
     var(--slider-fill-color) var(--slider-progress),
@@ -1789,10 +1974,8 @@ input[type="range"].studio-slider::-webkit-slider-thumb {
   inline-size: 12px;
   block-size: 18px;
   margin-block-start: -7px;
-  border: 2px solid var(--bg-canvas);
-  border-radius: var(--slider-thumb-radius);
+  border: 0;
   background: var(--slider-thumb-color);
-  box-shadow: 0 0 0 1px var(--border-strong);
   transition: transform var(--stl-dur-instant) var(--stl-ease-spring);
 }
 
@@ -1802,60 +1985,79 @@ input[type="range"].studio-slider:active::-webkit-slider-thumb {
 
 input[type="range"].studio-slider::-moz-range-track {
   block-size: var(--slider-track-size);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--slider-track-radius);
   background: var(--slider-track-color);
 }
 
 input[type="range"].studio-slider::-moz-range-progress {
   block-size: var(--slider-track-size);
-  border-radius: var(--slider-track-radius);
   background: var(--slider-fill-color);
 }
 
 input[type="range"].studio-slider::-moz-range-thumb {
   inline-size: 12px;
   block-size: 18px;
-  border: 2px solid var(--bg-canvas);
-  border-radius: var(--slider-thumb-radius);
+  border: 0;
   background: var(--slider-thumb-color);
 }
 
 /* ==================== Permanent Bottom Replay Dock ==================== */
 .replay-dock {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(160px, 240px) auto;
-  align-items: center;
-  gap: var(--stl-space-4);
-  padding: 0 var(--stl-space-4);
-  background: var(--bg-chrome);
-  border-top: 1px solid var(--border-strong);
-}
-
-.dock-status {
   display: flex;
   align-items: center;
-  gap: 10px;
+  justify-content: flex-end;
+  gap: 28px;
+  padding: 14px var(--stl-space-6) 18px;
+  background: var(--surface-1);
+}
+
+/* Same corner as in the full-width dock, so the save button never moves */
+.replay-dock[data-floating="true"] {
+  justify-self: end;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  height: calc(var(--strip-height) + 18px);
+  padding: 0 var(--stl-space-6) 18px 0;
+  background: transparent;
+}
+
+/* Replay status in the header */
+.replay-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   min-width: 0;
 }
 
 .live-dot {
-  width: 10px;
-  height: 10px;
-  border-radius: 0;
+  --cut: 4px;
+  width: 16px;
+  height: 16px;
   background: var(--text-secondary);
+  clip-path: var(--cut-shape);
   flex-shrink: 0;
 }
 
-.dock-status-text {
+.replay-status > .stl-btn {
+  flex: none;
+  min-height: 36px;
+}
+
+.replay-status > .stl-btn::after {
+  content: "";
+  position: absolute;
+  inset: -4px 0;
+}
+
+.replay-status-text {
   min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
 }
 
-.dock-status-primary {
-  font-size: 13px;
+.replay-status-primary {
+  font-size: 16px;
   font-weight: 700;
   color: var(--text-primary);
   overflow: hidden;
@@ -1863,16 +2065,9 @@ input[type="range"].studio-slider::-moz-range-thumb {
   white-space: nowrap;
 }
 
-.dock-status-specs {
-  font-size: 12px;
-  color: var(--text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.dock-status-error {
-  font-size: 12px;
+.replay-status-error,
+.replay-status-warning {
+  font-size: 14px;
   color: var(--danger);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1880,30 +2075,42 @@ input[type="range"].studio-slider::-moz-range-thumb {
 }
 
 .dock-buffer {
+  flex: 1;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 8px;
+  min-width: 0;
 }
 
 .dock-buffer-head {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  font-size: 12px;
+  font-size: 14px;
   color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
+/* One cell per second of replay (up to 30), cut out of a solid bar */
 .buffer-track {
-  height: 6px;
-  border-radius: 0;
-  border: 1px solid var(--border-strong);
-  background: var(--dither-pattern-checker);
+  height: 20px;
+  background: var(--surface-3);
   overflow: hidden;
+  mask-image: linear-gradient(to right, #000 calc(100% - 3px), transparent 0);
+  mask-size: calc((100% + 3px) / var(--cells)) 100%;
+}
+
+[data-floating="true"] > .dock-buffer {
+  flex: none;
+}
+
+[data-floating="true"] .buffer-track {
+  height: 10px;
 }
 
 .buffer-fill {
   height: 100%;
-  border-radius: 0;
   background: var(--accent);
   transform-origin: left center;
   transition: transform 220ms var(--stl-ease-out);
@@ -1913,28 +2120,41 @@ input[type="range"].studio-slider::-moz-range-thumb {
   color: var(--danger);
 }
 
-.dock-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  grid-column: -2;
+/* The most used button is the largest, and the clearest echo of the logo's shape */
+.dock-save {
+  --cut: 18px;
+  min-width: 244px;
+  min-height: 72px;
+  padding: 0 24px;
+  gap: 14px;
+  font-size: 20px;
+  font-weight: 800;
+  font-stretch: 108%;
 }
 
-/* ==================== Clean 1-Bit Studio Buttons & Inputs ==================== */
+/* ==================== Buttons & Inputs ==================== */
 .studio-input {
   min-height: 44px;
   padding: 0 12px;
-  border-radius: var(--stl-radius-xs);
-  border: 1px solid var(--border-strong);
-  background: var(--surface-2);
+  border: 1px solid transparent;
+  background-color: var(--surface-2);
   color: var(--text-primary);
-  font-family: var(--font-mono);
-  font-size: 13px;
+  font-family: var(--font-ui);
+  font-size: 14px;
   width: 100%;
 }
 
 .studio-input:hover {
-  border-color: var(--accent);
+  background-color: var(--surface-hover);
+}
+
+.studio-input::placeholder {
+  color: var(--text-secondary);
+  opacity: 1;
+}
+
+:is(.prefs-list, .dialog-inner) .studio-input {
+  background-color: var(--surface-3);
 }
 
 .studio-input[data-state="error"] {
@@ -1965,83 +2185,69 @@ input[type="range"].studio-slider::-moz-range-thumb {
 
 .btn-primary {
   background: var(--accent);
-  border-color: var(--accent);
   color: var(--accent-contrast);
-  padding: 0 16px;
-  box-shadow: var(--stl-shadow-2);
+  padding: 0 18px;
+  font-weight: 700;
 }
 
 .btn-primary:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--accent-hover);
-  border-color: var(--accent-hover);
 }
 
 .btn-primary[data-state="saved"] {
   background: var(--success);
-  border-color: var(--success);
   color: #ffffff;
 }
 
 .btn-primary[data-state="error"] {
-  background: var(--danger);
-  border-color: var(--danger);
+  background: var(--danger-fill);
   color: var(--danger-contrast);
 }
 
 .btn-primary:disabled,
 .btn-primary[aria-disabled="true"] {
-  opacity: 0.4;
+  background: var(--surface-3);
+  color: var(--text-secondary);
   cursor: not-allowed;
-  box-shadow: none;
 }
 
 .btn-secondary {
-  background: var(--surface-2);
-  border-color: var(--border-strong);
+  background: var(--surface-3);
   color: var(--text-primary);
-  padding: 0 14px;
-  box-shadow: var(--stl-shadow-1);
+  padding: 0 16px;
 }
 
 .btn-secondary:hover:not(:disabled):not([aria-disabled="true"]) {
-  background: var(--surface-hover);
-  border-color: var(--accent);
+  background: var(--border-strong);
 }
 
 .btn-ghost {
   background: transparent;
-  border-color: transparent;
   color: var(--text-secondary);
-  padding: 0 10px;
+  padding: 0 12px;
 }
 
 .btn-ghost:hover:not(:disabled) {
-  background: var(--surface-2);
-  border-color: var(--border-subtle);
+  background: var(--surface-hover);
   color: var(--text-primary);
 }
 
 .btn-destructive {
-  background: var(--danger);
-  border-color: var(--danger);
+  background: var(--danger-fill);
   color: var(--danger-contrast);
-  padding: 0 14px;
-  box-shadow: var(--stl-shadow-1);
+  padding: 0 16px;
 }
 
 .btn-destructive:hover:not(:disabled) {
-  background: var(--danger-hover);
-  border-color: var(--danger-hover);
+  background: var(--danger-fill-hover);
 }
 
 .kbd-cap {
-  padding: 2px 6px;
-  border-radius: var(--stl-radius-xs);
-  border: 1px solid currentColor;
-  opacity: 0.85;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  font-weight: 700;
+  font-family: var(--font-ui);
+  font-size: 14px;
+  font-weight: 600;
+  font-stretch: 100%;
+  opacity: 0.8;
 }
 
 /* ==================== Press-to-Bind Hotkey Recorder ==================== */
@@ -2056,30 +2262,24 @@ input[type="range"].studio-slider::-moz-range-thumb {
   min-height: 44px;
   padding: 0 12px;
   justify-content: space-between;
-  background: var(--surface-2);
-  border-color: var(--border-strong);
+  background: var(--surface-3);
   color: var(--text-primary);
-  box-shadow: var(--stl-shadow-1);
 }
 
 .hotkey-btn:hover:not(:disabled) {
-  background: var(--surface-hover);
-  border-color: var(--accent);
+  background: var(--border-strong);
 }
 
 .hotkey-btn[data-state="recording"] {
-  background: var(--surface-1);
-  border-color: var(--danger);
-  box-shadow: inset 0 0 0 1px var(--danger), var(--stl-shadow-1);
+  background: var(--bg-canvas);
+  box-shadow: inset 0 0 0 2px var(--danger);
 }
 
 .hotkey-btn[data-state="saved"] {
-  border-color: var(--success-text);
   color: var(--success-text);
 }
 
 .hotkey-btn[data-state="error"] {
-  border-color: var(--danger);
   color: var(--danger);
 }
 
@@ -2100,7 +2300,6 @@ input[type="range"].studio-slider::-moz-range-thumb {
 .hotkey-rec-dot {
   width: 7px;
   height: 7px;
-  border-radius: 0;
   background: var(--danger);
   flex-shrink: 0;
 }
@@ -2127,21 +2326,18 @@ input[type="range"].studio-slider::-moz-range-thumb {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 24px;
-  padding: 2px 7px;
-  border-radius: var(--stl-radius-xs);
-  border: 1px solid var(--border-strong);
-  background: var(--surface-1);
+  min-width: 26px;
+  padding: 4px 8px;
+  background: var(--bg-canvas);
   color: var(--text-primary);
-  font-family: var(--font-mono);
-  font-size: 12px;
+  font-family: var(--font-ui);
+  font-size: 13px;
   font-weight: 700;
-  line-height: 1.3;
-  box-shadow: 0 2px 0 var(--border-strong);
+  line-height: 1.2;
 }
 
 .hotkey-plus {
-  font-family: var(--font-mono);
+  font-family: var(--font-ui);
   font-size: 12px;
   color: var(--text-secondary);
 }
@@ -2154,10 +2350,8 @@ input[type="range"].studio-slider::-moz-range-thumb {
 }
 
 .hotkey-action-cue {
-  font-size: 12px;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  font-size: 13px;
+  font-weight: 600;
   color: var(--text-secondary);
 }
 
@@ -2176,13 +2370,14 @@ input[type="range"].studio-slider::-moz-range-thumb {
 
 .dialog-title {
   margin: 0;
-  font-size: 15px;
-  font-weight: 700;
+  font-size: 22px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
 }
 
 .dialog-body {
   margin: 0;
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.55;
   color: var(--text-secondary);
 }
@@ -2200,7 +2395,8 @@ input[type="range"].studio-slider::-moz-range-thumb {
 
 .toast-stack {
   position: fixed;
-  inset: auto 12px 74px auto;
+  /* Below the header, clear of the player controls and the save button */
+  inset: 64px 24px auto auto;
   margin: 0;
   padding: 0;
   border: 0;
@@ -2226,12 +2422,10 @@ input[type="range"].studio-slider::-moz-range-thumb {
   max-width: min(440px, calc(100vw - 24px));
   padding: 6px 12px;
   min-height: 44px;
-  border-radius: var(--stl-radius-xs);
-  background: var(--surface-1);
+  background: var(--surface-3);
   color: var(--text-primary);
-  border: 1px solid var(--border-strong);
-  box-shadow: var(--stl-shadow-1);
-  font-size: 13px;
+  box-shadow: var(--shadow-float);
+  font-size: 14px;
   font-weight: 600;
   line-height: 1.3;
 }
@@ -2255,12 +2449,6 @@ input[type="range"].studio-slider::-moz-range-thumb {
   overflow-wrap: anywhere;
 }
 
-@media (forced-colors: active) {
-  .settings-backdrop {
-    display: none;
-  }
-}
-
 /* Coarse pointer hit area boost (Law 14) */
 @media (pointer: coarse) {
   :where(button, [role="button"], input, select, summary) {
@@ -2276,41 +2464,16 @@ input[type="range"].studio-slider::-moz-range-thumb {
 }
 
 @media (max-width: 1020px) {
-  .studio-split {
-    grid-template-columns: minmax(0, 1fr) 300px;
-  }
-
-  .clip-row {
-    grid-template-columns: 100px minmax(0, 1fr);
-  }
-
-  .clip-thumb-box {
-    width: 100px;
-    height: 56px;
-  }
-
-  /* Keeps the player controls on one row; the header still shows the length. */
-  input[type="range"].studio-slider.transport-volume,
-  .transport-time-dur {
-    display: none;
-  }
-}
-
-@media (max-width: 880px) {
-  .replay-dock {
-    grid-template-columns: 1fr auto;
-  }
-  .dock-buffer {
-    display: none;
-  }
-  .studio-banner {
-    grid-template-columns: 1fr;
-  }
-  .studio-banner-art {
+  /* Leaves the scrub bar enough room; mute stays. */
+  input[type="range"].studio-slider.transport-volume {
     display: none;
   }
 }
 
 .pref-hint[data-tone="warning"] {
   color: var(--danger);
+}
+
+.replay-status-warning {
+  color: var(--warning-text);
 }

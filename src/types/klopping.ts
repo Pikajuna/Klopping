@@ -48,6 +48,9 @@ export interface DiscoveredAudioSource {
   isDefault: boolean;
 }
 
+/** How much bitrate automatic mode spends. */
+export type ClipQuality = "compact" | "balanced" | "high" | "maximum";
+
 export interface KloppingConfig {
   configVersion: number;
   captureTarget: CaptureTarget;
@@ -55,6 +58,8 @@ export interface KloppingConfig {
   fps: number;
   codec: VideoCodec;
   container: VideoContainer;
+  /** Used while customBitrateKbps is null. */
+  clipQuality: ClipQuality;
   customBitrateKbps: number | null;
   replayDurationSecs: number;
   outputDir: string;
@@ -145,6 +150,8 @@ export interface PipelineStatus {
   outputHeight: number;
   targetFps: number;
   measuredFps: number;
+  /** Frames are being skipped: this PC cannot record at the chosen settings. */
+  overloaded: boolean;
   buffer: BufferTelemetry;
   lastError: string | null;
   activeApp: string | null;

@@ -1,4 +1,4 @@
-interface PixelSwitchProps {
+interface SwitchProps {
   on: boolean;
   label: string;
   onToggle: (next: boolean) => void;
@@ -6,7 +6,7 @@ interface PixelSwitchProps {
 }
 
 /** On/off switch. Pair it with visible text; `label` is what screen readers announce. */
-export function PixelSwitch({ on, label, onToggle, disabled }: PixelSwitchProps) {
+export function Switch({ on, label, onToggle, disabled }: SwitchProps) {
   return (
     <button
       type="button"
@@ -14,10 +14,10 @@ export function PixelSwitch({ on, label, onToggle, disabled }: PixelSwitchProps)
       aria-checked={on}
       aria-label={label}
       disabled={disabled}
-      className="pixel-switch"
+      className="switch"
       onClick={() => onToggle(!on)}
     >
-      <span className="pixel-switch-thumb" aria-hidden="true" />
+      <span className="switch-thumb" aria-hidden="true" />
     </button>
   );
 }
@@ -37,7 +37,7 @@ export function ToggleRow({ label, hint, on, onToggle }: ToggleRowProps) {
         <span className="pref-label">{label}</span>
         <span className="pref-hint">{hint}</span>
       </div>
-      <PixelSwitch on={on} label={label} onToggle={onToggle} />
+      <Switch on={on} label={label} onToggle={onToggle} />
     </div>
   );
 }

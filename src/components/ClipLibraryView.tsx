@@ -5,19 +5,22 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { RenameDialog, ShareDialog, type ShareRequest } from "./ClipDialogs";
 import { ClipMenu, type ClipMenuHandle } from "./ClipMenu";
 import { ClipRail } from "./ClipRail";
+import { ClipStrip } from "./ClipStrip";
 import { ClipTimelineDock } from "./ClipTimelineDock";
-import { DitherCanvas } from "./DitherCanvas";
 import {
-  PixelAlert,
-  PixelExternal,
-  PixelMore,
-  PixelPause,
-  PixelPlay,
-  PixelShare,
-  PixelStar,
-} from "./PixelIcons";
+  IconAlert,
+  IconExternal,
+  IconLogo,
+  IconMore,
+  IconPlay,
+  IconShare,
+  IconStar,
+  IconTracks,
+  IconTrim,
+} from "./Icons";
 import { useClipAudioEngine } from "../hooks/useClipAudioEngine";
-import { clipDay, clipTime, clipTitle } from "../lib/clips";
+import { useIdle } from "../hooks/useIdle";
+import { clipDay, clipTime, clipTitle, gameLabel } from "../lib/clips";
 import { createPlayhead } from "../lib/playhead";
 import { api, formatBytes, formatDurationCompact } from "../lib/tauri";
 import type { ClipMetadata, TrimClipOptions } from "../types/klopping";
@@ -44,6 +47,9 @@ interface ClipLibraryViewProps {
   onShare: (request: ShareRequest, maxMb: number) => Promise<boolean>;
 }
 
+/** Playing with the mouse still for this long leaves only the picture. */
+const HIDE_CONTROLS_MS = 2500;
+
 const round1 = (secs: number) => Math.round(secs * 10) / 10;
 
 export const ClipLibraryView = memo(function ClipLibraryView({
@@ -66,7 +72,7 @@ export const ClipLibraryView = memo(function ClipLibraryView({
   const [readyPath, setReadyPath] = useState<string | null>(null);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   // One panel at a time, so the video never gets squeezed.
-  const [panel, setPanel] = useState<"trim" | "audio" | null>(null);
+  const [panel, setPanel] = useState<"trim" | "audio" | "library" | null>(null);
   const [trimStart, setTrimStart] = useState(0);
   const [trimEnd, setTrimEnd] = useState(0);
   const [trimBusy, setTrimBusy] = useState(false);
@@ -75,14 +81,12 @@ export const ClipLibraryView = memo(function ClipLibraryView({
   const [loopSelection, setLoopSelection] = useState(false);
   const [speed, setSpeed] = useState(1);
   const [fullscreen, setFullscreen] = useState(false);
-  const [stageFlash, setStageFlash] = useState<"play" | "pause" | null>(null);
   const [renaming, setRenaming] = useState<ClipMetadata | null>(null);
   const [sharing, setSharing] = useState<ShareRequest | null>(null);
 
   const [playhead] = useState(createPlayhead);
   const videoRef = useRef<HTMLVideoElement>(null);
   const menuRef = useRef<ClipMenuHandle>(null);
-  const flashTimerRef = useRef(0);
   const trimTouchedRef = useRef(false);
 
   // When the open clip is deleted, its neighbour takes over.
@@ -212,38 +216,31 @@ export const ClipLibraryView = memo(function ClipLibraryView({
     return () => void unlisten.then((f) => f());
   }, []);
 
-  useEffect(() => () => window.clearTimeout(flashTimerRef.current), []);
-
   const canPlay = selectedClip !== null && !playbackError;
   const showFullscreen = fullscreen && canPlay;
+  const editing = canPlay && (panel === "trim" || panel === "audio");
+  const idle = useIdle(isPlaying && panel === null && !renaming && !sharing, HIDE_CONTROLS_MS);
   useEffect(() => {
     if (!showFullscreen) return;
     void getCurrentWindow().setFullscreen(true).catch(() => {});
     return () => void getCurrentWindow().setFullscreen(false).catch(() => {});
   }, [showFullscreen]);
 
-  const togglePlay = useCallback(
-    (showFlash = false) => {
-      const video = videoRef.current;
-      if (!video || !playable) return;
-      const starting = video.paused || video.ended;
-      if (starting) {
-        const loop = loopRange();
-        if (loop && (video.currentTime < loop.start || video.currentTime >= loop.end - 0.05)) {
-          video.currentTime = loop.start;
-        }
-        void video.play().catch(() => {});
-      } else {
-        video.pause();
+  const togglePlay = useCallback(() => {
+    const video = videoRef.current;
+    if (!video || !playable) return;
+    if (video.paused || video.ended) {
+      const loop = loopRange();
+      if (loop && (video.currentTime < loop.start || video.currentTime >= loop.end - 0.05)) {
+        video.currentTime = loop.start;
       }
-      if (showFlash) {
-        window.clearTimeout(flashTimerRef.current);
-        setStageFlash(starting ? "play" : "pause");
-        flashTimerRef.current = window.setTimeout(() => setStageFlash(null), 240);
-      }
-    },
-    [playable],
-  );
+      void video.play().catch(() => {});
+    } else {
+      video.pause();
+    }
+  }, [playable]);
+  const togglePanel = (next: "trim" | "audio" | "library") =>
+    setPanel((p) => (p === next ? null : next));
 
   const seek = useCallback(
     (secs: number) => {
@@ -285,6 +282,7 @@ export const ClipLibraryView = memo(function ClipLibraryView({
   );
 
   const deleteClips = useCallback((list: ClipMetadata[]) => onDelete(list), [onDelete]);
+  const closeLibrary = useCallback(() => setPanel((p) => (p === "library" ? null : p)), []);
   const selectClip = useCallback((clip: ClipMetadata) => setSelectedId(clip.id), []);
   const openMenu = useCallback(
     (event: ReactMouseEvent<HTMLElement>, clip: ClipMetadata) => menuRef.current?.open(event, clip),
@@ -316,7 +314,7 @@ export const ClipLibraryView = memo(function ClipLibraryView({
     }
     if (!playable) return;
     const actions: Record<string, () => void> = {
-      k: () => togglePlay(true),
+      k: togglePlay,
       i: () => {
         changeTrimStart(round1(playhead.get()));
         setPanel("trim");
@@ -332,7 +330,7 @@ export const ClipLibraryView = memo(function ClipLibraryView({
       ".": () => seek(playhead.get() + 1 / 60),
     };
     if (showFullscreen) actions.escape = () => setFullscreen(false);
-    if (target?.tagName !== "BUTTON") actions[" "] = () => togglePlay(true);
+    if (target?.tagName !== "BUTTON") actions[" "] = togglePlay;
     if (!onSlider) {
       actions.arrowleft = () => seek(playhead.get() - (e.shiftKey ? 5 : 1));
       actions.arrowright = () => seek(playhead.get() + (e.shiftKey ? 5 : 1));
@@ -352,66 +350,33 @@ export const ClipLibraryView = memo(function ClipLibraryView({
   }, []);
 
   return (
-    <div className="studio-split">
+    <div className="studio-split" data-library={panel === "library" ? "open" : undefined}>
+      <ClipRail
+        open={panel === "library"}
+        onClose={closeLibrary}
+        clips={clips}
+        loading={loading}
+        activeId={selectedClip?.id ?? null}
+        onSelect={selectClip}
+        onMenu={openMenu}
+        onDeleteMany={deleteClips}
+        onFavoriteMany={onFavorite}
+        onOpenFolder={onOpenFolder}
+        onRefresh={onRefresh}
+      />
+
       <section
         className="theater-pane"
         aria-label="Clip player"
+        data-editing={editing ? "true" : undefined}
         data-fullscreen={showFullscreen ? "true" : undefined}
+        data-idle={idle ? "true" : undefined}
       >
-        {selectedClip && (
-          <header className="clip-header">
-            <div className="clip-header-text">
-              <h1 className="clip-header-title" title={selectedClip.fileName}>
-                {clipTitle(selectedClip)}
-              </h1>
-              <p className="clip-header-meta">
-                {clipDay(selectedClip)}, {clipTime(selectedClip)}
-                {knownDuration > 0 && ` · ${formatDurationCompact(knownDuration)}`}
-                {` · ${selectedClip.qualityLabel} · ${formatBytes(selectedClip.sizeBytes)}`}
-              </p>
-            </div>
-            <button
-              type="button"
-              className="win-btn"
-              aria-label="Favorite"
-              aria-pressed={selectedClip.favorite}
-              title={selectedClip.favorite ? "Remove favorite" : "Add favorite"}
-              onClick={() => onFavorite([selectedClip], !selectedClip.favorite)}
-            >
-              <PixelStar size={16} filled={selectedClip.favorite} />
-            </button>
-            <button
-              type="button"
-              className="stl-btn btn-secondary"
-              onClick={() => openShare(selectedClip)}
-            >
-              <PixelShare size={14} />
-              <span>Share</span>
-            </button>
-            <button
-              type="button"
-              className="win-btn"
-              aria-label="More clip actions"
-              aria-haspopup="menu"
-              title="More"
-              onClick={(e) => openMenu(e, selectedClip)}
-            >
-              <PixelMore size={16} />
-            </button>
-          </header>
-        )}
-
         <div className="theater-stage">
           {!selectedClip ? (
             loading ? null : (
               <div className="theater-empty">
-                <DitherCanvas
-                  motif="reel"
-                  width={160}
-                  height={88}
-                  armed={armed}
-                  className="theater-dither-art"
-                />
+                <IconLogo size={96} className="theater-empty-mark" />
                 <p className="theater-empty-title">No clips yet</p>
                 <p className="theater-empty-sub">
                   {armed
@@ -420,7 +385,7 @@ export const ClipLibraryView = memo(function ClipLibraryView({
                 </p>
                 {!armed && (
                   <button type="button" className="stl-btn btn-primary" onClick={onToggleArm}>
-                    <PixelPlay size={13} />
+                    <IconPlay size={13} />
                     <span>Start replay</span>
                   </button>
                 )}
@@ -428,14 +393,14 @@ export const ClipLibraryView = memo(function ClipLibraryView({
             )
           ) : playbackError ? (
             <div className="theater-error" role="alert">
-              <PixelAlert size={24} style={{ color: "var(--danger)" }} />
+              <IconAlert size={24} style={{ color: "var(--danger)" }} />
               <span>{playbackError}</span>
               <button
                 type="button"
                 className="stl-btn btn-primary"
                 onClick={() => void api.openClipExternal(selectedClip.filePath)}
               >
-                <PixelExternal size={14} />
+                <IconExternal size={14} />
                 <span>Open in system player</span>
               </button>
             </div>
@@ -443,7 +408,7 @@ export const ClipLibraryView = memo(function ClipLibraryView({
             playable && (
               <div
                 className="theater-video-wrap"
-                onClick={() => togglePlay(true)}
+                onClick={togglePlay}
                 onDoubleClick={() => setFullscreen((v) => !v)}
               >
                 <video
@@ -459,57 +424,134 @@ export const ClipLibraryView = memo(function ClipLibraryView({
                     )
                   }
                 />
-                {stageFlash && (
-                  <div className="stage-play-flash" aria-hidden="true">
-                    {stageFlash === "play" ? <PixelPlay size={24} /> : <PixelPause size={24} />}
-                  </div>
-                )}
+                <span
+                  className="stage-play"
+                  data-playing={isPlaying ? "true" : undefined}
+                  aria-hidden="true"
+                >
+                  <IconPlay size={30} />
+                </span>
               </div>
             )
           )}
         </div>
 
-        {selectedClip && canPlay && (
-          <ClipTimelineDock
-            key={selectedClip.id}
-            playhead={playhead}
-            duration={knownDuration}
-            isPlaying={isPlaying}
-            loopSelection={loopSelection}
-            trimOpen={panel === "trim"}
-            tracksOpen={panel === "audio"}
-            trimStart={trimStart}
-            trimEnd={trimEnd}
-            trimBusy={trimBusy}
-            speed={speed}
-            fullscreen={showFullscreen}
-            audio={audio}
-            onTogglePlay={() => togglePlay(false)}
-            onSeek={seek}
-            onToggleLoop={() => setLoopSelection((v) => !v)}
-            onToggleTrimOpen={() => setPanel((p) => (p === "trim" ? null : "trim"))}
-            onToggleTracksOpen={() => setPanel((p) => (p === "audio" ? null : "audio"))}
-            onChangeTrimStart={changeTrimStart}
-            onChangeTrimEnd={changeTrimEnd}
-            onResetTrim={resetTrim}
-            onChangeSpeed={setSpeed}
-            onToggleFullscreen={() => setFullscreen((v) => !v)}
-            onSave={(options) => void saveTrim(options)}
-          />
+        {selectedClip && (
+          <div className="theater-controls">
+            <header className="clip-header">
+              <div className="clip-header-text">
+                <h1 className="clip-header-title" title={selectedClip.fileName}>
+                  {clipTitle(selectedClip)}
+                </h1>
+                <p className="clip-header-meta">
+                  {selectedClip.title && selectedClip.gameName
+                    ? `${gameLabel(selectedClip.gameName)}, `
+                    : ""}
+                  {clipDay(selectedClip)}, {clipTime(selectedClip)}
+                  {knownDuration > 0 && `, ${formatDurationCompact(knownDuration)}`}
+                  {`, ${selectedClip.qualityLabel}, ${formatBytes(selectedClip.sizeBytes)}`}
+                </p>
+              </div>
+              <div className="clip-header-actions" role="group" aria-label="Clip actions">
+                <button
+                  type="button"
+                  className="stl-btn btn-overlay"
+                  aria-label="Favorite"
+                  aria-pressed={selectedClip.favorite}
+                  title={selectedClip.favorite ? "Remove favorite" : "Add favorite"}
+                  onClick={() => onFavorite([selectedClip], !selectedClip.favorite)}
+                >
+                  <IconStar size={16} filled={selectedClip.favorite} />
+                </button>
+                {canPlay && (
+                  <>
+                    <button
+                      type="button"
+                      className="stl-btn btn-overlay"
+                      aria-expanded={panel === "audio"}
+                      aria-controls="clip-audio-tracks-drawer"
+                      onClick={() => togglePanel("audio")}
+                    >
+                      <IconTracks size={14} />
+                      <span>Audio</span>
+                      {audio.isMixModified && (
+                        <span className="mix-dirty-dot" role="img" aria-label="Mix changed" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className="stl-btn btn-overlay"
+                      aria-expanded={panel === "trim"}
+                      aria-controls="trim-panel"
+                      onClick={() => togglePanel("trim")}
+                    >
+                      <IconTrim size={14} />
+                      <span>Trim</span>
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  className="stl-btn btn-overlay"
+                  onClick={() => openShare(selectedClip)}
+                >
+                  <IconShare size={14} />
+                  <span>Share</span>
+                </button>
+                <button
+                  type="button"
+                  className="stl-btn btn-overlay"
+                  aria-label="More clip actions"
+                  aria-haspopup="menu"
+                  title="More"
+                  onClick={(e) => openMenu(e, selectedClip)}
+                >
+                  <IconMore size={16} />
+                </button>
+              </div>
+            </header>
+
+            {canPlay && (
+              <ClipTimelineDock
+                key={selectedClip.id}
+                playhead={playhead}
+                duration={knownDuration}
+                isPlaying={isPlaying}
+                loopSelection={loopSelection}
+                trimOpen={panel === "trim"}
+                tracksOpen={panel === "audio"}
+                trimStart={trimStart}
+                trimEnd={trimEnd}
+                trimBusy={trimBusy}
+                speed={speed}
+                fullscreen={showFullscreen}
+                audio={audio}
+                onTogglePlay={togglePlay}
+                onSeek={seek}
+                onToggleLoop={() => setLoopSelection((v) => !v)}
+                onOpenTrim={() => setPanel("trim")}
+                onChangeTrimStart={changeTrimStart}
+                onChangeTrimEnd={changeTrimEnd}
+                onResetTrim={resetTrim}
+                onChangeSpeed={setSpeed}
+                onToggleFullscreen={() => setFullscreen((v) => !v)}
+                onSave={(options) => void saveTrim(options)}
+              />
+            )}
+
+            {!editing && (
+              <ClipStrip
+                clips={clips}
+                activeId={selectedClip.id}
+                libraryOpen={panel === "library"}
+                onSelect={selectClip}
+                onMenu={openMenu}
+                onToggleLibrary={() => togglePanel("library")}
+              />
+            )}
+          </div>
         )}
       </section>
-
-      <ClipRail
-        clips={clips}
-        loading={loading}
-        activeId={selectedClip?.id ?? null}
-        onSelect={selectClip}
-        onMenu={openMenu}
-        onDeleteMany={deleteClips}
-        onFavoriteMany={onFavorite}
-        onOpenFolder={onOpenFolder}
-        onRefresh={onRefresh}
-      />
 
       <ClipMenu
         ref={menuRef}

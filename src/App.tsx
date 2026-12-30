@@ -5,6 +5,7 @@ import { clipTitle, reconcileClips } from "./lib/clips";
 import type { ShareRequest } from "./components/ClipDialogs";
 import { TitleBar, type StudioView } from "./components/TitleBar";
 import { ReplayDock } from "./components/ReplayDock";
+import { ReplayStatus } from "./components/ReplayStatus";
 import { CaptureSourceCard } from "./components/CaptureSourceCard";
 import { AudioMixerPanel } from "./components/AudioMixerPanel";
 import { QualityPresetPanel } from "./components/QualityPresetPanel";
@@ -472,7 +473,7 @@ export default function App() {
   const removeClips = useCallback((list: ClipMetadata[]) => deleteClips(list), [deleteClips]);
 
   return (
-    <div className="app-shell">
+    <div className="app-shell" data-view={view}>
       <TitleBar
         view={view}
         theme={theme}
@@ -485,7 +486,16 @@ export default function App() {
           }
         }}
         onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-      />
+      >
+        {config && (
+          <ReplayStatus
+            config={config}
+            status={status}
+            armBusy={armBusy}
+            onToggleArm={() => void handleToggleArm()}
+          />
+        )}
+      </TitleBar>
 
       <main className="main-content">
         {config && view === "clips" && (
@@ -537,6 +547,7 @@ export default function App() {
         {config && view === "settings" && (
           <QualityPresetPanel
             config={config}
+            monitors={sources.monitors}
             onUpdateConfig={handleUpdateConfig}
             onPickFolder={() => void handlePickFolder()}
             onOpenFolder={() => void api.openOutputFolder()}
@@ -549,8 +560,7 @@ export default function App() {
           config={config}
           status={status}
           saveState={saveState}
-          armBusy={armBusy}
-          onToggleArm={() => void handleToggleArm()}
+          floating={view === "clips"}
           onSaveClip={() => void handleSaveClip()}
         />
       )}

@@ -17,7 +17,7 @@ interface AudioTrackWaveformProps {
 }
 
 /**
- * Crisp 1-bit pixel studio waveform lane aligned 1:1 with the master trim timeline.
+ * Waveform lane aligned 1:1 with the master trim timeline.
  * Clicking or dragging anywhere on the waveform seeks the playhead immediately.
  */
 export function AudioTrackWaveform({
@@ -79,8 +79,8 @@ export function AudioTrackWaveform({
     // The resolved tokens use light-dark(), which canvas cannot parse; read the raw colors.
     const theme = document.documentElement.dataset.theme === "light" ? "light" : "dark";
     const color = (name: string) => cs.getPropertyValue(`--${name}-${theme}`).trim();
-    const accent = color("accent");
-    const textSecondary = color("text-secondary");
+    // Set to the accent in CSS; `color` computes to a value canvas can use.
+    const accent = cs.color;
     const borderSubtle = color("border-subtle");
     const warningText = color("warning-text");
 
@@ -101,7 +101,7 @@ export function AudioTrackWaveform({
     ctx.fillStyle = borderSubtle;
     ctx.fillRect(0, midY, width, 1);
 
-    // Draw mirrored pixel waveform bars
+    // Draw mirrored waveform bars
     if (peaks.length > 0) {
       const barStep = 3; // 2px bar + 1px gap
       const barWidth = 2;
@@ -135,7 +135,7 @@ export function AudioTrackWaveform({
         } else if (solo) {
           ctx.fillStyle = warningText;
         } else {
-          ctx.fillStyle = textSecondary;
+          ctx.fillStyle = accent;
         }
 
         ctx.fillRect(x, midY - halfH, barWidth, halfH * 2 + 1);
@@ -143,7 +143,7 @@ export function AudioTrackWaveform({
     }
 
     // Trim boundary hairlines synced with top timeline handles
-    ctx.fillStyle = accent;
+    ctx.fillStyle = color("text-primary");
     if (startX > 0 && startX < width) {
       ctx.fillRect(startX, 0, 1, height);
     }

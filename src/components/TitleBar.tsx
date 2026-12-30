@@ -1,12 +1,13 @@
+import type { ReactNode } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
-  PixelClose,
-  PixelLogo,
-  PixelMinus,
-  PixelMoon,
-  PixelSquare,
-  PixelSun,
-} from "./PixelIcons";
+  IconClose,
+  IconLogo,
+  IconMinus,
+  IconMoon,
+  IconSquare,
+  IconSun,
+} from "./Icons";
 
 export type StudioView = "clips" | "sources" | "audio" | "settings";
 
@@ -15,6 +16,8 @@ interface TitleBarProps {
   theme: "dark" | "light";
   onChangeView: (view: StudioView) => void;
   onToggleTheme: () => void;
+  /** Replay status, shown before the window buttons. */
+  children?: ReactNode;
 }
 
 export function TitleBar({
@@ -22,6 +25,7 @@ export function TitleBar({
   theme,
   onChangeView,
   onToggleTheme,
+  children,
 }: TitleBarProps) {
   const minimize = () => void getCurrentWindow().minimize();
   const toggleMaximize = () => void getCurrentWindow().toggleMaximize();
@@ -30,10 +34,9 @@ export function TitleBar({
   return (
     <header className="titlebar" data-tauri-drag-region>
       <div className="titlebar-brand" data-tauri-drag-region>
-        <span className="brand-logo" aria-hidden="true">
-          <PixelLogo size={24} />
+        <span className="brand-logo" role="img" aria-label="Klopping">
+          <IconLogo size={26} />
         </span>
-        <span className="brand-title">Klopping</span>
       </div>
 
       <nav className="top-nav" aria-label="Primary" data-tauri-drag-region>
@@ -73,6 +76,8 @@ export function TitleBar({
 
       <div className="titlebar-drag-spacer" data-tauri-drag-region aria-hidden="true" />
 
+      {children}
+
       <div className="window-controls">
         <button
           type="button"
@@ -82,9 +87,9 @@ export function TitleBar({
           title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
         >
           {theme === "dark" ? (
-            <PixelSun size={16} />
+            <IconSun size={16} />
           ) : (
-            <PixelMoon size={16} />
+            <IconMoon size={16} />
           )}
         </button>
         <button
@@ -94,7 +99,7 @@ export function TitleBar({
           aria-label="Minimize window"
           title="Minimize"
         >
-          <PixelMinus size={14} />
+          <IconMinus size={14} />
         </button>
         <button
           type="button"
@@ -103,7 +108,7 @@ export function TitleBar({
           aria-label="Maximize or restore window"
           title="Maximize"
         >
-          <PixelSquare size={13} />
+          <IconSquare size={13} />
         </button>
         <button
           type="button"
@@ -112,7 +117,7 @@ export function TitleBar({
           aria-label="Hide to system tray"
           title="Hide to tray (keeps clipping in background)"
         >
-          <PixelClose size={14} />
+          <IconClose size={14} />
         </button>
       </div>
     </header>

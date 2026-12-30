@@ -18,6 +18,10 @@ pub struct CapturedFrame {
 pub trait VideoFrameSource: Send {
     fn dimensions(&self) -> (u32, u32);
     fn next_frame(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>>;
+    /// Hand the last frame back once the GPU work reading its texture has been submitted.
+    /// Sources that lend out an OS-owned surface can then receive the next image in the
+    /// background, so the next `next_frame` call does not have to wait for it.
+    fn release_frame(&mut self) {}
     fn backend_name(&self) -> &'static str;
     /// Name of the app currently being captured (e.g. a game's exe name), used for clip naming.
     fn active_app_name(&self) -> Option<String> {
