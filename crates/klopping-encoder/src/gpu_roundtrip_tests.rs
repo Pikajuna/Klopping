@@ -5,8 +5,10 @@
 //!
 //! Skips itself (passing) on machines without a GPU or hardware encoder, such as CI.
 
-use crate::mf_encoder::{hardware_encoder_available, AacAudioEncoder, HardwareVideoEncoder};
+use crate::mf_encoder::{hardware_encoder_available, AacAudioEncoder};
+use crate::nvenc::{is_nvidia, NvencEncoder};
 use crate::replay_buffer::{AudioTrackInfo, ReplayBuffer, StreamHeaderInfo};
+use crate::video_encoder::{VideoEncoder, VideoEncoderSettings};
 use crate::{clip_reader, thumbnail, write_replay_clip, HNS_PER_SEC};
 use klopping_capture::d3d::{D3DContext, GpuScalerNv12};
 use klopping_core::config::{VideoCodec, VideoContainer};
@@ -30,18 +32,47 @@ fn hardware_encode_mux_and_decode_roundtrip() {
             .UpdateSubresource(&tex, 0, None, pixels.as_ptr() as *const _, W * 4, 0);
     }
 
-    let dir = std::env::temp_dir().join(format!("klopping-gpu-roundtrip-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let root = std::env::temp_dir().join(format!("klopping-gpu-roundtrip-{}", std::process::id()));
     let mut tested = 0;
 
-    for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
+    // Direct NVENC (NVIDIA GPUs) and Media Foundation must both produce valid clips.
+    for (direct, codec) in [
+        (true, VideoCodec::H264),
+        (true, VideoCodec::Hevc),
+        (false, VideoCodec::H264),
+        (false, VideoCodec::Hevc),
+        (false, VideoCodec::Av1),
+        // Again after Media Foundation used the driver, which must not lock this path out.
+        (true, VideoCodec::H264),
+    ] {
         if !hardware_encoder_available(codec) {
             eprintln!("{codec:?}: no hardware encoder; skipping");
             continue;
         }
         let mut scaler = GpuScalerNv12::new(&d3d, W, H, W, H, FPS).expect("scaler");
-        let mut enc = HardwareVideoEncoder::new(&d3d.device, &d3d.context, W, H, FPS, 3_000_000, codec, 1)
-            .unwrap_or_else(|e| panic!("{codec:?} encoder: {e}"));
+        let settings = VideoEncoderSettings {
+            width: W,
+            height: H,
+            fps: FPS,
+            bitrate_bps: 3_000_000,
+            codec,
+            keyframe_interval_secs: 1,
+        };
+        let mut enc = if direct {
+            match NvencEncoder::new(&d3d.device, W, H, FPS, 3_000_000, codec, 1) {
+                Ok(enc) => VideoEncoder::Nvenc(enc),
+                Err(e) => {
+                    assert!(!is_nvidia(&d3d.device), "{codec:?} direct NVENC: {e}");
+                    eprintln!("{codec:?}: no direct NVENC ({e}); skipping");
+                    continue;
+                }
+            }
+        } else {
+            VideoEncoder::media_foundation(&d3d.device, &d3d.context, &settings)
+                .unwrap_or_else(|e| panic!("{codec:?} encoder: {e}"))
+        };
+        let dir = root.join(if direct { "nvenc" } else { "mf" });
+        std::fs::create_dir_all(&dir).unwrap();
         let mut aac = AacAudioEncoder::new().expect("AAC");
 
         let rb = ReplayBuffer::new(30);
@@ -69,6 +100,7 @@ fn hardware_encode_mux_and_decode_roundtrip() {
         let frame_dur = HNS_PER_SEC / FPS as i64;
         let silence = vec![0i16; 480 * 2];
         let mut audio_pts = 0i64;
+        let mut last_nv12 = None;
         for i in 0..(FPS as i64 * 3) {
             // Same order as the live pipeline: wait for a free slot, then convert and encode.
             let mut ready_packets = Vec::new();
@@ -80,7 +112,12 @@ fn hardware_encode_mux_and_decode_roundtrip() {
                 rb.update_video_seq_header(enc.seq_header());
                 rb.push_video(pkt);
             }
-            let nv12 = scaler.convert(&tex).expect("convert");
+            // Every fourth frame repeats the previous texture, like a static screen does.
+            let nv12 = match last_nv12.take() {
+                Some(previous) if i % 4 == 3 => previous,
+                _ => scaler.convert(&tex).expect("convert"),
+            };
+            last_nv12 = Some(nv12.clone());
             for pkt in enc.encode_nv12_frame(&nv12, i * frame_dur).expect("encode") {
                 rb.update_video_seq_header(enc.seq_header());
                 rb.push_video(pkt);
@@ -98,6 +135,13 @@ fn hardware_encode_mux_and_decode_roundtrip() {
         let snap = rb.snapshot(Some(30)).expect("snapshot");
         assert!(snap.video_packets[0].is_keyframe, "{codec:?}: snapshot starts on a keyframe");
         assert!(snap.video_packets.len() > 30, "{codec:?}: got {} packets", snap.video_packets.len());
+        if direct {
+            assert!(!enc.seq_header().is_empty(), "{codec:?}: parameter sets known up front");
+            for (n, pkt) in snap.video_packets.iter().enumerate() {
+                assert_eq!(pkt.pts_100ns, n as i64 * frame_dur, "{codec:?}: every frame, in order");
+                assert_eq!(pkt.is_keyframe, n % FPS as usize == 0, "{codec:?}: keyframe {n}");
+            }
+        }
 
         for container in [VideoContainer::Mp4, VideoContainer::Mkv, VideoContainer::Mov] {
             let path = dir.join(format!("{codec:?}.{}", container.extension()));
@@ -157,6 +201,6 @@ fn hardware_encode_mux_and_decode_roundtrip() {
         tested += 1;
     }
 
-    std::fs::remove_dir_all(&dir).ok();
-    eprintln!("hardware round trip covered {tested} codec(s)");
+    std::fs::remove_dir_all(&root).ok();
+    eprintln!("hardware round trip covered {tested} encoder(s)");
 }

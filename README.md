@@ -13,8 +13,9 @@ minutes of gameplay in memory and writes a clip to disk the moment you press the
   with Windows Graphics Capture as a fallback.
 - **Safe with anti-cheat.** Klopping only uses read-only Windows capture APIs and never
   injects anything into a game process.
-- **Hardware encoding.** H.264, HEVC or AV1 through Media Foundation (NVENC / AMF /
-  QuickSync), with presets from 720p to 4K at 30–144 fps. AV1 needs an NVIDIA RTX 40,
+- **Hardware encoding.** H.264, HEVC or AV1 on the GPU, with presets from 720p to 4K at
+  30–144 fps. NVIDIA GPUs encode H.264 and HEVC directly through NVENC; everything else
+  goes through Media Foundation (NVENC / AMF / QuickSync). AV1 needs an NVIDIA RTX 40,
   AMD RX 7000 or Intel Arc GPU (or newer) and uses about 30% less bitrate for the same
   quality. Settings only offers codecs your GPU can encode.
 - **Multi-track audio.** Track 1 is a mix of every source, so browsers, Discord and phones
@@ -87,7 +88,7 @@ npx tsc --noEmit
 | `crates/klopping-core` | Config (with versioned migrations), clip naming and scanning, path validation, storage limit |
 | `crates/klopping-capture` | D3D11 device, GPU scaler/NV12 converter, DXGI duplication, WGC, auto-fullscreen tracking |
 | `crates/klopping-audio` | WASAPI device and per-process loopback capture, resampler, mixer with master track |
-| `crates/klopping-encoder` | Media Foundation encoders, GOP-chunked replay buffer (RAM or disk), single-pass MP4/MOV/MKV muxers, clip reader, trimmer and thumbnails |
+| `crates/klopping-encoder` | NVENC and Media Foundation encoders, GOP-chunked replay buffer (RAM or disk), single-pass MP4/MOV/MKV muxers, clip reader, trimmer and thumbnails |
 | `crates/klopping-overlay` | Native in-game HUD toast window |
 | `src-tauri` | Tauri app: pipeline threads, commands, tray, hotkey, Windows integrations |
 | `src` | React UI |

@@ -10,10 +10,11 @@ use klopping_core::clip::{generate_clip_filename, sanitize_app_tag, unique_clip_
 use klopping_core::config::KloppingConfig;
 use klopping_core::pacing::{FramePacer, OverloadDetector};
 use klopping_core::{KloppingError, Result};
-use klopping_encoder::mf_encoder::{AacAudioEncoder, HardwareVideoEncoder};
+use klopping_encoder::mf_encoder::AacAudioEncoder;
 use klopping_encoder::replay_buffer::{
     estimate_buffer_bytes, AudioTrackInfo, BufferTelemetry, ReplayBuffer, StreamHeaderInfo,
 };
+use klopping_encoder::video_encoder::{VideoEncoder, VideoEncoderSettings};
 use klopping_encoder::{write_replay_clip, HNS_PER_SEC};
 use klopping_overlay::HudOverlay;
 use parking_lot::Mutex;
@@ -179,7 +180,7 @@ impl KloppingPipeline {
         let status = Arc::new(Mutex::new(PipelineStatus {
             running: false,
             backend_name: "Idle".into(),
-            encoder_name: "Ready (Media Foundation hardware encoder)".into(),
+            encoder_name: "Ready (hardware encoder)".into(),
             output_width: 0,
             output_height: 0,
             target_fps: initial_config.fps,
@@ -245,19 +246,17 @@ impl KloppingPipeline {
         let bitrate_bps = resolve_bitrate_bps(config, src_w, src_h);
         let fps = config.fps.max(15);
         let codec = config.codec;
-        let keyframe_secs = config.keyframe_interval_secs;
 
         let scaler = GpuScalerNv12::new(&d3d, src_w, src_h, out_w, out_h, fps)?;
-        let video_encoder = HardwareVideoEncoder::new(
-            &d3d.device,
-            &d3d.context,
-            out_w,
-            out_h,
+        let encoder_settings = VideoEncoderSettings {
+            width: out_w,
+            height: out_h,
             fps,
             bitrate_bps,
             codec,
-            keyframe_secs,
-        )?;
+            keyframe_interval_secs: config.keyframe_interval_secs,
+        };
+        let video_encoder = VideoEncoder::new(&d3d.device, &d3d.context, &encoder_settings)?;
 
         // Track 0 is always the mixed-down master so players that only play the first audio
         // track (browsers, Discord, phones) hear every source. With 2+ connected sources, each
@@ -558,15 +557,10 @@ impl KloppingPipeline {
                                     report_error(e.to_string(), &mut error_shown);
                                     if encode_failures >= ENCODE_ERRORS_BEFORE_REBUILD {
                                         encode_failures = 0;
-                                        match HardwareVideoEncoder::new(
+                                        match video_encoder.replacement(
                                             &d3d_clone.device,
                                             &d3d_clone.context,
-                                            out_w,
-                                            out_h,
-                                            fps,
-                                            bitrate_bps,
-                                            codec,
-                                            keyframe_secs,
+                                            &encoder_settings,
                                         ) {
                                             Ok(new_enc) => {
                                                 tracing::warn!("Hardware encoder rebuilt; replay buffer restarted");
