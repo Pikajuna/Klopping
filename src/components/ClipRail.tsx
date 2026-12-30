@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { ClipThumb } from "./ClipThumb";
+import { GameSelect, keepEscapeInOpenList } from "./GameSelect";
 import { IconClose, IconFolder, IconRefresh, IconStar } from "./Icons";
 import { formatBytes } from "../lib/tauri";
 import {
@@ -9,7 +10,6 @@ import {
   clipTitle,
   clipVariant,
   filterClips,
-  gameLabel,
   type ClipSort,
 } from "../lib/clips";
 import type { ClipMetadata } from "../types/klopping";
@@ -197,24 +197,13 @@ export const ClipRail = memo(function ClipRail({
           </button>
         </div>
         <div className="rail-row">
-          <select
-            className="studio-input rail-select"
-            aria-label="Game"
-            value={activeGame}
-            onChange={(e) => setGame(e.target.value)}
-          >
-            <option value="">All games</option>
-            {games.map((g) => (
-              <option key={g} value={g}>
-                {gameLabel(g)}
-              </option>
-            ))}
-          </select>
+          <GameSelect games={games} value={activeGame} onChange={setGame} active={open} />
           <select
             className="studio-input rail-select"
             aria-label="Sort by"
             value={sort}
             onChange={(e) => setSort(e.target.value as ClipSort)}
+            onKeyDown={keepEscapeInOpenList}
           >
             <option value="newest">Newest</option>
             <option value="oldest">Oldest</option>

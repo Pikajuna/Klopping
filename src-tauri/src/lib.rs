@@ -1,3 +1,4 @@
+mod app_icons;
 mod pipeline;
 mod system;
 mod timer;
@@ -41,8 +42,8 @@ pub struct AppState {
     hotkey_paused: AtomicBool,
     startup_warning: Mutex<Option<String>>,
     duration_cache: Mutex<DurationCache>,
-    /// Serializes thumbnail generation: one decode at a time, and never two writers for the
-    /// same thumbnail file.
+    /// Serializes thumbnail and app icon generation: one decode at a time, and never two
+    /// writers for the same file.
     thumbnail_lock: Mutex<()>,
     /// Serializes audio track inspection/extraction so two calls never race on the same cache files.
     audio_analysis_lock: Mutex<()>,
@@ -114,6 +115,10 @@ fn allow_clip_folder_in_asset_scope(app: &AppHandle, dir: &Path) {
 
 fn thumbnail_dir(app: &AppHandle) -> Option<PathBuf> {
     app.path().app_cache_dir().ok().map(|d| d.join("thumbnails"))
+}
+
+fn app_icon_dir(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_cache_dir().ok().map(|d| d.join("app-icons"))
 }
 
 fn audio_cache_dir(app: &AppHandle) -> Option<PathBuf> {
@@ -446,6 +451,26 @@ async fn get_clip_thumbnail(app: AppHandle, file_path: String) -> Result<Option<
     Ok(thumb.map(|p| p.to_string_lossy().to_string()))
 }
 
+fn ensure_app_icons(app: &AppHandle, games: &[String]) -> HashMap<String, PathBuf> {
+    let Some(dir) = app_icon_dir(app) else {
+        return HashMap::new();
+    };
+    let state = app.state::<AppState>();
+    let _guard = state.thumbnail_lock.lock();
+    app_icons::icons_for(&dir, games)
+}
+
+/// Paths of PNG icons for the given games (`gameName` of clips). Games without one are left out.
+#[tauri::command]
+async fn get_app_icons(
+    app: AppHandle,
+    games: Vec<String>,
+) -> Result<HashMap<String, PathBuf>, String> {
+    tauri::async_runtime::spawn_blocking(move || ensure_app_icons(&app, &games))
+        .await
+        .map_err(|e| format!("App icon task failed: {e}"))
+}
+
 fn run_storage_cleanup(app: &AppHandle, cfg: &KloppingConfig, keep: Option<&Path>) {
     if cfg.max_storage_gb == 0 {
         return;
@@ -484,9 +509,12 @@ async fn perform_save(app: &AppHandle) -> Result<ClipMetadata, String> {
             // Make the library thumbnail now, off the hot path, so it is ready when opened.
             let h = app.clone();
             let clip_path = PathBuf::from(&clip.file_path);
+            let game = clip.game_name.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 let _priority = pipeline::BelowNormalPriority::enter();
                 ensure_thumbnail(&h, &clip_path);
+                // The game is known to be installed now; it may be gone by the next launch.
+                ensure_app_icons(&h, game.as_slice());
             });
         }
         Err(e) => {
@@ -1003,6 +1031,10 @@ pub fn run() {
                 let _ = std::fs::create_dir_all(&dir);
                 allow_clip_folder_in_asset_scope(app.handle(), &dir);
             }
+            if let Some(dir) = app_icon_dir(app.handle()) {
+                let _ = std::fs::create_dir_all(&dir);
+                allow_clip_folder_in_asset_scope(app.handle(), &dir);
+            }
             if let Some(dir) = audio_cache_dir(app.handle()) {
                 let _ = std::fs::create_dir_all(&dir);
                 allow_clip_folder_in_asset_scope(app.handle(), &dir);
@@ -1270,6 +1302,7 @@ pub fn run() {
             export_clip_for_sharing,
             get_encoder_support,
             get_clip_thumbnail,
+            get_app_icons,
             updates::check_for_update,
             updates::install_update,
         ])

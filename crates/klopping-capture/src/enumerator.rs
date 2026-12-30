@@ -1,5 +1,8 @@
 use klopping_core::{KloppingError, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -202,6 +205,15 @@ pub fn list_windows() -> Result<Vec<WindowInfo>> {
     Ok(windows)
 }
 
+/// Where the apps seen so far are installed, by process name, so their icons can be read.
+static SEEN_APPS: Mutex<Option<HashMap<String, PathBuf>>> = Mutex::new(None);
+
+/// Executables of the apps `resolve_process_name` has seen since Klopping started.
+pub fn seen_app_paths() -> Vec<PathBuf> {
+    let seen = SEEN_APPS.lock().unwrap_or_else(|e| e.into_inner());
+    seen.iter().flat_map(|apps| apps.values().cloned()).collect()
+}
+
 pub fn resolve_process_name(pid: u32) -> Option<String> {
     if pid == 0 {
         return None;
@@ -219,11 +231,16 @@ pub fn resolve_process_name(pid: u32) -> Option<String> {
         let _ = CloseHandle(handle);
         if res.is_ok() && len > 0 {
             let full = String::from_utf16_lossy(&buf[..len as usize]);
-            let name = std::path::Path::new(&full)
+            let name = Path::new(&full)
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or(&full)
                 .to_string();
+            SEEN_APPS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HashMap::new)
+                .insert(name.clone(), PathBuf::from(full));
             return Some(name);
         }
     }
