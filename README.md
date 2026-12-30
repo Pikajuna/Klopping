@@ -142,4 +142,10 @@ are migrated automatically.
 
 ## License
 
-[MIT](LICENSE)
+Copyright (c) 2026 Pikajuna
+
+Klopping is free software under the [GNU General Public License, version 3](LICENSE). You can
+use, change and share it, but if you distribute Klopping or a modified version, you must make
+its source code available under the same license. It comes with no warranty.
+
+Versions up to and including 0.5.3 were released under the MIT license.
