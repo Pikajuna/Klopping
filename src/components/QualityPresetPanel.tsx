@@ -16,6 +16,7 @@ import {
 } from "../lib/tauri";
 import type {
   BufferStorage,
+  ClipQuality,
   EncoderSupport,
   KloppingConfig,
   MonitorInfo,
@@ -39,6 +40,16 @@ const PRESETS: Array<{ preset: QualityPreset; label: string; dims: string; baseM
   { preset: { type: "uhd4k" }, label: "4K", dims: "3840x2160", baseMbps: 60 },
   { preset: { type: "native" }, label: "Native", dims: "Source", baseMbps: 36 },
 ];
+
+/** Bitrate levels; factors match the backend's ClipQuality. */
+const QUALITIES: Array<{ value: ClipQuality; label: string; note: string; factor: number }> = [
+  { value: "compact", label: "Compact", note: "Small files, softer in fast motion", factor: 0.6 },
+  { value: "balanced", label: "Balanced", note: "Good quality at a moderate size", factor: 1 },
+  { value: "high", label: "High", note: "Cleaner fast motion", factor: 1.6 },
+  { value: "maximum", label: "Max", note: "Best for editing, large files", factor: 2.4 },
+];
+const DEFAULT_QUALITY: ClipQuality = "balanced";
+const MAX_MBPS = 150;
 
 const FPS_OPTIONS = [30, 60, 120, 144];
 const CONTAINERS: Array<{ value: VideoContainer; label: string; note: string }> = [
@@ -114,6 +125,7 @@ function useBufferEstimate(config: KloppingConfig): number | null {
     config.qualityPreset,
     config.fps,
     config.codec,
+    config.clipQuality,
     config.customBitrateKbps,
     config.replayDurationSecs,
     config.audioSources.filter((s) => s.enabled).length,
@@ -134,13 +146,25 @@ function useBufferEstimate(config: KloppingConfig): number | null {
   return bytes;
 }
 
-function calcAutoMbps(presetType: QualityPreset["type"], fps: number, codec: VideoCodec): number {
-  const base = PRESETS.find((p) => p.preset.type === presetType)?.baseMbps ?? 20;
+function calcAutoMbps(
+  presetType: QualityPreset["type"],
+  fps: number,
+  codec: VideoCodec,
+  qualityFactor: number,
+  display: MonitorInfo | undefined,
+): number {
+  let base = PRESETS.find((p) => p.preset.type === presetType)?.baseMbps ?? 20;
+  if (presetType === "native" && display) {
+    // Native follows the source's size (matches the backend).
+    const pixels = display.width * display.height;
+    base =
+      pixels >= 3840 * 2160 ? 60 : pixels >= 2560 * 1440 ? 36 : pixels >= 1920 * 1080 ? 20 : 12;
+  }
   const factor =
     fps <= 35 ? 0.72 : fps <= 65 ? 1.0 : fps <= 125 ? 1.45 : fps <= 155 ? 1.65 : 1.9;
   // AV1 reaches the same quality with less bitrate (matches the backend's codec factor).
   const codecFactor = codec === "av1" ? 0.7 : 1.0;
-  return Math.round(base * factor * codecFactor);
+  return Math.min(MAX_MBPS, Math.round(base * factor * codecFactor * qualityFactor));
 }
 
 export function QualityPresetPanel({
@@ -151,9 +175,21 @@ export function QualityPresetPanel({
   onOpenFolder,
 }: QualityPresetPanelProps) {
   const activePreset = PRESETS.find((p) => p.preset.type === config.qualityPreset.type);
-  const autoMbps = calcAutoMbps(config.qualityPreset.type, config.fps, config.codec);
   const encoderSupport = useEncoderSupport();
   const display = sourceDisplay(config, monitors);
+  const quality =
+    QUALITIES.find((q) => q.value === config.clipQuality) ??
+    QUALITIES.find((q) => q.value === DEFAULT_QUALITY)!;
+  const autoMbps = calcAutoMbps(
+    config.qualityPreset.type,
+    config.fps,
+    config.codec,
+    quality.factor,
+    display,
+  );
+  const activeMbps = config.customBitrateKbps
+    ? Math.round(config.customBitrateKbps / 1000)
+    : autoMbps;
   const outputSize =
     config.qualityPreset.type === "custom"
       ? config.qualityPreset
@@ -309,10 +345,7 @@ export function QualityPresetPanel({
               <div className="pref-label-group">
                 <span className="pref-label">Resolution</span>
                 <span className="pref-hint mono">
-                  {activePreset?.dims ?? "Custom"} ·{" "}
-                  {config.customBitrateKbps
-                    ? `${Math.round(config.customBitrateKbps / 1000)} Mbps`
-                    : `${autoMbps} Mbps auto`}
+                  {activePreset?.dims ?? "Custom"}
                 </span>
                 {upscales && (
                   <span className="pref-hint" data-tone="warning">
@@ -331,6 +364,38 @@ export function QualityPresetPanel({
                     onClick={() => onUpdateConfig({ ...config, qualityPreset: item.preset })}
                   >
                     {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="pref-row">
+              <div className="pref-label-group">
+                <span className="pref-label">Quality</span>
+                <span className="pref-hint" aria-live="polite">
+                  {config.customBitrateKbps
+                    ? "Custom bitrate set below. Pick a level to go back to automatic"
+                    : quality.value === DEFAULT_QUALITY
+                      ? `${quality.note} (default)`
+                      : quality.note}
+                </span>
+                <span className="pref-hint mono">
+                  {activeMbps} Mbps · ~{formatBytes((activeMbps * 1e6 * 60) / 8)} per minute
+                </span>
+              </div>
+              <div className="segmented" role="group" aria-label="Clip quality">
+                {QUALITIES.map((q) => (
+                  <button
+                    key={q.value}
+                    type="button"
+                    className="stl-btn seg-btn"
+                    aria-pressed={!config.customBitrateKbps && quality.value === q.value}
+                    title={q.note}
+                    onClick={() =>
+                      onUpdateConfig({ ...config, clipQuality: q.value, customBitrateKbps: null })
+                    }
+                  >
+                    {q.label}
                   </button>
                 ))}
               </div>
@@ -523,13 +588,13 @@ export function QualityPresetPanel({
                 <label htmlFor="custom-bitrate" className="pref-label">
                   Bitrate (Mbps)
                 </label>
-                <span className="pref-hint">Blank uses preset auto ({autoMbps} Mbps)</span>
+                <span className="pref-hint">Overrides Quality. Blank uses {quality.label} ({autoMbps} Mbps)</span>
               </div>
               <input
                 id="custom-bitrate"
                 type="number"
                 min={2}
-                max={150}
+                max={MAX_MBPS}
                 className="studio-input mono"
                 style={{ width: 140 }}
                 placeholder={`Auto (${autoMbps})`}

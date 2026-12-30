@@ -18,6 +18,8 @@ minutes of gameplay in memory and writes a clip to disk the moment you press the
   goes through Media Foundation (NVENC / AMF / QuickSync). AV1 needs an NVIDIA RTX 40,
   AMD RX 7000 or Intel Arc GPU (or newer) and uses about 30% less bitrate for the same
   quality. Settings only offers codecs your GPU can encode.
+- **Quality levels.** Compact, Balanced (default), High and Max set the bitrate to match your
+  resolution and framerate, or type in your own.
 - **Multi-track audio.** Track 1 is a mix of every source, so browsers, Discord and phones
   play everything. With two or more sources, each one also gets its own track for video
   editors.

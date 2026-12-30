@@ -144,13 +144,7 @@ fn new_aac_track(id: &str, name: &str) -> Result<(AacAudioEncoder, AudioTrackInf
 /// Bitrate (bps) the pipeline will use for `config` given the source size. Recommended
 /// bitrates are scaled down for codecs that need less for the same quality (AV1).
 pub fn resolve_bitrate_bps(config: &KloppingConfig, src_w: u32, src_h: u32) -> u32 {
-    let kbps = config.custom_bitrate_kbps.unwrap_or_else(|| {
-        let base = config
-            .quality_preset
-            .recommended_bitrate_kbps(config.fps, src_w, src_h);
-        (base as f64 * config.codec.bitrate_factor()).round() as u32
-    });
-    kbps * 1000
+    config.video_bitrate_kbps(src_w, src_h) * 1000
 }
 
 /// Estimated replay-buffer RAM for `config`, before the buffer is armed.

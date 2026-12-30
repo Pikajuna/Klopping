@@ -221,6 +221,7 @@ async fn update_config(
             || prev.quality_preset != new_config.quality_preset
             || prev.fps != new_config.fps
             || prev.codec != new_config.codec
+            || prev.clip_quality != new_config.clip_quality
             || prev.custom_bitrate_kbps != new_config.custom_bitrate_kbps
             || prev.keyframe_interval_secs != new_config.keyframe_interval_secs
             || prev.buffer_storage != new_config.buffer_storage);
