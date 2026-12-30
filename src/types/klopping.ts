@@ -145,6 +145,8 @@ export interface PipelineStatus {
   outputHeight: number;
   targetFps: number;
   measuredFps: number;
+  /** Frames are being skipped: this PC cannot record at the chosen settings. */
+  overloaded: boolean;
   buffer: BufferTelemetry;
   lastError: string | null;
   activeApp: string | null;

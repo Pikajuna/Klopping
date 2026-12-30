@@ -70,6 +70,16 @@ fn hardware_encode_mux_and_decode_roundtrip() {
         let silence = vec![0i16; 480 * 2];
         let mut audio_pts = 0i64;
         for i in 0..(FPS as i64 * 3) {
+            // Same order as the live pipeline: wait for a free slot, then convert and encode.
+            let mut ready_packets = Vec::new();
+            let ready = enc
+                .poll_ready(std::time::Duration::from_secs(1), &mut ready_packets)
+                .expect("poll_ready");
+            assert!(ready, "{codec:?}: no free encoder slot within a second");
+            for pkt in ready_packets {
+                rb.update_video_seq_header(enc.seq_header());
+                rb.push_video(pkt);
+            }
             let nv12 = scaler.convert(&tex).expect("convert");
             for pkt in enc.encode_nv12_frame(&nv12, i * frame_dur).expect("encode") {
                 rb.update_video_seq_header(enc.seq_header());

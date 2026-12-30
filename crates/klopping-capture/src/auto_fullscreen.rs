@@ -204,6 +204,12 @@ impl VideoFrameSource for AutoFullscreenSource {
         }
     }
 
+    fn release_frame(&mut self) {
+        if let Some((_, src)) = self.active_source.as_mut() {
+            src.release_frame();
+        }
+    }
+
     fn active_app_name(&self) -> Option<String> {
         self.focused_process.clone()
     }

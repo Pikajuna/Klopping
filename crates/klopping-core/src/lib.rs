@@ -1,6 +1,7 @@
 pub mod clip;
 pub mod config;
 pub mod library;
+pub mod pacing;
 
 use thiserror::Error;
 

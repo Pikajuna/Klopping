@@ -1871,7 +1871,8 @@ input[type="range"].studio-slider::-moz-range-thumb {
   white-space: nowrap;
 }
 
-.dock-status-error {
+.dock-status-error,
+.dock-status-warning {
   font-size: 12px;
   color: var(--danger);
   overflow: hidden;
@@ -2313,4 +2314,8 @@ input[type="range"].studio-slider::-moz-range-thumb {
 
 .pref-hint[data-tone="warning"] {
   color: var(--danger);
+}
+
+.dock-status-warning {
+  color: var(--warning-text);
 }

@@ -42,9 +42,11 @@ pub struct DesktopDuplicationSource {
     monitor_index: u32,
     hmonitor: HMONITOR,
     duplication: Option<IDXGIOutputDuplication>,
-    /// True while the last acquired frame is still held (released right before the next
-    /// AcquireNextFrame, as Microsoft recommends). Holding it lets the scaler read the
-    /// duplicated surface directly instead of copying the whole screen first.
+    /// True while the last acquired frame is still held. Holding it lets the scaler read the
+    /// duplicated surface directly instead of copying the whole screen first. The pipeline
+    /// gives it back through `release_frame` as soon as it has been converted: Windows does
+    /// not deliver new images while a frame is held, so releasing only right before the next
+    /// AcquireNextFrame makes that call wait for the next screen refresh.
     frame_held: bool,
     /// Texture holding the latest desktop image: the held duplication surface itself, or
     /// `staging_tex` for surfaces that are not plain BGRA.
@@ -292,13 +294,9 @@ impl VideoFrameSource for DesktopDuplicationSource {
             self.churn_cooldown = CHURN_FIRST_COOLDOWN;
         }
 
+        // Still held only when the last frame was never converted.
+        self.release_frame();
         let dup = self.duplication.clone().unwrap();
-        if self.frame_held {
-            unsafe {
-                let _ = dup.ReleaseFrame();
-            }
-            self.frame_held = false;
-        }
 
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
@@ -363,6 +361,18 @@ impl VideoFrameSource for DesktopDuplicationSource {
             }
             Err(e) => Err(KloppingError::Capture(format!("AcquireNextFrame error: {e}"))),
         }
+    }
+
+    fn release_frame(&mut self) {
+        if !self.frame_held {
+            return;
+        }
+        if let Some(dup) = &self.duplication {
+            unsafe {
+                let _ = dup.ReleaseFrame();
+            }
+        }
+        self.frame_held = false;
     }
 
     fn active_app_name(&self) -> Option<String> {

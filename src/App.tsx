@@ -537,6 +537,7 @@ export default function App() {
         {config && view === "settings" && (
           <QualityPresetPanel
             config={config}
+            monitors={sources.monitors}
             onUpdateConfig={handleUpdateConfig}
             onPickFolder={() => void handlePickFolder()}
             onOpenFolder={() => void api.openOutputFolder()}

@@ -8,6 +8,7 @@ use klopping_capture::create_capture_source;
 use klopping_capture::d3d::{D3DContext, GpuScalerNv12};
 use klopping_core::clip::{generate_clip_filename, sanitize_app_tag, unique_clip_path, ClipMetadata};
 use klopping_core::config::KloppingConfig;
+use klopping_core::pacing::{FramePacer, OverloadDetector};
 use klopping_core::{KloppingError, Result};
 use klopping_encoder::mf_encoder::{AacAudioEncoder, HardwareVideoEncoder};
 use klopping_encoder::replay_buffer::{
@@ -89,6 +90,8 @@ pub struct PipelineStatus {
     pub output_height: u32,
     pub target_fps: u32,
     pub measured_fps: f32,
+    /// Frames are being skipped because this PC cannot record at the chosen settings.
+    pub overloaded: bool,
     pub buffer: BufferTelemetry,
     pub last_error: Option<String>,
     /// Game / app currently being captured, when known.
@@ -181,6 +184,7 @@ impl KloppingPipeline {
             output_height: 0,
             target_fps: initial_config.fps,
             measured_fps: 0.0,
+            overloaded: false,
             buffer: replay_buffer.telemetry(),
             last_error: None,
             active_app: None,
@@ -314,6 +318,7 @@ impl KloppingPipeline {
             st.output_height = out_h;
             st.target_fps = fps;
             st.measured_fps = fps as f32;
+            st.overloaded = false;
             st.last_error = None;
             st.idle = false;
         }
@@ -344,19 +349,20 @@ impl KloppingPipeline {
             .spawn(move || {
                 raise_current_thread_priority();
                 let sleeper = PreciseSleeper::new();
-                let frame_interval = Duration::from_secs_f64(1.0 / (fps as f64));
+                let mut pacer = FramePacer::new(fps, start_epoch);
+                // Longest wait for a free encoder slot before this frame is skipped. Half a
+                // frame keeps the captured image close to its timestamp.
+                let encoder_wait = pacer.interval() / 2;
+                let mut overload = OverloadDetector::default();
                 let mut source = source;
                 let mut scaler = scaler;
                 let mut video_encoder = video_encoder;
-                let mut next_tick = start_epoch;
                 let mut frames_in_window = 0u32;
                 let mut window_start = Instant::now();
-                let mut last_texture = None;
-                // Last converted NV12 frame and whether the captured image changed since.
+                // Last converted NV12 frame.
                 // A static screen (menus, paused game, idle desktop) re-encodes the previous
                 // NV12 frame instead of running the GPU scaler again on identical pixels.
                 let mut last_nv12 = None;
-                let mut needs_convert = true;
                 let mut capture_failures = 0u32;
                 let mut encode_failures = 0u32;
                 let mut error_shown = false;
@@ -371,7 +377,7 @@ impl KloppingPipeline {
                 };
 
                 while !v_stop.load(Ordering::Relaxed) {
-                    sleeper.sleep_until(next_tick);
+                    sleeper.sleep_until(pacer.next_tick());
                     if v_stop.load(Ordering::Relaxed) {
                         break;
                     }
@@ -379,19 +385,54 @@ impl KloppingPipeline {
                     // Stamp frames with their scheduled tick, not "whenever capture returned":
                     // the output is constant-frame-rate, so this removes capture-latency jitter
                     // and keeps audio/video locked to the same wall clock.
-                    let tick = next_tick;
-                    next_tick += frame_interval;
-                    let now = Instant::now();
-                    if next_tick + frame_interval * 3 < now {
-                        // Fell far behind (system stall): skip ahead instead of bursting frames.
-                        next_tick = now + frame_interval;
+                    let tick = pacer.advance(Instant::now());
+
+                    let elapsed = window_start.elapsed().as_secs_f32();
+                    if elapsed >= 1.0 {
+                        let measured = (frames_in_window as f32) / elapsed;
+                        // Without an image to record (capture starting or failing), a low
+                        // framerate says nothing about the encoder.
+                        let overloaded = if last_nv12.is_some() && capture_failures == 0 {
+                            overload.observe(measured, fps)
+                        } else {
+                            overload = OverloadDetector::default();
+                            false
+                        };
+                        let mut st = v_status.lock();
+                        st.measured_fps = measured;
+                        if overloaded != st.overloaded {
+                            st.overloaded = overloaded;
+                            if overloaded {
+                                tracing::warn!("Recording cannot keep up: {measured:.0} of {fps} fps");
+                            } else {
+                                tracing::info!("Recording keeps up again at {fps} fps");
+                            }
+                        }
+                        drop(st);
+                        frames_in_window = 0;
+                        window_start = Instant::now();
                     }
+
                     if last_app_poll.elapsed() >= Duration::from_secs(1) {
                         last_app_poll = Instant::now();
                         *v_app.lock() = source.active_app_name();
                     }
 
-                    let frame_result = source.next_frame(4);
+                    // Ask for a free encoder slot before capturing: when there is none, this
+                    // one frame is skipped without spending any GPU time on it. An encoder
+                    // error is handled below, together with the errors from encoding.
+                    let mut packets = Vec::new();
+                    let ready = video_encoder.poll_ready(encoder_wait, &mut packets);
+                    for pkt in packets {
+                        v_rb.push_video(pkt);
+                    }
+                    if matches!(ready, Ok(false)) {
+                        continue;
+                    }
+
+                    // The newest image is already waiting (see `release_frame`), so never block
+                    // here: with no new image, the previous frame is encoded again.
+                    let frame_result = source.next_frame(0);
                     if source.is_idle() {
                         if idle_since.is_none() {
                             idle_since = Some(tick);
@@ -399,10 +440,12 @@ impl KloppingPipeline {
                             let mut st = v_status.lock();
                             st.idle = true;
                             st.measured_fps = 0.0;
+                            st.overloaded = false;
+                            overload = OverloadDetector::default();
                             tracing::info!("No game focused: recording paused");
                         }
                         // Only the source's foreground polling has to keep running.
-                        next_tick = Instant::now() + IDLE_POLL_INTERVAL;
+                        pacer.restart_at(Instant::now() + IDLE_POLL_INTERVAL);
                         frames_in_window = 0;
                         window_start = Instant::now();
                         continue;
@@ -413,13 +456,13 @@ impl KloppingPipeline {
                         v_idle_offset.fetch_add(skipped, Ordering::AcqRel);
                         v_idle.store(false, Ordering::Release);
                         v_status.lock().idle = false;
-                        needs_convert = true;
                         tracing::info!("Game focused: recording resumed");
                     }
                     let pts_100ns = (tick.saturating_duration_since(start_epoch).as_nanos() / 100)
                         as i64
                         - v_idle_offset.load(Ordering::Acquire);
 
+                    let mut fresh_texture = None;
                     match frame_result {
                         Ok(Some(frame)) => {
                             capture_failures = 0;
@@ -437,7 +480,6 @@ impl KloppingPipeline {
                                 ) {
                                     Ok(new_scaler) => {
                                         scaler = new_scaler;
-                                        needs_convert = true;
                                     }
                                     Err(e) => {
                                         tracing::warn!("Scaler rebuild for {}x{} failed: {e}", frame.width, frame.height);
@@ -450,10 +492,9 @@ impl KloppingPipeline {
                                     }
                                 }
                             }
-                            if frame.updated || last_texture.is_none() {
-                                needs_convert = true;
-                            }
-                            last_texture = Some(frame.texture);
+                            // Only a new image is converted. The texture of an older one may
+                            // already be back with Windows and can no longer be read.
+                            fresh_texture = frame.updated.then_some(frame.texture);
                         }
                         Ok(None) => {}
                         Err(e) => {
@@ -484,76 +525,70 @@ impl KloppingPipeline {
                         }
                     }
 
-                    if let Some(bgra_tex) = &last_texture {
-                        let converted = match (&last_nv12, needs_convert) {
-                            (Some(nv12), false) => Ok(nv12),
-                            _ => scaler.convert(bgra_tex).map(|nv12| {
-                                needs_convert = false;
-                                &*last_nv12.insert(nv12)
-                            }),
-                        };
-                        match converted {
-                            Ok(nv12_tex) => {
-                                match video_encoder.encode_nv12_frame(nv12_tex, pts_100ns) {
-                                    Ok(packets) => {
-                                        encode_failures = 0;
-                                        let seq = video_encoder.seq_header();
-                                        if !seq.is_empty() {
-                                            v_rb.update_video_seq_header(seq);
-                                        }
-                                        for pkt in packets {
-                                            v_rb.push_video(pkt);
-                                        }
-                                        frames_in_window += 1;
-                                        if error_shown && capture_failures == 0 {
-                                            v_status.lock().last_error = None;
-                                            error_shown = false;
-                                        }
+                    let converted = match fresh_texture {
+                        Some(tex) => scaler.convert(&tex).map(|nv12| {
+                            source.release_frame();
+                            last_nv12 = Some(nv12);
+                        }),
+                        None => Ok(()),
+                    };
+                    match (converted, &last_nv12) {
+                        (Ok(()), Some(nv12_tex)) => {
+                            let encoded = ready
+                                .and_then(|_| video_encoder.encode_nv12_frame(nv12_tex, pts_100ns));
+                            match encoded {
+                                Ok(packets) => {
+                                    encode_failures = 0;
+                                    let seq = video_encoder.seq_header();
+                                    if !seq.is_empty() {
+                                        v_rb.update_video_seq_header(seq);
                                     }
-                                    Err(e) => {
-                                        encode_failures += 1;
-                                        tracing::warn!("Video encode error ({encode_failures}x): {e}");
-                                        report_error(e.to_string(), &mut error_shown);
-                                        if encode_failures >= ENCODE_ERRORS_BEFORE_REBUILD {
-                                            encode_failures = 0;
-                                            match HardwareVideoEncoder::new(
-                                                &d3d_clone.device,
-                                                &d3d_clone.context,
-                                                out_w,
-                                                out_h,
-                                                fps,
-                                                bitrate_bps,
-                                                codec,
-                                                keyframe_secs,
-                                            ) {
-                                                Ok(new_enc) => {
-                                                    tracing::warn!("Hardware encoder rebuilt; replay buffer restarted");
-                                                    v_rb.restart_video_stream(new_enc.seq_header().to_vec());
-                                                    v_status.lock().encoder_name =
-                                                        new_enc.encoder_name().to_string();
-                                                    video_encoder = new_enc;
-                                                }
-                                                Err(e) => report_error(
-                                                    format!("Encoder failed and could not restart: {e}"),
-                                                    &mut error_shown,
-                                                ),
+                                    for pkt in packets {
+                                        v_rb.push_video(pkt);
+                                    }
+                                    frames_in_window += 1;
+                                    if error_shown && capture_failures == 0 {
+                                        v_status.lock().last_error = None;
+                                        error_shown = false;
+                                    }
+                                }
+                                Err(e) => {
+                                    encode_failures += 1;
+                                    tracing::warn!("Video encode error ({encode_failures}x): {e}");
+                                    report_error(e.to_string(), &mut error_shown);
+                                    if encode_failures >= ENCODE_ERRORS_BEFORE_REBUILD {
+                                        encode_failures = 0;
+                                        match HardwareVideoEncoder::new(
+                                            &d3d_clone.device,
+                                            &d3d_clone.context,
+                                            out_w,
+                                            out_h,
+                                            fps,
+                                            bitrate_bps,
+                                            codec,
+                                            keyframe_secs,
+                                        ) {
+                                            Ok(new_enc) => {
+                                                tracing::warn!("Hardware encoder rebuilt; replay buffer restarted");
+                                                v_rb.restart_video_stream(new_enc.seq_header().to_vec());
+                                                v_status.lock().encoder_name =
+                                                    new_enc.encoder_name().to_string();
+                                                video_encoder = new_enc;
                                             }
+                                            Err(e) => report_error(
+                                                format!("Encoder failed and could not restart: {e}"),
+                                                &mut error_shown,
+                                            ),
                                         }
                                     }
                                 }
                             }
-                            Err(e) => {
-                                tracing::warn!("GPU NV12 convert error: {e}");
-                                report_error(format!("GPU color conversion failed: {e}"), &mut error_shown);
-                            }
                         }
-                    }
-
-                    let elapsed = window_start.elapsed().as_secs_f32();
-                    if elapsed >= 1.0 {
-                        v_status.lock().measured_fps = (frames_in_window as f32) / elapsed;
-                        frames_in_window = 0;
-                        window_start = Instant::now();
+                        (Ok(()), None) => {}
+                        (Err(e), _) => {
+                            tracing::warn!("GPU NV12 convert error: {e}");
+                            report_error(format!("GPU color conversion failed: {e}"), &mut error_shown);
+                        }
                     }
                 }
             })
@@ -664,6 +699,7 @@ impl KloppingPipeline {
             let mut st = self.status.lock();
             st.running = false;
             st.measured_fps = 0.0;
+            st.overloaded = false;
             st.idle = false;
         }
         *self.active_app.lock() = None;

@@ -56,7 +56,7 @@ export function ReplayDock({
   const details = [
     status?.running ? `${status.outputWidth}x${status.outputHeight}` : null,
     `${codecName(config.codec)}, ${(config.container ?? "mp4").toUpperCase()}`,
-    armed && status ? `${Math.round(status.measuredFps)} fps measured` : null,
+    armed && status ? `${Math.round(status.measuredFps)} of ${status.targetFps} fps measured` : null,
     armed && status
       ? `Buffer in ${status.buffer.onDisk ? "temporary files" : "memory"}: ${formatBytes(status.buffer.memoryBytes)} of about ${formatBytes(status.buffer.estimatedFullBytes)}`
       : null,
@@ -85,6 +85,14 @@ export function ReplayDock({
           {armed && status?.lastError ? (
             <span className="dock-status-error" role="status" title={status.lastError}>
               {status.lastError}
+            </span>
+          ) : armed && status?.overloaded ? (
+            <span
+              className="dock-status-warning"
+              role="status"
+              title="The video encoder cannot keep up, so clips will look choppy. Lower the resolution or framerate in Settings, or close other apps that record or stream."
+            >
+              Skipping frames: lower resolution or fps
             </span>
           ) : (
             <span className="dock-status-specs">

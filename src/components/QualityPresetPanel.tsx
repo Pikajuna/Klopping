@@ -18,6 +18,7 @@ import type {
   BufferStorage,
   EncoderSupport,
   KloppingConfig,
+  MonitorInfo,
   QualityPreset,
   VideoCodec,
   VideoContainer,
@@ -25,6 +26,7 @@ import type {
 
 interface QualityPresetPanelProps {
   config: KloppingConfig;
+  monitors: MonitorInfo[];
   onUpdateConfig: (next: KloppingConfig) => Promise<boolean>;
   onPickFolder: () => void;
   onOpenFolder: () => void;
@@ -67,6 +69,23 @@ const STORAGE_OPTIONS: Array<{ value: BufferStorage; label: string; note: string
   { value: "memory", label: "RAM", note: "Fastest; uses memory for the whole buffer" },
   { value: "disk", label: "Disk", note: "Temporary files; Windows keeps what fits in RAM" },
 ];
+
+/** Pixels per second above which many GPUs' video encoders fall behind (about 4K at 80 fps). */
+const HEAVY_PIXELS_PER_SEC = 3840 * 2160 * 80;
+
+const PRESET_SIZES: Partial<Record<QualityPreset["type"], { width: number; height: number }>> = {
+  hd720: { width: 1280, height: 720 },
+  fullHd1080: { width: 1920, height: 1080 },
+  qhd2k: { width: 2560, height: 1440 },
+  uhd4k: { width: 3840, height: 2160 },
+};
+
+/** The display being captured; for windows and games, the largest one they could be on. */
+function sourceDisplay(config: KloppingConfig, monitors: MonitorInfo[]): MonitorInfo | undefined {
+  const target = config.captureTarget;
+  if (target.kind === "monitor") return monitors.find((m) => m.index === target.index);
+  return [...monitors].sort((a, b) => b.width * b.height - a.width * a.height)[0];
+}
 
 function codecLabel(codec: VideoCodec): string {
   return CODECS.find((c) => c.value === codec)?.label ?? "H.264";
@@ -126,6 +145,7 @@ function calcAutoMbps(presetType: QualityPreset["type"], fps: number, codec: Vid
 
 export function QualityPresetPanel({
   config,
+  monitors,
   onUpdateConfig,
   onPickFolder,
   onOpenFolder,
@@ -133,6 +153,19 @@ export function QualityPresetPanel({
   const activePreset = PRESETS.find((p) => p.preset.type === config.qualityPreset.type);
   const autoMbps = calcAutoMbps(config.qualityPreset.type, config.fps, config.codec);
   const encoderSupport = useEncoderSupport();
+  const display = sourceDisplay(config, monitors);
+  const outputSize =
+    config.qualityPreset.type === "custom"
+      ? config.qualityPreset
+      : (PRESET_SIZES[config.qualityPreset.type] ?? display);
+  const upscales =
+    display !== undefined &&
+    outputSize !== undefined &&
+    outputSize.width > display.width &&
+    outputSize.height > display.height;
+  const heavy =
+    outputSize !== undefined &&
+    outputSize.width * outputSize.height * config.fps > HEAVY_PIXELS_PER_SEC;
   const bufferStorage: BufferStorage = config.bufferStorage ?? "auto";
   const keyframeSecs = config.keyframeIntervalSecs ?? 1;
   const currentContainer: VideoContainer = config.container ?? "mp4";
@@ -281,6 +314,12 @@ export function QualityPresetPanel({
                     ? `${Math.round(config.customBitrateKbps / 1000)} Mbps`
                     : `${autoMbps} Mbps auto`}
                 </span>
+                {upscales && (
+                  <span className="pref-hint" data-tone="warning">
+                    Larger than your {display.width}x{display.height} display: more GPU load, no
+                    extra detail
+                  </span>
+                )}
               </div>
               <div className="segmented" role="group" aria-label="Resolution">
                 {PRESETS.map((item) => (
@@ -312,6 +351,11 @@ export function QualityPresetPanel({
                     ? `Error: Enter a framerate from ${MIN_FPS} to ${MAX_FPS} fps.`
                     : `Active: ${config.fps} fps · Custom: ${MIN_FPS}–${MAX_FPS}`}
                 </span>
+                {heavy && (
+                  <span className="pref-hint" data-tone="warning">
+                    May be too much for your GPU at this resolution: clips can skip frames
+                  </span>
+                )}
               </div>
               <div className="segmented" role="group" aria-label="Framerate">
                 {FPS_OPTIONS.map((fps) => (
