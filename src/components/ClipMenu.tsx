@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
 import type { MouseEvent as ReactMouseEvent, Ref } from "react";
 import {
-  PixelExternal,
-  PixelFolder,
-  PixelPencil,
-  PixelShare,
-  PixelStar,
-  PixelTrash,
-} from "./PixelIcons";
+  IconExternal,
+  IconFolder,
+  IconPencil,
+  IconShare,
+  IconStar,
+  IconTrash,
+} from "./Icons";
 import { api } from "../lib/tauri";
 import type { ClipMetadata } from "../types/klopping";
 
@@ -110,15 +110,15 @@ export function ClipMenu({ ref, onRename, onShare, onToggleFavorite, onDelete }:
     >
       <div className="clip-context-menu" role="menu" aria-label="Clip actions">
         <button type="button" role="menuitem" className="clip-menu-item" onClick={run(onRename, false)}>
-          <PixelPencil size={14} />
+          <IconPencil size={14} />
           <span>Rename</span>
         </button>
         <button type="button" role="menuitem" className="clip-menu-item" onClick={run(onToggleFavorite)}>
-          <PixelStar size={14} filled={clip?.favorite} />
+          <IconStar size={14} filled={clip?.favorite} />
           <span>{clip?.favorite ? "Remove favorite" : "Add favorite"}</span>
         </button>
         <button type="button" role="menuitem" className="clip-menu-item" onClick={run(onShare, false)}>
-          <PixelShare size={14} />
+          <IconShare size={14} />
           <span>Share…</span>
         </button>
         <button
@@ -127,7 +127,7 @@ export function ClipMenu({ ref, onRename, onShare, onToggleFavorite, onDelete }:
           className="clip-menu-item"
           onClick={run((c) => void api.openClipExternal(c.filePath))}
         >
-          <PixelExternal size={14} />
+          <IconExternal size={14} />
           <span>Open in system player</span>
         </button>
         <button
@@ -136,7 +136,7 @@ export function ClipMenu({ ref, onRename, onShare, onToggleFavorite, onDelete }:
           className="clip-menu-item"
           onClick={run((c) => void api.revealClipInExplorer(c.filePath))}
         >
-          <PixelFolder size={14} />
+          <IconFolder size={14} />
           <span>Show in folder</span>
         </button>
         <hr className="clip-menu-sep" />
@@ -146,7 +146,7 @@ export function ClipMenu({ ref, onRename, onShare, onToggleFavorite, onDelete }:
           className="clip-menu-item clip-menu-item--destructive"
           onClick={run(onDelete, false)}
         >
-          <PixelTrash size={14} />
+          <IconTrash size={14} />
           <span>Delete</span>
         </button>
       </div>

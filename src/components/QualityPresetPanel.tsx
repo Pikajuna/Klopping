@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { DitherCanvas } from "./DitherCanvas";
-import { SettingsBackdrop } from "./SettingsBackdrop";
-import { PixelFolder } from "./PixelIcons";
-import { ToggleRow } from "./PixelSwitch";
+import { IconFolder } from "./Icons";
+import { ToggleRow } from "./Switch";
 import { HotkeyRecorder } from "./HotkeyRecorder";
 import { UpdatesRow } from "./UpdatesRow";
 import {
@@ -319,16 +317,14 @@ export function QualityPresetPanel({
 
   return (
     <div className="prefs-stage">
-      <SettingsBackdrop variant="settings" />
       <div className="scroll-pane prefs-scroll">
         <div className="prefs-container">
-        <div className="studio-banner">
-          <DitherCanvas motif="emblem" width={144} height={64} className="studio-banner-art" />
-          <div className="studio-banner-body">
-            <h1 id="video-settings-heading" className="studio-banner-title">
+        <div className="view-header">
+          <div className="view-header-text">
+            <h1 id="video-settings-heading" className="view-title">
               Settings
             </h1>
-            <p className="studio-banner-meta mono">
+            <p className="view-meta">
               {activePreset?.label ?? "Custom"}, {config.fps} fps, {codecLabel(config.codec)},
               keeps the last {formatDurationCompact(config.replayDurationSecs)}
             </p>
@@ -344,7 +340,7 @@ export function QualityPresetPanel({
             <div className="pref-row">
               <div className="pref-label-group">
                 <span className="pref-label">Resolution</span>
-                <span className="pref-hint mono">
+                <span className="pref-hint tnum">
                   {activePreset?.dims ?? "Custom"}
                 </span>
                 {upscales && (
@@ -379,7 +375,7 @@ export function QualityPresetPanel({
                       ? `${quality.note} (default)`
                       : quality.note}
                 </span>
-                <span className="pref-hint mono">
+                <span className="pref-hint tnum">
                   {activeMbps} Mbps · ~{formatBytes((activeMbps * 1e6 * 60) / 8)} per minute
                 </span>
               </div>
@@ -408,7 +404,7 @@ export function QualityPresetPanel({
                 </label>
                 <span
                   id="custom-fps-hint"
-                  className="pref-hint mono"
+                  className="pref-hint tnum"
                   data-tone={customFpsError ? "warning" : undefined}
                   role={customFpsError ? "alert" : undefined}
                 >
@@ -427,7 +423,7 @@ export function QualityPresetPanel({
                   <button
                     key={fps}
                     type="button"
-                    className="stl-btn seg-btn mono"
+                    className="stl-btn seg-btn tnum"
                     aria-pressed={config.fps === fps}
                     onPointerDown={() => {
                       skipFpsBlurCommitRef.current = true;
@@ -462,7 +458,7 @@ export function QualityPresetPanel({
                     spellCheck={false}
                     enterKeyHint="done"
                     maxLength={8}
-                    className="seg-input mono"
+                    className="seg-input tnum"
                     data-active={!isPresetFps ? "true" : "false"}
                     data-state={
                       customFpsError ? "error" : customFpsSaved ? "saved" : "idle"
@@ -514,7 +510,7 @@ export function QualityPresetPanel({
                   <button
                     key={c.value}
                     type="button"
-                    className="stl-btn seg-btn mono"
+                    className="stl-btn seg-btn tnum"
                     aria-pressed={currentContainer === c.value}
                     onClick={() => onUpdateConfig({ ...config, container: c.value })}
                   >
@@ -546,7 +542,7 @@ export function QualityPresetPanel({
                     <button
                       key={c.value}
                       type="button"
-                      className="stl-btn seg-btn mono"
+                      className="stl-btn seg-btn tnum"
                       aria-pressed={config.codec === c.value}
                       disabled={unsupported && config.codec !== c.value}
                       title={unsupported ? `No ${c.label} hardware encoder on this PC` : c.note}
@@ -573,7 +569,7 @@ export function QualityPresetPanel({
                   <button
                     key={secs}
                     type="button"
-                    className="stl-btn seg-btn mono"
+                    className="stl-btn seg-btn tnum"
                     aria-pressed={keyframeSecs === secs}
                     onClick={() => onUpdateConfig({ ...config, keyframeIntervalSecs: secs })}
                   >
@@ -595,7 +591,7 @@ export function QualityPresetPanel({
                 type="number"
                 min={2}
                 max={MAX_MBPS}
-                className="studio-input mono"
+                className="studio-input tnum"
                 style={{ width: 140 }}
                 placeholder={`Auto (${autoMbps})`}
                 value={config.customBitrateKbps ? Math.round(config.customBitrateKbps / 1000) : ""}
@@ -624,7 +620,7 @@ export function QualityPresetPanel({
                 <label htmlFor="custom-duration-input" className="pref-label">
                   Buffer Length
                 </label>
-                <span className="pref-hint mono">
+                <span className="pref-hint tnum">
                   Active: {formatDurationCompact(config.replayDurationSecs)} · Custom: 45s, 7m, 2:30 (5s–30m)
                 </span>
                 {estimateBytes !== null && (() => {
@@ -633,7 +629,7 @@ export function QualityPresetPanel({
                     (bufferStorage === "auto" && estimateBytes > AUTO_DISK_BUFFER_BYTES);
                   const warn = !onDisk && estimateBytes >= LARGE_BUFFER_BYTES;
                   return (
-                    <span className="pref-hint mono" data-tone={warn ? "warning" : undefined}>
+                    <span className="pref-hint tnum" data-tone={warn ? "warning" : undefined}>
                       {onDisk ? "Disk" : "RAM"} when full: ~{formatBytes(estimateBytes)}
                       {warn
                         ? " · large — use Disk storage or lower length, resolution or bitrate"
@@ -648,7 +644,7 @@ export function QualityPresetPanel({
                     <button
                       key={d.secs}
                       type="button"
-                      className="stl-btn seg-btn mono"
+                      className="stl-btn seg-btn tnum"
                       aria-pressed={config.replayDurationSecs === d.secs}
                       onClick={() => onUpdateConfig({ ...config, replayDurationSecs: d.secs })}
                     >
@@ -667,7 +663,7 @@ export function QualityPresetPanel({
                     id="custom-duration-input"
                     type="text"
                     inputMode="text"
-                    className="studio-input mono custom-duration-input"
+                    className="studio-input tnum custom-duration-input"
                     data-state={customDurationError ? "error" : undefined}
                     aria-invalid={customDurationError || undefined}
                     aria-label="Custom replay buffer length"
@@ -698,7 +694,7 @@ export function QualityPresetPanel({
                   <button
                     key={o.value}
                     type="button"
-                    className="stl-btn seg-btn mono"
+                    className="stl-btn seg-btn tnum"
                     aria-pressed={bufferStorage === o.value}
                     onClick={() => onUpdateConfig({ ...config, bufferStorage: o.value })}
                   >
@@ -737,7 +733,7 @@ export function QualityPresetPanel({
                 <input
                   id="output-dir-input"
                   type="text"
-                  className="studio-input mono"
+                  className="studio-input tnum"
                   key={config.outputDir}
                   defaultValue={config.outputDir}
                   onBlur={(e) => {
@@ -746,7 +742,7 @@ export function QualityPresetPanel({
                   }}
                 />
                 <button type="button" className="stl-btn btn-secondary" onClick={onPickFolder}>
-                  <PixelFolder size={14} />
+                  <IconFolder size={14} />
                   <span>Browse</span>
                 </button>
                 <button type="button" className="stl-btn btn-secondary" onClick={onOpenFolder}>
@@ -775,7 +771,7 @@ export function QualityPresetPanel({
                   type="number"
                   min={0}
                   max={10000}
-                  className="studio-input mono custom-duration-input"
+                  className="studio-input tnum custom-duration-input"
                   placeholder="Off"
                   value={storageText}
                   onChange={(e) => setStorageText(e.target.value)}

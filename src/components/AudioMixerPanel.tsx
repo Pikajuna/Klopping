@@ -1,15 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { DitherCanvas } from "./DitherCanvas";
-import { SettingsBackdrop } from "./SettingsBackdrop";
 import {
-  PixelHeadphones,
-  PixelMic,
-  PixelRefresh,
-  PixelVolumeOff,
-  PixelVolumeOn,
-  PixelWindow,
-} from "./PixelIcons";
-import { PixelSwitch, ToggleRow } from "./PixelSwitch";
+  IconHeadphones,
+  IconMic,
+  IconRefresh,
+  IconVolumeOff,
+  IconVolumeOn,
+  IconWindow,
+} from "./Icons";
+import { Switch, ToggleRow } from "./Switch";
 import { getMeter, subscribeMeters, useMeterFeed, useMeterStates } from "../lib/meters";
 import { normalizeSearch } from "../lib/tauri";
 import type {
@@ -44,11 +42,11 @@ function kindLabel(kind: AudioSourceKind): string {
 function KindIcon({ kind }: { kind: AudioSourceKind }) {
   switch (kind) {
     case "deviceRender":
-      return <PixelHeadphones size={15} />;
+      return <IconHeadphones size={15} />;
     case "deviceCapture":
-      return <PixelMic size={15} />;
+      return <IconMic size={15} />;
     case "processLoopback":
-      return <PixelWindow size={15} />;
+      return <IconWindow size={15} />;
   }
 }
 
@@ -178,22 +176,20 @@ export function AudioMixerPanel({
 
   return (
     <div className="prefs-stage">
-      <SettingsBackdrop variant="audio" />
       <div className="scroll-pane prefs-scroll">
         <div className="prefs-container">
-          <div className="studio-banner">
-            <DitherCanvas motif="scope" width={144} height={64} className="studio-banner-art" />
-            <div className="studio-banner-body">
-              <h1 id="audio-mixer-heading" className="studio-banner-title">
-                Audio Mixer
+          <div className="view-header">
+            <div className="view-header-text">
+              <h1 id="audio-mixer-heading" className="view-title">
+                Audio
               </h1>
-              <p className="studio-banner-meta mono">
+              <p className="view-meta">
                 {activeCount} recording
                 {offlineEnabledCount > 0 ? `, ${offlineEnabledCount} unplugged` : ""}
               </p>
             </div>
             <button type="button" className="stl-btn btn-secondary" onClick={onRefresh}>
-              <PixelRefresh size={14} />
+              <IconRefresh size={14} />
               <span>Scan</span>
             </button>
           </div>
@@ -239,7 +235,7 @@ export function AudioMixerPanel({
                       data-enabled={src.enabled ? "true" : "false"}
                       data-connection={connection}
                     >
-                      <PixelSwitch
+                      <Switch
                         on={src.enabled}
                         label={`Record ${src.name}`}
                         onToggle={(enabled) => onSourceToggle({ ...src, enabled })}
@@ -283,7 +279,7 @@ export function AudioMixerPanel({
                             )}
                           </div>
                           <span
-                            className="mono"
+                            className="tnum"
                             style={{
                               fontSize: 13,
                               fontWeight: 700,
@@ -328,7 +324,7 @@ export function AudioMixerPanel({
                         />
 
                         {src.enabled && !isOnline ? (
-                          <div className="audio-offline-note mono" role="status">
+                          <div className="audio-offline-note tnum" role="status">
                             {connection === "reconnecting"
                               ? "Reconnecting…"
                               : "Unplugged. Records again when it is back."}
@@ -345,7 +341,7 @@ export function AudioMixerPanel({
                         aria-label={src.muted ? `Unmute ${src.name}` : `Mute ${src.name}`}
                         onClick={() => onMuteToggle(src.id, !src.muted)}
                       >
-                        {src.muted ? <PixelVolumeOff size={15} /> : <PixelVolumeOn size={15} />}
+                        {src.muted ? <IconVolumeOff size={15} /> : <IconVolumeOn size={15} />}
                       </button>
                     </div>
                   );

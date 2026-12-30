@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { PixelReset } from "./PixelIcons";
+import { IconReset } from "./Icons";
 import { api } from "../lib/tauri";
 import {
   codeToMainKey,
@@ -310,7 +310,7 @@ export function HotkeyRecorder({ id, describedBy, value, onCommit }: HotkeyRecor
             title={`Reset to ${DEFAULT_HOTKEY}`}
             onClick={() => void handleResetDefault()}
           >
-            <PixelReset size={13} />
+            <IconReset size={13} />
             <span>Reset</span>
           </button>
         )

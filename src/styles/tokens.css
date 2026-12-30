@@ -1,3 +1,25 @@
+/* Shape: square corners, with the logo's cut on the top left and bottom right of anything
+   that matters. Set `--cut` for the depth and use `clip-path: var(--cut-shape)`. The shape is
+   declared on every element so that it picks up that element's own `--cut`. */
+@property --cut {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 10px;
+}
+
+*,
+*::before,
+*::after {
+  --cut-shape: polygon(
+    var(--cut) 0,
+    100% 0,
+    100% calc(100% - var(--cut)),
+    calc(100% - var(--cut)) 100%,
+    0 100%,
+    0 var(--cut)
+  );
+}
+
 :root {
   /* Native browser UI dark/light support (modern-web-guidance: dark-mode & color) */
   color-scheme: light dark;
@@ -32,59 +54,50 @@
   --stl-space-5: 20px;
   --stl-space-6: 24px;
 
-  /* Crisp 0-2px Pixel Studio Geometry (Law 12) */
-  --stl-radius-xs: 0px;
-  --stl-radius-inner: 2px;
-  --stl-radius-outer: 2px;
-  --stl-radius-pill: 2px;
+  /* Typography: one family; headings use its heavier, wider end like the wordmark */
+  --font-ui: "Archivo Variable", "Segoe UI", system-ui, sans-serif;
+  font-family: var(--font-ui);
 
-  /* Typography: Pixel Display Accents + Crisp Monospace UI */
-  --font-pixel: "Silkscreen", "JetBrains Mono", "Cascadia Mono", ui-monospace, Consolas, monospace;
-  --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
-  font-family: var(--font-mono);
+  /* Black and white palette, dark default */
+  --bg-canvas-dark: #000000;
+  --bg-chrome-dark: #000000;
+  --surface-1-dark: #171717;
+  --surface-2-dark: #1f1f1f;
+  --surface-hover-dark: #2e2e2e;
+  --surface-3-dark: #383838;
+  --border-subtle-dark: #303030;
+  --border-strong-dark: #4d4d4d;
+  --text-primary-dark: #ffffff;
+  --text-secondary-dark: #ababab;
+  --badge-bg-dark: #2a2a2a;
 
-  /* Clean 1-Bit Studio Palette — Dark Default */
-  --bg-canvas-dark: #060606;
-  --bg-chrome-dark: #0c0c0c;
-  --surface-1-dark: #111111;
-  --surface-2-dark: #191919;
-  --surface-hover-dark: #242424;
-  --surface-3-dark: #2e2e2e;
-  --border-subtle-dark: #2c2c2c;
-  --border-strong-dark: #5c5c5c;
-  --text-primary-dark: #f4f4f4;
-  --text-secondary-dark: #9c9c9c;
-  --badge-bg-dark: #1c1c1c;
-  --pixel-shadow-dark: #000000;
-  --pixel-shadow-hi-dark: #3a3a3a;
+  /* Accent: plain white on black, or black on white */
+  --accent-dark: #ffffff;
+  --accent-hover-dark: #dedede;
+  --accent-contrast-dark: #000000;
 
-  /* High-Contrast 1-Bit Primary CTA */
-  --accent-dark: #f4f4f4;
-  --accent-hover-dark: #ffffff;
-  --accent-contrast-dark: #060606;
+  /* Black and white palette, light */
+  --bg-canvas-light: #ffffff;
+  --bg-chrome-light: #ffffff;
+  --surface-1-light: #f0f0f0;
+  --surface-2-light: #e6e6e6;
+  --surface-hover-light: #d9d9d9;
+  --surface-3-light: #cccccc;
+  --border-subtle-light: #cfcfcf;
+  --border-strong-light: #8c8c8c;
+  --text-primary-light: #000000;
+  --text-secondary-light: #4d4d4d;
+  --badge-bg-light: #dedede;
 
-  /* Clean 1-Bit Studio Palette — Crisp Paper Light */
-  --bg-canvas-light: #f4f4ef;
-  --bg-chrome-light: #eaeae3;
-  --surface-1-light: #ffffff;
-  --surface-2-light: #e5e5dd;
-  --surface-hover-light: #dadad0;
-  --surface-3-light: #cbcbc0;
-  --border-subtle-light: #9e9e94;
-  --border-strong-light: #181818;
-  --text-primary-light: #0c0c0c;
-  --text-secondary-light: #4a4a44;
-  --badge-bg-light: #e3e3da;
-  --pixel-shadow-light: #0c0c0c;
-  --pixel-shadow-hi-light: #0c0c0c;
+  --accent-light: #000000;
+  --accent-hover-light: #2b2b2b;
+  --accent-contrast-light: #ffffff;
 
-  --accent-light: #0c0c0c;
-  --accent-hover-light: #242424;
-  --accent-contrast-light: #f4f4ef;
-
-  /* Single Functional Signal Red (REC / Live / Destructive) + Semantic Status */
-  --danger-dark: #ef233c;
-  --danger-hover-dark: #d61a32;
+  /* Red only ever means recording, errors or delete. `-fill` carries white text. */
+  --danger-fill: #d0142c;
+  --danger-fill-hover: #b01024;
+  --danger-dark: #ff4258;
+  --danger-hover-dark: #ff6476;
   --danger-light: #cc182e;
   --danger-hover-light: #a61123;
   --danger-contrast: #ffffff;
@@ -104,18 +117,12 @@
   --warning-text-light: #9a4406;
 
   --focus-color-dark: #ffffff;
-  --focus-color-light: #0c0c0c;
+  --focus-color-light: #000000;
 
   --scrollbar-thumb-dark: #3d3d3d;
   --scrollbar-thumb-light: #8f8f85;
-  --scrollbar-track-dark: #060606;
-  --scrollbar-track-light: #f4f4ef;
-
-  /* Procedural CSS 1-Bit Dither Patterns (decorative only; stripped in forced-colors) */
-  --dither-dot-dark: rgba(255, 255, 255, 0.12);
-  --dither-dot-strong-dark: rgba(255, 255, 255, 0.22);
-  --dither-dot-light: rgba(12, 12, 12, 0.11);
-  --dither-dot-strong-light: rgba(12, 12, 12, 0.22);
+  --scrollbar-track-dark: #000000;
+  --scrollbar-track-light: #ffffff;
 
   /* Resolved Tokens (Dark Default Fallback) */
   --bg-canvas: var(--bg-canvas-dark);
@@ -143,28 +150,9 @@
   --stl-focus-color: var(--focus-color-dark);
   --scrollbar-thumb: var(--scrollbar-thumb-dark);
   --scrollbar-track: var(--scrollbar-track-dark);
-  --pixel-shadow: var(--pixel-shadow-hi-dark);
-  --dither-dot: var(--dither-dot-dark);
-  --dither-dot-strong: var(--dither-dot-strong-dark);
 
-  /* Hard Offset Pixel Shadows + Top Specular Edge (Law 11: Solid Drawing in 3D) */
-  --stl-shadow-1: 2px 2px 0 var(--pixel-shadow);
-  --stl-shadow-2: 3px 3px 0 var(--pixel-shadow);
-  --stl-shadow-3: 6px 6px 0 var(--pixel-shadow);
-  --stl-specular: inset 0 1px 0 rgba(255, 255, 255, 0.14);
-
-  /* Bayer 2x2 & 4x4 CSS checkerboard/halftone surfaces */
-  --dither-pattern-subtle: radial-gradient(var(--dither-dot) 1px, transparent 1px);
-  --dither-pattern-checker: repeating-conic-gradient(
-      var(--dither-dot) 0% 25%,
-      transparent 0% 50%
-    )
-    50% / 4px 4px;
-  --dither-pattern-bar: repeating-conic-gradient(
-      var(--dither-dot-strong) 0% 25%,
-      transparent 0% 50%
-    )
-    50% / 4px 4px;
+  /* Only things that float above the window cast a shadow */
+  --shadow-float: 0 16px 40px rgba(0, 0, 0, 0.45);
 
   @supports (color: light-dark(white, black)) {
     --bg-canvas: light-dark(var(--bg-canvas-light), var(--bg-canvas-dark));
@@ -192,10 +180,7 @@
     --stl-focus-color: light-dark(var(--focus-color-light), var(--focus-color-dark));
     --scrollbar-thumb: light-dark(var(--scrollbar-thumb-light), var(--scrollbar-thumb-dark));
     --scrollbar-track: light-dark(var(--scrollbar-track-light), var(--scrollbar-track-dark));
-    --pixel-shadow: light-dark(var(--pixel-shadow-light), var(--pixel-shadow-hi-dark));
-    --dither-dot: light-dark(var(--dither-dot-light), var(--dither-dot-dark));
-    --dither-dot-strong: light-dark(var(--dither-dot-strong-light), var(--dither-dot-strong-dark));
-  }
+        }
 
   accent-color: var(--accent);
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
@@ -203,13 +188,6 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --pixel-shadow: var(--pixel-shadow-hi-dark);
-  --dither-dot: var(--dither-dot-dark);
-  --dither-dot-strong: var(--dither-dot-strong-dark);
-  --stl-shadow-1: 2px 2px 0 var(--pixel-shadow);
-  --stl-shadow-2: 3px 3px 0 var(--pixel-shadow);
-  --stl-shadow-3: 6px 6px 0 var(--pixel-shadow);
-  --stl-specular: inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
 
 :root[data-theme="light"] {
@@ -239,13 +217,6 @@
   --stl-focus-color: var(--focus-color-light);
   --scrollbar-thumb: var(--scrollbar-thumb-light);
   --scrollbar-track: var(--scrollbar-track-light);
-  --pixel-shadow: var(--pixel-shadow-light);
-  --dither-dot: var(--dither-dot-light);
-  --dither-dot-strong: var(--dither-dot-strong-light);
-  --stl-shadow-1: 2px 2px 0 var(--pixel-shadow);
-  --stl-shadow-2: 3px 3px 0 var(--pixel-shadow);
-  --stl-shadow-3: 6px 6px 0 var(--pixel-shadow);
-  --stl-specular: inset 0 1px 0 rgba(255, 255, 255, 0.9);
 }
 
 @supports not (scrollbar-color: auto) {
@@ -282,8 +253,5 @@
     --accent: Highlight;
     --accent-contrast: HighlightText;
     --stl-focus-color: Highlight;
-    --dither-pattern-subtle: none;
-    --dither-pattern-checker: none;
-    --dither-pattern-bar: none;
   }
 }

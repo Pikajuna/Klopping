@@ -2,17 +2,15 @@ import { useCallback, useRef, useState, useSyncExternalStore } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
 import { AudioTrackWaveform } from "./AudioTrackWaveform";
 import {
-  PixelFullscreen,
-  PixelLoop,
-  PixelPause,
-  PixelPlay,
-  PixelReset,
-  PixelTracks,
-  PixelTrim,
-  PixelVolumeOff,
-  PixelVolumeOn,
-} from "./PixelIcons";
-import { PixelSwitch } from "./PixelSwitch";
+  IconFullscreen,
+  IconLoop,
+  IconPause,
+  IconPlay,
+  IconReset,
+  IconVolumeOff,
+  IconVolumeOn,
+} from "./Icons";
+import { Switch } from "./Switch";
 import { PlayheadLine } from "./PlayheadLine";
 import type { ClipAudioEngine } from "../hooks/useClipAudioEngine";
 import type { Playhead } from "../lib/playhead";
@@ -49,8 +47,7 @@ interface ClipTimelineDockProps {
   onTogglePlay: () => void;
   onSeek: (secs: number) => void;
   onToggleLoop: () => void;
-  onToggleTrimOpen: () => void;
-  onToggleTracksOpen: () => void;
+  onOpenTrim: () => void;
   onChangeTrimStart: (secs: number) => void;
   onChangeTrimEnd: (secs: number) => void;
   onResetTrim: () => void;
@@ -77,8 +74,7 @@ export function ClipTimelineDock({
   onTogglePlay,
   onSeek,
   onToggleLoop,
-  onToggleTrimOpen,
-  onToggleTracksOpen,
+  onOpenTrim,
   onChangeTrimStart,
   onChangeTrimEnd,
   onResetTrim,
@@ -214,7 +210,22 @@ export function ClipTimelineDock({
   const silent = audio.previewMuted || audio.previewVolume === 0;
 
   return (
-    <div className="timeline-dock" data-tracks-open={tracksOpen ? "true" : "false"}>
+    <div className="timeline-dock" data-panel={tracksOpen || trimOpen ? "true" : undefined}>
+      <div className="transport-group" role="group" aria-label="Playback">
+        <button
+          type="button"
+          className="win-btn"
+          aria-label={isPlaying ? "Pause clip" : "Play clip"}
+          title={isPlaying ? "Pause (Space)" : "Play (Space)"}
+          onClick={onTogglePlay}
+        >
+          {isPlaying ? <IconPause size={16} /> : <IconPlay size={16} />}
+        </button>
+        <span className="transport-timecode tnum">
+          <PlayheadTime playhead={playhead} />
+        </span>
+      </div>
+
       {/* Scrub bar; trim handles appear once trimming starts */}
       <div className="timeline-ruler-row" data-aligned={tracksOpen ? "true" : "false"}>
         {tracksOpen && <span className="timeline-gutter">All tracks</span>}
@@ -222,12 +233,21 @@ export function ClipTimelineDock({
         <div
           ref={trackBarRef}
           className="timeline-track"
+          data-trimming={showTrim ? "true" : undefined}
           data-dragging={draggingHandle ?? "none"}
           onPointerDown={(e) => beginDrag("playhead", e)}
           onPointerMove={moveDrag}
           onPointerUp={endDrag}
           onPointerCancel={endDrag}
         >
+          <div className="timeline-progress">
+            <PlayheadLine
+              playhead={playhead}
+              durationSecs={safeDur}
+              className="timeline-progress-fill"
+            />
+          </div>
+
           {showTrim && (
             <>
               <div className="timeline-mask timeline-mask--left" style={{ width: `${startPct}%` }} />
@@ -242,9 +262,7 @@ export function ClipTimelineDock({
             </>
           )}
 
-          <PlayheadLine playhead={playhead} durationSecs={safeDur} className="timeline-playhead">
-            <span className="timeline-playhead-cap" />
-          </PlayheadLine>
+          <PlayheadLine playhead={playhead} durationSecs={safeDur} className="timeline-playhead" />
 
           {showTrim && (
             <>
@@ -268,7 +286,7 @@ export function ClipTimelineDock({
               >
                 <span className="trim-handle-grip" aria-hidden="true" />
                 {draggingHandle === "start" && (
-                  <span className="trim-drag-tooltip mono">{formatTimecode(clampedStart)}</span>
+                  <span className="trim-drag-tooltip tnum">{formatTimecode(clampedStart)}</span>
                 )}
               </div>
               <div
@@ -291,7 +309,7 @@ export function ClipTimelineDock({
               >
                 <span className="trim-handle-grip" aria-hidden="true" />
                 {draggingHandle === "end" && (
-                  <span className="trim-drag-tooltip mono">{formatTimecode(clampedEnd)}</span>
+                  <span className="trim-drag-tooltip tnum">{formatTimecode(clampedEnd)}</span>
                 )}
               </div>
             </>
@@ -299,97 +317,57 @@ export function ClipTimelineDock({
         </div>
       </div>
 
-      <div className="transport-bar" role="toolbar" aria-label="Clip playback controls">
-        <div className="transport-group">
-          <button
-            type="button"
-            className="stl-btn btn-primary transport-play-btn"
-            aria-label={isPlaying ? "Pause clip" : "Play clip"}
-            title={isPlaying ? "Pause (Space)" : "Play (Space)"}
-            onClick={onTogglePlay}
-          >
-            {isPlaying ? <PixelPause size={16} /> : <PixelPlay size={16} />}
-          </button>
-          <span className="transport-timecode mono">
-            <PlayheadTime playhead={playhead} />
-            <span className="transport-time-dur"> / {formatTimecode(safeDur)}</span>
-          </span>
-          <button
-            type="button"
-            className="win-btn"
-            aria-pressed={audio.previewMuted}
-            aria-label={silent ? "Unmute" : "Mute"}
-            title={silent ? "Unmute (M)" : "Mute (M)"}
-            onClick={() => {
-              if (audio.previewVolume === 0) audio.setPreviewVolume(1);
-              else audio.setPreviewMuted(!audio.previewMuted);
-            }}
-          >
-            {silent ? <PixelVolumeOff size={16} /> : <PixelVolumeOn size={16} />}
-          </button>
-          <input
-            type="range"
-            className="studio-slider transport-volume"
-            min={0}
-            max={100}
-            value={silent ? 0 : Math.round(audio.previewVolume * 100)}
-            aria-label="Player volume"
-            style={{
-              ["--attr-max" as string]: 100,
-              ["--control-value" as string]: silent ? 0 : Math.round(audio.previewVolume * 100),
-            }}
-            onChange={(e) => audio.setPreviewVolume(Number(e.target.value) / 100)}
-          />
-        </div>
-
-        <div className="transport-group">
-          <select
-            className="studio-input transport-speed"
-            aria-label="Playback speed"
-            title="Playback speed"
-            value={speed}
-            onChange={(e) => onChangeSpeed(Number(e.target.value))}
-          >
-            {SPEEDS.map((s) => (
-              <option key={s} value={s}>
-                {s}x
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className="stl-btn transport-toggle"
-            aria-expanded={tracksOpen}
-            aria-controls="clip-audio-tracks-drawer"
-            onClick={onToggleTracksOpen}
-          >
-            <PixelTracks size={14} />
-            <span>Audio</span>
-            {audio.isMixModified && (
-              <span className="mix-dirty-dot" role="img" aria-label="Mix changed" />
-            )}
-          </button>
-          <button
-            type="button"
-            className="stl-btn transport-toggle"
-            aria-expanded={trimOpen}
-            aria-controls="trim-panel"
-            onClick={onToggleTrimOpen}
-          >
-            <PixelTrim size={14} />
-            <span>Trim</span>
-          </button>
-          <button
-            type="button"
-            className="win-btn"
-            aria-pressed={fullscreen}
-            aria-label={fullscreen ? "Leave fullscreen" : "Fullscreen"}
-            title={fullscreen ? "Leave fullscreen (F)" : "Fullscreen (F)"}
-            onClick={onToggleFullscreen}
-          >
-            <PixelFullscreen size={16} />
-          </button>
-        </div>
+      <div className="transport-group transport-group--end" role="group" aria-label="Player settings">
+        <span className="transport-timecode tnum">{formatTimecode(safeDur)}</span>
+        <button
+          type="button"
+          className="win-btn"
+          aria-pressed={audio.previewMuted}
+          aria-label={silent ? "Unmute" : "Mute"}
+          title={silent ? "Unmute (M)" : "Mute (M)"}
+          onClick={() => {
+            if (audio.previewVolume === 0) audio.setPreviewVolume(1);
+            else audio.setPreviewMuted(!audio.previewMuted);
+          }}
+        >
+          {silent ? <IconVolumeOff size={16} /> : <IconVolumeOn size={16} />}
+        </button>
+        <input
+          type="range"
+          className="studio-slider transport-volume"
+          min={0}
+          max={100}
+          value={silent ? 0 : Math.round(audio.previewVolume * 100)}
+          aria-label="Player volume"
+          style={{
+            ["--attr-max" as string]: 100,
+            ["--control-value" as string]: silent ? 0 : Math.round(audio.previewVolume * 100),
+          }}
+          onChange={(e) => audio.setPreviewVolume(Number(e.target.value) / 100)}
+        />
+        <select
+          className="studio-input transport-speed"
+          aria-label="Playback speed"
+          title="Playback speed"
+          value={speed}
+          onChange={(e) => onChangeSpeed(Number(e.target.value))}
+        >
+          {SPEEDS.map((s) => (
+            <option key={s} value={s}>
+              {s}x
+            </option>
+          ))}
+        </select>
+        <button
+          type="button"
+          className="win-btn"
+          aria-pressed={fullscreen}
+          aria-label={fullscreen ? "Leave fullscreen" : "Fullscreen"}
+          title={fullscreen ? "Leave fullscreen (F)" : "Fullscreen (F)"}
+          onClick={onToggleFullscreen}
+        >
+          <IconFullscreen size={16} />
+        </button>
       </div>
 
       {/* Audio tracks: waveforms and mixer */}
@@ -437,7 +415,7 @@ export function ClipTimelineDock({
                           {track.name}
                         </span>
                         <span
-                          className="track-lane-pct mono"
+                          className="track-lane-pct tnum"
                           data-tone={
                             !audible
                               ? "muted"
@@ -528,10 +506,10 @@ export function ClipTimelineDock({
                   You hear the new mix now. Save a copy to keep it.
                 </span>
                 <button type="button" className="stl-btn btn-ghost" onClick={audio.resetMix}>
-                  <PixelReset size={12} />
+                  <IconReset size={12} />
                   <span>Reset mix</span>
                 </button>
-                <button type="button" className="stl-btn btn-secondary" onClick={onToggleTrimOpen}>
+                <button type="button" className="stl-btn btn-secondary" onClick={onOpenTrim}>
                   Save…
                 </button>
               </div>
@@ -571,7 +549,7 @@ export function ClipTimelineDock({
                   min={0}
                   max={safeDur}
                   step={0.1}
-                  className="studio-input mono trim-input"
+                  className="studio-input tnum trim-input"
                   value={f.value}
                   onChange={(e) => f.set(Math.max(0, Number(e.target.value) || 0))}
                 />
@@ -592,12 +570,12 @@ export function ClipTimelineDock({
               title="Repeat the selected part (L)"
               onClick={onToggleLoop}
             >
-              <PixelLoop size={14} />
+              <IconLoop size={14} />
               <span>Loop</span>
             </button>
             {isTrimmed && (
               <button type="button" className="stl-btn btn-ghost" onClick={onResetTrim}>
-                <PixelReset size={12} />
+                <IconReset size={12} />
                 <span>Reset</span>
               </button>
             )}
@@ -605,7 +583,7 @@ export function ClipTimelineDock({
 
           <div className="trim-row">
             <div className="trim-option">
-              <PixelSwitch
+              <Switch
                 on={deleteOriginal}
                 label="Delete the original after saving"
                 onToggle={setDeleteOriginal}
@@ -614,7 +592,7 @@ export function ClipTimelineDock({
             </div>
             {audio.isMixModified && (
               <div className="trim-option">
-                <PixelSwitch
+                <Switch
                   on={!skipMix}
                   label="Save the new audio mix"
                   onToggle={(on) => setSkipMix(!on)}

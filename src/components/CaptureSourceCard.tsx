@@ -1,13 +1,11 @@
-import { DitherCanvas } from "./DitherCanvas";
-import { SettingsBackdrop } from "./SettingsBackdrop";
 import {
-  PixelCheck,
-  PixelMonitor,
-  PixelRefresh,
-  PixelWindow,
-  PixelZap,
-} from "./PixelIcons";
-import { ToggleRow } from "./PixelSwitch";
+  IconCheck,
+  IconMonitor,
+  IconRefresh,
+  IconWindow,
+  IconZap,
+} from "./Icons";
+import { ToggleRow } from "./Switch";
 import type { CaptureSourcesPayload, CaptureTarget, KloppingConfig } from "../types/klopping";
 
 interface CaptureSourceCardProps {
@@ -44,16 +42,14 @@ export function CaptureSourceCard({
 
   return (
     <div className="prefs-stage">
-      <SettingsBackdrop variant="sources" />
       <div className="scroll-pane prefs-scroll">
         <div className="prefs-container">
-        <div className="studio-banner">
-          <DitherCanvas motif="crt" width={144} height={64} className="studio-banner-art" />
-          <div className="studio-banner-body">
-            <h1 id="displays-heading" className="studio-banner-title">
-              Capture Sources
+        <div className="view-header">
+          <div className="view-header-text">
+            <h1 id="displays-heading" className="view-title">
+              Sources
             </h1>
-            <p className="studio-banner-meta mono">
+            <p className="view-meta">
               {activeTargetSummary}
             </p>
           </div>
@@ -63,7 +59,7 @@ export function CaptureSourceCard({
             onClick={onRefresh}
             disabled={refreshing}
           >
-            <PixelRefresh size={14} />
+            <IconRefresh size={14} />
             <span>{refreshing ? "Scanning…" : "Refresh"}</span>
           </button>
         </div>
@@ -88,16 +84,16 @@ export function CaptureSourceCard({
                 })
               }
             >
-              <PixelZap size={16} />
+              <IconZap size={16} />
               <div className="source-item-body">
                 <span className="source-item-title">
                   Fullscreen game
                 </span>
-                <span className="source-item-sub mono">
+                <span className="source-item-sub tnum">
                   Recommended
                 </span>
               </div>
-              {isAutoFullscreen && <PixelCheck size={14} />}
+              {isAutoFullscreen && <IconCheck size={14} />}
             </button>
           </div>
         </section>
@@ -125,17 +121,17 @@ export function CaptureSourceCard({
                     })
                   }
                 >
-                  <PixelMonitor size={16} />
+                  <IconMonitor size={16} />
                   <div className="source-item-body">
                     <span className="source-item-title">
                       Display {m.index + 1}
                       {m.isPrimary ? " (main)" : ""}
                     </span>
-                    <span className="source-item-sub mono">
+                    <span className="source-item-sub tnum">
                       {m.width}x{m.height}
                     </span>
                   </div>
-                  {active && <PixelCheck size={14} />}
+                  {active && <IconCheck size={14} />}
                 </button>
               );
             })}
@@ -150,7 +146,7 @@ export function CaptureSourceCard({
           </div>
 
           {sources.windows.length === 0 ? (
-            <div className="rail-empty-ascii mono">No windows to record.</div>
+            <div className="rail-empty-ascii tnum">No windows to record.</div>
           ) : (
             <div className="source-grid">
               {sources.windows.slice(0, 8).map((w) => {
@@ -171,12 +167,12 @@ export function CaptureSourceCard({
                       })
                     }
                   >
-                    <PixelWindow size={16} />
+                    <IconWindow size={16} />
                     <div className="source-item-body">
                       <span className="source-item-title">{w.processName}</span>
                       <span className="source-item-sub">{w.title}</span>
                     </div>
-                    {active && <PixelCheck size={14} />}
+                    {active && <IconCheck size={14} />}
                   </button>
                 );
               })}

@@ -1,6 +1,6 @@
-/* STL-WebDevSkill 12 Principles of Animation — Clean 1-Bit Pixel Studio Edition */
+/* STL-WebDevSkill 12 Principles of Animation */
 
-/* Law 1: Squash & Stretch + Law 2: Anticipation Wind-Up + Law 11: Solid 3D Pixel Depth */
+/* Law 1: Squash & Stretch */
 .stl-btn {
   position: relative;
   display: inline-flex;
@@ -9,39 +9,30 @@
   gap: var(--stl-space-2);
   min-height: var(--stl-hit-min);
   min-width: var(--stl-hit-min);
-  border-radius: var(--stl-radius-xs);
-  border: 1px solid var(--border-strong);
-  font-family: var(--font-mono);
-  font-size: 13px;
+  border: 0;
+  background: var(--surface-2);
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: 14px;
   font-weight: 600;
-  letter-spacing: 0.02em;
   cursor: pointer;
   user-select: none;
   transition:
     transform var(--stl-dur-instant) var(--stl-ease-out),
-    box-shadow var(--stl-dur-instant) var(--stl-ease-out),
     background-color var(--stl-dur-fast) var(--stl-ease-out),
-    border-color var(--stl-dur-fast) var(--stl-ease-out),
     color var(--stl-dur-fast) var(--stl-ease-out);
   will-change: transform;
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  @media (hover: hover) {
-    .stl-btn:hover:not(:disabled):not([aria-disabled="true"]) {
-      transform: translate(-1px, -1px);
-    }
-  }
-
   .stl-btn:active:not(:disabled):not([aria-disabled="true"]) {
     transition-duration: var(--stl-dur-instant);
     transition-timing-function: var(--stl-ease-spring);
-    transform: translate(2px, 2px) scale3d(1.02, 0.96, 1);
-    box-shadow: 0 0 0 transparent !important;
+    transform: scale3d(1.015, 0.95, 1);
   }
 }
 
-/* Law 3: Staging the Focus — crisp solid 2px pixel outline */
+/* Law 3: Staging the Focus — solid 2px outline */
 :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
   outline: 2px solid var(--stl-focus-color);
   outline-offset: 2px;
@@ -115,19 +106,7 @@
   }
 }
 
-/* Law 8: Secondary Action (icon nudge + SVG checkmark stroke draw) */
-.stl-btn .stl-icon-nudge {
-  transition: transform var(--stl-dur-fast) var(--stl-ease-spring);
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  @media (hover: hover) {
-    .stl-btn:hover:not(:disabled):not([aria-disabled="true"]) .stl-icon-nudge {
-      transform: translateX(2px);
-    }
-  }
-}
-
+/* Law 8: Secondary Action (SVG checkmark stroke draw) */
 .stl-check-path {
   stroke-dasharray: 28;
   stroke-dashoffset: 28;
@@ -163,7 +142,7 @@
   }
 }
 
-/* Live armed recording pixel square blink */
+/* Recording light */
 @keyframes klop-live-pulse {
   0%, 100% {
     opacity: 1;
@@ -181,18 +160,18 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .live-dot[data-armed="true"] {
-    animation: klop-live-pulse 1.2s steps(2, end) infinite;
+    animation: klop-live-pulse 1.6s var(--stl-ease-in-out) infinite;
   }
 }
 
-/* Native <dialog> top-layer animation & dithered scrim */
+/* Native <dialog> top-layer animation & scrim */
 dialog.studio-dialog {
+  --cut: 24px;
   padding: 0;
-  border: 2px solid var(--border-strong);
-  border-radius: var(--stl-radius-outer);
+  border: 0;
   background: var(--surface-1);
   color: var(--text-primary);
-  box-shadow: var(--stl-shadow-3), var(--stl-specular);
+  clip-path: var(--cut-shape);
   max-width: min(440px, 92vw);
   width: 100%;
   opacity: 0;
@@ -228,11 +207,10 @@ dialog.studio-dialog:modal {
   inset: auto;
   margin: 0;
   padding: 0;
-  border: 2px solid var(--border-strong);
-  border-radius: var(--stl-radius-outer);
+  border: 1px solid var(--border-strong);
   background: var(--surface-1);
   color: var(--text-primary);
-  box-shadow: var(--stl-shadow-3), var(--stl-specular);
+  box-shadow: var(--shadow-float);
   overflow: visible;
 }
 
@@ -262,12 +240,7 @@ dialog.studio-dialog:modal {
 }
 
 dialog.studio-dialog::backdrop {
-  background-color: rgba(0, 0, 0, 0.72);
-  background-image: repeating-conic-gradient(
-    rgba(0, 0, 0, 0.45) 0% 25%,
-    transparent 0% 50%
-  );
-  background-size: 4px 4px;
+  background-color: rgba(0, 0, 0, 0.76);
   backdrop-filter: blur(2px);
   overflow: hidden;
   overscroll-behavior: contain;
