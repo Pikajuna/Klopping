@@ -77,3 +77,6 @@ klopping-overlay = { path = "crates/klopping-overlay" }
 [profile.release]
 # Symbol names can embed local build paths, so keep them out of shipped binaries.
 strip = "symbols"
+# Smaller, slightly faster binary; only release builds pay the longer compile time.
+lto = true
+codegen-units = 1
