@@ -10,7 +10,7 @@ use klopping_core::clip::{generate_clip_filename, sanitize_app_tag, unique_clip_
 use klopping_core::config::KloppingConfig;
 use klopping_core::pacing::{FramePacer, OverloadDetector};
 use klopping_core::{KloppingError, Result};
-use klopping_encoder::mf_encoder::AacAudioEncoder;
+use klopping_encoder::live_audio::LiveAacEncoder;
 use klopping_encoder::replay_buffer::{
     estimate_buffer_bytes, AudioTrackInfo, BufferTelemetry, ReplayBuffer, StreamHeaderInfo,
 };
@@ -128,8 +128,8 @@ pub struct KloppingPipeline {
     workers: Mutex<Option<RunningWorkers>>,
 }
 
-fn new_aac_track(id: &str, name: &str) -> Result<(AacAudioEncoder, AudioTrackInfo)> {
-    let enc = AacAudioEncoder::new()?;
+fn new_aac_track(id: &str, name: &str) -> Result<(LiveAacEncoder, AudioTrackInfo)> {
+    let enc = LiveAacEncoder::new()?;
     let info = AudioTrackInfo {
         id: id.to_string(),
         name: name.to_string(),
@@ -261,7 +261,7 @@ impl KloppingPipeline {
             .iter()
             .filter(|s| s.enabled && self.audio_mixer.is_channel_connected(&s.id))
             .collect();
-        let mut initial_audio_encoders: Vec<(String, usize, AacAudioEncoder)> = Vec::new();
+        let mut initial_audio_encoders: Vec<(String, usize, LiveAacEncoder)> = Vec::new();
         let mut initial_audio_tracks: Vec<AudioTrackInfo> = Vec::new();
         let (master_enc, master_info) = new_aac_track(MASTER_TRACK_ID, MASTER_TRACK_NAME)?;
         initial_audio_tracks.push(master_info);

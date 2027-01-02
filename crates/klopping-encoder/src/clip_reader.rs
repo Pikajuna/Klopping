@@ -91,7 +91,7 @@ pub(crate) fn map(step: &str) -> impl Fn(windows::core::Error) -> KloppingError 
     move |e| KloppingError::Encoder(format!("{step} failed: {e}"))
 }
 
-fn open_reader(path: &Path) -> Result<IMFSourceReader> {
+pub(crate) fn open_reader(path: &Path) -> Result<IMFSourceReader> {
     init_media_foundation()?;
     let wide: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
     unsafe { MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None) }
