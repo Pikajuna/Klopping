@@ -41,8 +41,9 @@ minutes of gameplay in memory and writes a clip to disk the moment you press the
   and a disk-space check before every save.
 - **Memory display.** Settings estimates how big the replay buffer will get and where it
   will live (RAM or disk), and the dock shows its current and full size while recording.
-- **Signed auto-updates.** Release builds check for updates at launch and install them
-  from Settings › Updates after verifying their signature.
+- **Signed auto-updates.** Release builds check for updates at launch and every 12 hours,
+  and a popup offers any new version. Updates install from there or from Settings ›
+  Updates after verifying their signature.
 
 ## Requirements
 

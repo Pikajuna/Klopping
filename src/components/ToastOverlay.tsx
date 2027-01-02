@@ -1,5 +1,7 @@
 import { useEffect, useRef } from "react";
 import { IconAlert, IconCheckCircle, IconClose, IconInfo } from "./Icons";
+import { UpdatePrompt } from "./UpdatePrompt";
+import { useUpdates } from "../lib/updates";
 import type { ToastMessage } from "../types/klopping";
 
 interface ToastOverlayProps {
@@ -14,12 +16,14 @@ type AriaNotifyDocument = Document & {
 export function ToastOverlay({ toasts, onDismiss }: ToastOverlayProps) {
   const stackRef = useRef<HTMLDivElement>(null);
   const announcedIdsRef = useRef<Set<string>>(new Set());
+  const { prompt } = useUpdates();
+  const open = toasts.length > 0 || prompt;
 
   useEffect(() => {
     const el = stackRef.current;
     if (!el || typeof el.showPopover !== "function") return;
     try {
-      if (toasts.length > 0) {
+      if (open) {
         if (!el.matches(":popover-open")) {
           el.showPopover();
         }
@@ -29,7 +33,7 @@ export function ToastOverlay({ toasts, onDismiss }: ToastOverlayProps) {
     } catch {
       // Ignore popover state transitions if detached
     }
-  }, [toasts.length]);
+  }, [open]);
 
   useEffect(() => {
     const doc = document as AriaNotifyDocument;
@@ -58,6 +62,7 @@ export function ToastOverlay({ toasts, onDismiss }: ToastOverlayProps) {
       aria-atomic="false"
       {...({ popover: "manual" } as Record<string, string>)}
     >
+      <UpdatePrompt />
       {toasts.map((t) => (
         <div key={t.id} className="toast-item stl-toast">
           <span className="stl-toast-badge" aria-hidden="true">

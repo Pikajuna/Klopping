@@ -15,6 +15,8 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 
 /// Delay before the automatic check at launch, so it never competes with startup work.
 const LAUNCH_CHECK_DELAY: Duration = Duration::from_secs(20);
+/// How often to check again. Klopping often stays in the tray for days.
+const CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 
 #[derive(Default)]
 pub struct UpdateState {
@@ -39,7 +41,7 @@ struct UpdateProgress {
     total: Option<u64>,
 }
 
-/// Register the updater when this build is configured for it, and schedule a quiet check.
+/// Register the updater when this build is configured for it, and schedule quiet checks.
 pub fn init(app: &mut tauri::App) -> tauri::Result<()> {
     if !app.config().plugins.0.contains_key("updater") {
         tracing::info!("Updater not configured in this build; update checks are disabled");
@@ -55,13 +57,16 @@ pub fn init(app: &mut tauri::App) -> tauri::Result<()> {
     let handle = app.handle().clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(LAUNCH_CHECK_DELAY).await;
-        match check(&handle).await {
-            Ok(Some(info)) => {
-                tracing::info!("Update {} available", info.version);
-                let _ = handle.emit("klopping://update-available", info);
+        loop {
+            match check(&handle).await {
+                Ok(Some(info)) => {
+                    tracing::info!("Update {} available", info.version);
+                    let _ = handle.emit("klopping://update-available", info);
+                }
+                Ok(None) => tracing::info!("Klopping is up to date"),
+                Err(e) => tracing::warn!("Update check failed: {e}"),
             }
-            Ok(None) => tracing::info!("Klopping is up to date"),
-            Err(e) => tracing::warn!("Update check failed: {e}"),
+            tokio::time::sleep(CHECK_INTERVAL).await;
         }
     });
     Ok(())
@@ -105,7 +110,8 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
     if state.updates.installing.swap(true, Ordering::SeqCst) {
         return Err("An update is already being installed.".into());
     }
-    let Some(update) = state.updates.pending.lock().take() else {
+    // Kept until the restart, so a failed download can be tried again.
+    let Some(update) = state.updates.pending.lock().clone() else {
         state.updates.installing.store(false, Ordering::SeqCst);
         return Err("No update is waiting to be installed. Check for updates first.".into());
     };
