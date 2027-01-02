@@ -142,7 +142,8 @@
   }
 }
 
-/* Recording light */
+/* Recording light. It blinks when recording starts and then stays lit: an endless animation
+   would redraw the window at the full refresh rate and take GPU time from the game. */
 @keyframes klop-live-pulse {
   0%, 100% {
     opacity: 1;
@@ -160,7 +161,7 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .live-dot[data-armed="true"] {
-    animation: klop-live-pulse 1.6s var(--stl-ease-in-out) infinite;
+    animation: klop-live-pulse 1.6s var(--stl-ease-in-out) 3;
   }
 }
 

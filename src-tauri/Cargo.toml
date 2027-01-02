@@ -36,4 +36,7 @@ tauri-plugin-updater = "2"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# The versions Tauri itself uses, to call WebView2 on its webview.
+webview2-com = "0.39"
+webview2-core = { package = "windows-core", version = "0.62" }
 windows.workspace = true

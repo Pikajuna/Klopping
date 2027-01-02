@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./lib/tauri";
 import { clipTitle, reconcileClips } from "./lib/clips";
+import { watchUpdates } from "./lib/updates";
 import type { ShareRequest } from "./components/ClipDialogs";
 import { TitleBar, type StudioView } from "./components/TitleBar";
 import { ReplayDock } from "./components/ReplayDock";
@@ -22,7 +23,6 @@ import type {
   PipelineStatus,
   ToastMessage,
   TrimClipOptions,
-  UpdateInfo,
 } from "./types/klopping";
 
 type ThemeMode = "dark" | "light";
@@ -180,6 +180,8 @@ export default function App() {
     void loadAll();
   }, [loadAll]);
 
+  useEffect(() => watchUpdates(), []);
+
   useEffect(() => {
     let active = true;
     const unlisteners: Array<() => void> = [];
@@ -207,22 +209,18 @@ export default function App() {
           `Storage limit: removed ${ev.payload.length} old clip${ev.payload.length === 1 ? "" : "s"}`,
         );
       });
-      const u6 = await listen<UpdateInfo>("klopping://update-available", (ev) => {
-        if (!active) return;
-        pushToast("info", `Klopping ${ev.payload.version} is available. Install it from Settings › Updates.`);
-      });
-      const u7 = await listen<DiscoveredAudioSource[]>("klopping://audio-sources-changed", (ev) => {
+      const u6 = await listen<DiscoveredAudioSource[]>("klopping://audio-sources-changed", (ev) => {
         if (!active) return;
         setAudioDiscovered(ev.payload);
       });
-      const u8 = await listen<AudioAutoEnabledPayload>("klopping://audio-auto-enabled", (ev) => {
+      const u7 = await listen<AudioAutoEnabledPayload>("klopping://audio-auto-enabled", (ev) => {
         if (!active) return;
         setConfig((prev) => (prev ? { ...prev, audioSources: ev.payload.audioSources } : prev));
         const why =
           ev.payload.reason === "windowsDefault" ? "Windows default" : "active audio";
         pushToast("info", `Auto-enabled ${ev.payload.source.name} (${why})`);
       });
-      unlisteners.push(u2, u3, u4, u5, u6, u7, u8);
+      unlisteners.push(u2, u3, u4, u5, u6, u7);
     })();
 
     return () => {

@@ -2,6 +2,7 @@ mod app_icons;
 mod pipeline;
 mod system;
 mod timer;
+mod ui_sleep;
 mod updates;
 
 use klopping_audio::enumerator::{list_all_audio_sources, DiscoveredAudioSource};
@@ -31,6 +32,12 @@ use tracing_subscriber::EnvFilter;
 
 const GB: u64 = 1024 * 1024 * 1024;
 const VOLUME_SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
+/// How often live audio levels are sent while the Audio tab shows them.
+const METER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(40);
+/// How often the replay status is sent while the window is visible.
+const STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(480);
+/// How often to check whether the UI needs either of them.
+const UI_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(240);
 
 /// Real clip durations keyed by path, invalidated when the file's size or mtime changes.
 type DurationCache = HashMap<PathBuf, (u64, SystemTime, f64)>;
@@ -960,6 +967,7 @@ fn app_ready(app: AppHandle) {
 
 fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
+        ui_sleep::set_awake(app, true);
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
@@ -1010,6 +1018,15 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(state)
         .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Resized(_) = event {
+                if window.label() == "main" {
+                    if window.is_minimized().unwrap_or(false) {
+                        ui_sleep::set_awake(window.app_handle(), false);
+                    } else if window.is_visible().unwrap_or(false) {
+                        ui_sleep::set_awake(window.app_handle(), true);
+                    }
+                }
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     api.prevent_close();
@@ -1017,6 +1034,7 @@ pub fn run() {
                     let app = window.app_handle();
                     // Stops clip playback; otherwise its sound would keep going from the tray.
                     let _ = app.emit("klopping://window-hidden", ());
+                    ui_sleep::set_awake(app, false);
                     let state = app.state::<AppState>();
                     if state.hotkey_paused.swap(false, Ordering::SeqCst) {
                         let current = state.config.read().clip_hotkey.clone();
@@ -1051,7 +1069,9 @@ pub fn run() {
             // The window starts hidden (tauri.conf.json). The UI calls `app_ready` after its
             // first render so the window appears fully drawn; this fallback shows it anyway if
             // the UI never reports in. Startup launches (`--minimized`) stay in the tray.
-            if !system::launched_minimized() {
+            if system::launched_minimized() {
+                ui_sleep::set_awake(app.handle(), false);
+            } else {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(4)).await;
@@ -1240,10 +1260,11 @@ pub fn run() {
             let handle = app.handle().clone();
             let pl = pipeline.clone();
             tauri::async_runtime::spawn(async move {
-                let mut tick = 0u64;
+                let mut interval = UI_POLL_INTERVAL;
+                let mut last_status = std::time::Instant::now();
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-                    tick += 1;
+                    tokio::time::sleep(interval).await;
+                    interval = UI_POLL_INTERVAL;
                     // Skip the UI updates while the window is hidden or minimized: a game is
                     // usually in front, and re-rendering the meters would only cost it CPU.
                     let window_visible = handle
@@ -1261,8 +1282,10 @@ pub fn run() {
                             pl.audio_mixer().poll_meters_when_idle();
                         }
                         let _ = handle.emit("klopping://audio-meters", pl.meter_snapshot());
+                        interval = METER_INTERVAL;
                     }
-                    if tick % 12 == 0 {
+                    if last_status.elapsed() >= STATUS_INTERVAL {
+                        last_status = std::time::Instant::now();
                         let status = pl.status();
                         let _ = handle.emit("klopping://pipeline-status", status);
                     }

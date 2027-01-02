@@ -1,5 +1,6 @@
 pub mod bitstream;
 pub mod clip_reader;
+pub mod live_audio;
 pub mod mf_encoder;
 pub mod mkv_writer;
 pub mod mp4_writer;

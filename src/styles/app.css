@@ -2565,6 +2565,58 @@ input[type="range"].studio-slider::-moz-range-thumb {
   overflow-wrap: anywhere;
 }
 
+/* New-version popup, above the toasts */
+.update-prompt {
+  pointer-events: auto;
+  --cut: 14px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: var(--stl-space-2);
+  width: min(340px, calc(100vw - 48px));
+  padding: var(--stl-space-4);
+  background: var(--surface-3);
+  color: var(--text-primary);
+  clip-path: var(--cut-shape);
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+.update-prompt-title {
+  font-size: 16px;
+  font-weight: 800;
+}
+
+.update-prompt-text {
+  overflow-wrap: anywhere;
+}
+
+.update-prompt-text[data-tone="error"] {
+  font-weight: 600;
+}
+
+.update-prompt-actions {
+  display: flex;
+  gap: var(--stl-space-2);
+  margin-top: var(--stl-space-1);
+}
+
+.update-prompt-actions .btn-secondary {
+  background: transparent;
+}
+
+.update-prompt-progress {
+  display: flex;
+  flex-direction: column;
+  gap: var(--stl-space-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.update-prompt-progress progress {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
 /* Coarse pointer hit area boost (Law 14) */
 @media (pointer: coarse) {
   :where(button, [role="button"], input, select, summary) {
